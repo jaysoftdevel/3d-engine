@@ -17,7 +17,17 @@ invariant gl_Position;uniform mat4 vp;uniform float windStrength,windTime;out ve
 void main(){vec4 world=model*vec4(position,1);if(windStrength!=0.)world.xz+=vec2(sin(dot(world.xz,vec2(.37,.21))+windTime*1.9),cos(dot(world.xz,vec2(.19,.28))+windTime*1.3))*windStrength*uv.y*uv.y;gl_Position=vp*world;texcoord=uv;tint=color*instanceColor;}
 )GLSL";
 inline const char *grazingTransmission = R"GLSL(
-uniform float grazingOpacity;
+uniform float grazingOpacity,glassIOR;
+bool thinGlass(int mode){return mode==2&&glassIOR>=1.;}
+float thinGlassReflection(vec3 normal,vec3 toEye){
+ float cosine=clamp(abs(dot(normal,toEye)),0.,1.);
+ float f0=(glassIOR-1.)/(glassIOR+1.);f0*=f0;
+ return f0+(1.-f0)*pow(1.-cosine,5.);
+}
+vec3 thinGlassColor(vec3 surface,vec3 reflection,float opacity,float f,out float coverage){
+ coverage=f+(1.-f)*opacity;
+ return (reflection*f+surface*((1.-f)*opacity))/max(.00001,coverage);
+}
 float glassAlpha(float alpha,int mode,vec3 normal,vec3 toEye){
  if(mode!=2||grazingOpacity==0.)return alpha;
  float cosine=clamp(abs(dot(normal,toEye)),0.,1.);
@@ -37,7 +47,14 @@ vec3 shade(vec3 base,vec3 n,vec3 v,vec3 l,vec3 highlight,float pr,float pm){floa
 )GLSL" + proceduralSurfaceCode + R"GLSL(
 void main(){vec2 uv=mapUV();vec4 base=tint;if(textured!=0)base*=texture(albedoMap,uv);if(alphaMode==1&&base.a<alphaCutoff)discard;vec3 n=safe(N,vec3(0,1,0));if(doubleSided!=0&&!gl_FrontFacing)n=-n;float pr=roughness,pm=metallic;if(surfaceKind!=0)proceduralSurface(base.rgb,n,pr,pm);vec3 v=safe(eye-P,n),sunRay=safe(sun,n);vec3 lit=base.rgb*(physicalLighting!=0?vec3(0):mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.5)+shade(base.rgb,n,v,sunRay,sunRay,pr,pm)*sunColor*sunIntensity;
 if(localLightCount>0){ivec2 tile=ivec2(gl_FragCoord.xy)/16;uvec2 range=texelFetch(lightGrid,tile.y*lightGridWidth+tile.x).rg;for(uint i=0u;i<128u;i++){if(i>=range.y)break;int index=int(texelFetch(lightIndices,int(range.x+i)).r)*lightTexels;vec4 a=texelFetch(lightData,index),b=texelFetch(lightData,index+1),c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);vec3 delta=a.xyz-P;float dd=dot(delta,delta);if(dd>=a.w*a.w||dd<.000001)continue;float dist=sqrt(dd);vec3 l=delta/dist;float q=dd/(a.w*a.w),fall=max(1.-q*q,0.);float attenuation=d.z>.5?1./max(dd,d.w*d.w):fall*fall/(dd+1.);if(spotEmitter(d.y))attenuation*=smoothstep(c.w,d.x,dot(-l,safe(c.xyz,vec3(0,-1,0))));vec3 highlight=safe(emitterAlongRay(index,d.y,delta,reflect(-v,n)),l);lit+=shade(base.rgb,n,v,l,highlight,pr,pm)*b.rgb*b.w*attenuation;}}
-vec3 e=emissive*surfaceEmission();if(hasEmissive!=0)e*=texture(emissiveMap,uv).rgb;lit+=e;float fog=smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(P-eye))*fogDensity;lit=mix(lit,mix(groundColor,skyColor,.65),clamp(fog,0.,1.));color=vec4(clamp(lit,vec3(0),vec3(60000)),alphaMode>=2?surfaceAlpha(glassAlpha(base.a,alphaMode,n,v)):1.);}
+vec3 e=emissive*surfaceEmission();if(hasEmissive!=0)e*=texture(emissiveMap,uv).rgb;lit+=e;
+float opacity=glassAlpha(base.a,alphaMode,n,v);
+if(thinGlass(alphaMode)){
+ vec3 ray=reflect(-v,n);
+ vec3 reflected=mix(groundColor*.22,skyColor*.62,smoothstep(-.20,.29,ray.y))*ambientIntensity;
+ lit=thinGlassColor(lit,reflected,clamp(base.a,0.,1.),thinGlassReflection(n,v),opacity);
+}
+float fog=smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(P-eye))*fogDensity;lit=mix(lit,mix(groundColor,skyColor,.65),clamp(fog,0.,1.));color=vec4(clamp(lit,vec3(0),vec3(60000)),alphaMode>=2?surfaceAlpha(opacity):1.);}
 )GLSL";
 
 inline const std::string sceneFragment = std::string(R"GLSL(#version 330 core
@@ -127,7 +144,9 @@ r=min(1.,sqrt(r*r+footprint));
 coatRoughness=min(1.,sqrt(coatRoughness*coatRoughness+footprint*.76));
 vec3 v=safeNormal(eye-P,n);
 if(abs(anisotropy)>.001)layerFrame(n);
-vec3 lit=indirectLighting(base,n,v,r,metal,P,orm.r,coatAmount,coatRoughness,false);
+bool glass=thinGlass(alphaMode);
+vec3 lit=glass?base*mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.38:
+ indirectLighting(base,n,v,r,metal,P,orm.r,coatAmount,coatRoughness,false);
 if(sunIntensity!=0.){
  vec3 l=normalize(sun);
  if(dot(n,l)>0.){
@@ -138,7 +157,14 @@ if(sunIntensity!=0.){
  }
 }
 vec3 local=localLighting(base,n,v,r,metal);direct=vec4(clamp(local,vec3(0),vec3(60000)),1);lit+=local;
-vec3 e=emissive*surfaceEmission();if(hasEmissive!=0)e*=mapped(emissiveMap).rgb;lit+=e;float fog=smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(P-eye))*fogDensity;lit=mix(lit,mix(groundColor,skyColor,.65),clamp(fog,0.,1.));color=vec4(clamp(lit,vec3(0),vec3(60000)),alphaMode>=2?surfaceAlpha(glassAlpha(baseColor.a,alphaMode,geometricNormal,v)):1.);normal=vec4(n*.5+.5,coatRoughness);albedo=vec4(base,coatAmount);surface=vec4(r,metal,orm.r,reactive!=0||alphaMode>=2?1.:0.);motion=vec4(currentClip.xy/currentClip.w*.5-previousClip.xy/previousClip.w*.5,linearDepths);}
+vec3 e=emissive*surfaceEmission();if(hasEmissive!=0)e*=mapped(emissiveMap).rgb;lit+=e;
+float opacity=glassAlpha(baseColor.a,alphaMode,geometricNormal,v);
+if(glass){
+ vec3 ray=reflect(-v,n);
+ vec3 reflected=probeSpecular(backgroundSpecular(ray,r),P,ray,r*probeMaxLod,probeWeights(P,true));
+ lit=thinGlassColor(lit,reflected,clamp(baseColor.a,0.,1.),thinGlassReflection(geometricNormal,v),opacity);
+}
+float fog=smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(P-eye))*fogDensity;lit=mix(lit,mix(groundColor,skyColor,.65),clamp(fog,0.,1.));color=vec4(clamp(lit,vec3(0),vec3(60000)),alphaMode>=2?surfaceAlpha(opacity):1.);normal=vec4(n*.5+.5,coatRoughness);albedo=vec4(base,coatAmount);surface=vec4(r,metal,orm.r,reactive!=0||alphaMode>=2?1.:0.);motion=vec4(currentClip.xy/currentClip.w*.5-previousClip.xy/previousClip.w*.5,linearDepths);}
 )GLSL";
 inline const char *shadowFragment = R"GLSL(#version 330 core
 in vec2 texcoord;in vec4 tint;uniform sampler2D albedoMap;uniform int alphaMode,textured;uniform float alphaCutoff;

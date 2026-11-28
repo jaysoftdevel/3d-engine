@@ -123,6 +123,10 @@ The full material path now has six color attachments, including albedo/coat and 
 
 ## Glazing
 
+Set `Material::glassIOR` with `AlphaMode::Blend` for thin dielectric glazing. An index of 1.52 suits clear automotive glass. The supported range is 1 to 2.6. The shader blends tint and transmission with Schlick Fresnel reflectance. It samples the sky and any ready local reflection probes in the full renderer. The minimal renderer uses the sky. Author the cabin or room behind the pane as opaque geometry. Transmission shows that geometry through the pane without a refraction pass.
+
+`glassIOR=0` preserves the existing blend behavior. Project files store the field in the surface's `engine` object, and project capture retains it.
+
 For `AlphaMode::Blend`, set `albedo.a` to the base opacity and `Material::grazingOpacity` to a weight from 0 to 1. The weight increases opacity as the viewing direction approaches the plane of the glass. Geometry behind the pane can stay visible from the front. The pane still uses the material's lighting, roughness and clearcoat settings. Use a recessed pane and render the room behind it as opaque geometry.
 
 The default weight is zero. In a project file, set `grazingOpacity` in the surface's `engine` object. The same field is saved when capturing a project from a renderer.

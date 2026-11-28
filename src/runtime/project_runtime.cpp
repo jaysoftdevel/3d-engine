@@ -30,7 +30,7 @@ struct ProjectRenderer::Impl {
  m.detail={s.engine.value("detailCellsPerMetre",0.f),s.engine.value("detailColor",0.f),
            s.engine.value("detailRelief",0.f),s.engine.value("detailRoughness",0.f)};
  #define EXTRA(name) m.name=s.engine.value(#name,m.name)
- EXTRA(castShadow);EXTRA(receiveShadow);EXTRA(alphaCutoff);EXTRA(clearcoatRoughness);EXTRA(macroVariation);EXTRA(windStrength);EXTRA(occlusionStrength);EXTRA(temporalReactive);EXTRA(wetnessVariation);EXTRA(grazingOpacity);
+ EXTRA(castShadow);EXTRA(receiveShadow);EXTRA(alphaCutoff);EXTRA(clearcoatRoughness);EXTRA(macroVariation);EXTRA(windStrength);EXTRA(occlusionStrength);EXTRA(temporalReactive);EXTRA(wetnessVariation);EXTRA(grazingOpacity);EXTRA(glassIOR);
  #undef EXTRA
  return m;}
  Gpu&gpu(const Object&o,int cap,uint64_t revision){std::string key=o.sharedMesh?std::to_string(reinterpret_cast<uintptr_t>(o.sharedMesh.get()))+":"+o.meshRef+":"+std::to_string(o.mirrorAxis)+":"+std::to_string(std::min(cap,o.subdivision)):std::to_string(o.id)+"@"+std::to_string(revision)+":"+std::to_string(o.mirrorAxis)+":"+std::to_string(std::min(cap,o.subdivision));if(!meshes.contains(key)){auto m=evaluated(o,cap);Gpu g;g.owner=o.sharedMesh;for(auto&[mat,verts]:triangles(m))if(!verts.empty())g.parts.push_back({mat,r.createMesh(verts)});meshes[key]=std::move(g);}return meshes.at(key);}

@@ -284,6 +284,7 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
     integer(p,"surfaceKind",int(m.surface));integer(p,"surfaceSeed",int(m.surfaceSeed));integer(p,"surfaceWorld",m.surfaceWorld);integer(p,"surfaceUV",m.surfaceUV);
     const bool procedural=m.surface!=SurfaceKind::Textured;
     scalar(p,"grazingOpacity",m.grazingOpacity);
+    scalar(p,"glassIOR",m.glassIOR);
     if(p==minimalProgram){scalar(p,"normalScale",m.normalScale);scalar(p,"windStrength",m.windStrength);scalar(p,"alphaCutoff",m.alphaCutoff);integer(p,"alphaMode",int(m.alphaMode));integer(p,"doubleSided",m.doubleSided);integer(p,"textureProjection",int(m.projection));scalar(p,"textureScale",m.textureScale);scalar(p,"roughness",std::clamp(m.roughness*(procedural?1:constantOrm.y),.06f,1.f));scalar(p,"metallic",std::clamp(m.metallic*(procedural?1:constantOrm.z),0.f,1.f));vector(p,"emissive",{m.emissive.r,m.emissive.g,m.emissive.b});auto a=textures.find(m.albedoTexture.value),e=textures.find(m.emissiveTexture.value);integer(p,"textured",!procedural&&a!=textures.end());integer(p,"hasEmissive",e!=textures.end());sampler(p,"albedoMap",a==textures.end()?0:a->second.object,0);sampler(p,"emissiveMap",e==textures.end()?0:e->second.object,1);return;}
     scalar(p,"wetness",m.wetness);scalar(p,"dust",m.dust);scalar(p,"sheen",m.sheen);scalar(p,"anisotropy",m.anisotropy);
     const bool lowest=settings().textureQuality==TextureQuality::Lowest;
@@ -438,7 +439,7 @@ void Renderer::Impl::prepareCommands() {
                         bits(a.windStrength),
                         bits(a.occlusionStrength),unsigned(a.surface),a.surfaceSeed,unsigned(a.surfaceWorld),bits(a.wetness),bits(a.dust),bits(a.sheen),bits(a.anisotropy),unsigned(a.surfaceUV),
                         bits(a.detail.cellsPerMetre),bits(a.detail.color),bits(a.detail.relief),bits(a.detail.roughness),
-                        bits(a.wetnessVariation),bits(a.grazingOpacity)};
+                        bits(a.wetnessVariation),bits(a.grazingOpacity),bits(a.glassIOR)};
     };
     const auto &meshLookup = std::as_const(meshes);
     const auto &motionLookup = std::as_const(previousModels);

@@ -1,8 +1,10 @@
-# JSD Game Engine 0.5.33
+# JSD Game Engine 0.5.34
 
 An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
 
 **No compiled executables, libraries, object files, Gradle wrapper JARs or build caches are distributed.** All engine, SDL2 and Jolt code is built locally; cgltf/stb/SMAA source is compiled as part of the engine. Images, meshes and audio are runtime input data.
+
+Version 0.5.34 adds an optical index for blended glass. The renderer uses Fresnel reflectance to balance the reflection and the transmitted color. Glass can reflect sky and local captures without requiring the opaque screen-space trace. [Glazing](docs/MODERN-LIGHTING.md#glazing)
 
 Version 0.5.33 adds linear emitters to point lights and spotlights. The renderer uses the authored fixture length and orientation to shape glossy highlights. [Linear emitters](docs/MODERN-LIGHTING.md#linear-emitters)
 

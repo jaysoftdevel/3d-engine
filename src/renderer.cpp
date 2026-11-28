@@ -574,6 +574,9 @@ void Renderer::submit(const Draw &draw) {
     for(float f:{draw.material.wetness,draw.material.dust,draw.material.sheen,draw.material.wetnessVariation,
                  draw.material.grazingOpacity})
         if(!std::isfinite(f)||f<0||f>1)throw std::invalid_argument("Invalid material layer weight");
+    const float ior=draw.material.glassIOR;
+    if (!std::isfinite(ior) || (ior!=0.f && (ior<1.f || ior>2.6f || draw.material.alphaMode!=AlphaMode::Blend)))
+        throw std::invalid_argument("Glass IOR requires a blended material and a value between 1 and 2.6");
     const auto& detail=draw.material.detail;
     if (!std::isfinite(detail.cellsPerMetre) || detail.cellsPerMetre<0 || detail.cellsPerMetre>1024)
         throw std::invalid_argument("Invalid material detail scale");

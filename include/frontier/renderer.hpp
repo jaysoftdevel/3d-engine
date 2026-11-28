@@ -10,7 +10,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.33";
+inline constexpr const char *Version = "0.5.34";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -69,6 +69,8 @@ struct Material {
     bool castLocalShadow = true;
     // Blended glass can grow more reflective and opaque at grazing angles.
     float grazingOpacity = 0;
+    // Thin dielectric panes use separate reflected and transmitted energy. Zero disables it.
+    float glassIOR = 0;
 };
 // Screen-width, depth-tested engineering guides, composited after temporal AA.
 struct LineSegment { V3 a{},b{}; Color color{}; float width=1; };

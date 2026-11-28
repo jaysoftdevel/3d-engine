@@ -48,6 +48,20 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  check(std::abs(center(straightCoat,0)-center(straightGlass,0))<1
        &&center(angledGlass,0)>center(angledCoat,0)+14,
        "grazing opacity preserves a head-on view through a pane and reduces transmission at shallow angles");
+ auto dielectric=[&](float ior,bool angled){
+  const V3 target{0,1,0},eye=angled?V3{-7,1,-1.4f}:V3{0,1,-4};
+  auto sky=env;sky.ambientIntensity=1;sky.skyColor={.015f,.09f,1.5f,1};sky.groundColor={.003f,.012f,.35f,1};
+  r.resetHistory();r.begin({eye,normalized(target-eye),36,.08f},sky);
+  Material cabin;cabin.albedo={0,0,0,1};cabin.emissive={.18f,.015f,0,1};
+  r.primitive(Primitive::Box,{{0,1,.36f},{15,7,.10f},0},cabin);
+  Material pane;pane.albedo={.02f,.025f,.03f,.06f};pane.alphaMode=AlphaMode::Blend;pane.glassIOR=ior;
+  r.primitive(Primitive::Box,{{0,1,0},{10,7,.015f},0},pane);
+  r.end();return image();
+ };
+ const auto clearPane=dielectric(0,false),facing=dielectric(1.52f,false),grazing=dielectric(1.52f,true);
+ std::cout<<"Thin glass reflected blue="<<center(clearPane,2)<<'/'<<center(facing,2)<<'/'<<center(grazing,2)<<'\n';
+ check(center(facing,2)>center(clearPane,2)+5 && center(grazing,2)>center(facing,2)+18 &&
+       center(facing,0)>center(clearPane,0)*.85,"thin glass adds off-axis reflection and retains head-on cabin transmission");
  auto lights=[&](bool sampled){settings.stochasticLighting=sampled;settings.directLightSamples=4;r.setSettings(settings);r.resetHistory();r.begin(camera,env);
   Material matte;matte.albedo={.5f,.4f,.3f,1};r.primitive(Primitive::Box,{{0,1,3},{4,4,1},0},matte);
   for(int j=0;j<40;j++){Light l;l.position={0,2,-1};l.radius=15;l.intensity=.22f;r.light(l);}r.end();return image();};
