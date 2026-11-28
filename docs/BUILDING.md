@@ -34,6 +34,8 @@ The Linux and Windows launchers show compiler and linker commands as they run an
 
 The report reads the files for the selected configuration, including up-to-date files in an incremental build. It labels dependencies whose paths could not be resolved. Libraries loaded dynamically by the application outside its import table may require runtime diagnostics to identify.
 
+On Windows, `build.bat --sign` signs the build's executables and runtime DLLs before installation. `test.bat --sign` also signs the test executables before CTest launches them. Set `JSD_SIGN_CERT_SHA1` to the thumbprint of a trusted code-signing certificate in the current user's Personal store. The Windows SDK supplies SignTool. `JSD_SIGNTOOL` overrides its path and `JSD_SIGN_TIMESTAMP_URL` overrides the RFC 3161 timestamp service. The build reports signing and verification as a separate stage. [Microsoft code-signing guidance](https://learn.microsoft.com/en-us/windows/apps/develop/smart-app-control/code-signing-for-smart-app-control)
+
 ## OS prerequisites
 
 The scripts detect build tools and desktop headers, then invoke install_deps.sh when needed. This installs compiler/build tools and OS development packages, not a prebuilt engine/SDL/Jolt. Administrative privileges and network access are needed only for missing OS packages. CMake builds use bundled source without network access after prerequisites are installed.

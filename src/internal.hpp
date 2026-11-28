@@ -33,7 +33,7 @@ struct GpuTexture {
     std::vector<unsigned char> pixels;
     std::vector<Mip> mips;
     unsigned compression=0, lastRequested=0;
-    int residentMip=-1, requestedMip=-1;
+    int residentMip=-1, requestedMip=-1, coarseEdge=32;
     float requestDistance=0;
     std::size_t residentBytes=0;
 };
@@ -173,6 +173,7 @@ struct Renderer::Impl {
     std::vector<TargetBuffer> bloomPyramid, bloomScratch;
     unsigned temporalIndex = 0, frameIndex = 0, exposureIndex = 0;
     bool historyValid = false;
+    std::array<float,2> jitter{}, previousJitter{};
     V3 lastEye{}, lastDirection{0, 0, 1};
     std::array<unsigned, 3> gpuQueries{};
     std::array<bool, 3> queryActive{};
@@ -207,7 +208,7 @@ struct Renderer::Impl {
     void drawParticles();
     void drawImages();
     std::vector<Draw> commands;
-    using BatchKey = std::array<unsigned, 36>;
+    using BatchKey = std::array<unsigned, 37>;
     struct PreparedDraw {
         const Draw *source;
         const GpuMesh *mesh;
@@ -313,7 +314,7 @@ struct Renderer::Impl {
     void drawShadows();
     struct LocalShadow {
         uint64_t id=0, sceneStamp=0;
-        unsigned revision=0,lastFrame=0;
+        unsigned revision=0,lastFrame=0,firstReadyFrame=0;
         int light=-1;
         Light spec{};
         Mat4 matrix=Mat4::identity();

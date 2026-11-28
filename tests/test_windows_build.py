@@ -16,6 +16,7 @@ sys.path.insert(0,str(ROOT/'tools'))
 import build_windows as driver
 import build_report
 import project_guard as guard
+import sign_windows
 
 class WindowsBuild(unittest.TestCase):
     def test_visual_studio_and_bundled_cmake(self):
@@ -39,7 +40,7 @@ class WindowsBuild(unittest.TestCase):
 
     def test_check_writes_nothing_and_build_failure_never_installs(self):
         with tempfile.TemporaryDirectory(prefix='engine with spaces ') as temp:
-            root=Path(temp);meta={'project_id':'jsd.engine','version':'0.5.29'}
+            root=Path(temp);meta={'project_id':'jsd.engine','version':'0.5.33'}
             cmake=root/'cmake.exe'
             common=[patch.object(driver,'SOURCE_ROOT',root),
                     patch.dict(os.environ, {'JSD_BUILD_DIR': '', 'JSD_INSTALL_PREFIX': ''}),
@@ -92,5 +93,46 @@ class WindowsBuild(unittest.TestCase):
             self.assertEqual(list(build_report.link_inputs(target, root, {}, {}, files)),
                              [(library.name, library)])
             self.assertEqual(build_report.size_text(library), '7 bytes')
+
+    def test_signing_selects_and_verifies_executables_and_copied_dlls(self):
+        with tempfile.TemporaryDirectory(prefix='signed build ') as temp:
+            root = Path(temp).resolve()
+            (root / 'Release').mkdir()
+            (root / 'sdl').mkdir()
+            app = root / 'Release/game.exe'
+            runtime = root / 'Release/SDL2.dll'
+            sdl = root / 'sdl/SDL2.dll'
+            static = root / 'sdl/SDL2.lib'
+            signtool = root / 'signtool.exe'
+            for path in (app, runtime, sdl, static, signtool):
+                path.touch()
+            targets = [
+                {'type': 'EXECUTABLE', 'artifacts': [{'path': 'Release/game.exe'}]},
+                {'type': 'SHARED_LIBRARY', 'artifacts': [{'path': 'sdl/SDL2.dll'}, {'path': 'sdl/SDL2.lib'}]},
+            ]
+            thumbprint = 'a1' * 20
+            timestamp = 'https://timestamp.example.invalid'
+            with patch.object(sign_windows, 'build_targets', return_value=('Visual Studio', targets, {})), \
+                 patch.dict(os.environ, {'JSD_SIGNTOOL': str(signtool), 'JSD_SIGN_CERT_SHA1': thumbprint,
+                                         'JSD_SIGN_TIMESTAMP_URL': timestamp}), \
+                 patch.object(sign_windows.subprocess, 'run') as run, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                sign_windows.sign(root, 'Release', (runtime,))
+                expected = []
+                for path in sorted((app, runtime, sdl)):
+                    expected.append([str(signtool), 'sign', '/fd', 'SHA256', '/sha1', thumbprint, '/s', 'My',
+                                     '/tr', timestamp, '/td', 'SHA256', str(path)])
+                    expected.append([str(signtool), 'verify', '/pa', '/all', '/tw', str(path)])
+                self.assertEqual([call.args[0] for call in run.call_args_list], expected)
+                self.assertTrue(all(call.kwargs == {'check': True} for call in run.call_args_list))
+
+                run.reset_mock()
+                run.side_effect = subprocess.CalledProcessError(1, [str(signtool), 'sign'])
+                with self.assertRaises(subprocess.CalledProcessError):
+                    sign_windows.sign(root, 'Release')
+                self.assertEqual(run.call_count, 1)
+
+                with patch.dict(os.environ, {'JSD_SIGN_CERT_SHA1': ''}), self.assertRaises(guard.GuardError):
+                    sign_windows.sign(root, 'Release')
 
 if __name__=='__main__':unittest.main()

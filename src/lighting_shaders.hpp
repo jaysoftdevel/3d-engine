@@ -137,10 +137,22 @@ float shadow(vec3 n){
  return value;
 }
 )SHADOW";
+inline const char* emitterShape=R"EMITTER(
+const int lightTexels=5;
+bool spotEmitter(float flags){return (int(flags)&1)!=0;}
+vec3 emitterAlongRay(int record,float flags,vec3 delta,vec3 ray){
+ if(flags<2.)return delta;
+ vec3 span=texelFetch(lightData,record+4).xyz;
+ float along=dot(span,ray),squared=dot(span,span);
+ float offset=(along*max(dot(delta,ray),0.)-dot(span,delta))/max(squared-along*along,.000001);
+ return delta+span*clamp(offset,-1.,1.);
+}
+)EMITTER";
 inline const char* direct=R"DIRECT(
 uniform sampler2D contactDepth;uniform mat4 contactVP,contactInvVP;
 uniform int contactShadows,directSamples,stochasticFrame;
 uniform mat4 localShadowMatrices[4];uniform int localShadowLights[4];uniform vec4 localShadowRanges[4];
+uniform float localShadowBlend[4];
 float localDepth(float d,vec4 range){return range.x*range.y/max(range.y-d*(range.y-range.x),.0001);}
 float mappedLocalVisibility(int index,vec3 p,vec3 n){
  for(int j=0;j<4;j++){if(localShadowLights[j]!=index)continue;
@@ -161,7 +173,7 @@ float mappedLocalVisibility(int index,vec3 p,vec3 n){
   float visible=0.;int taps=shadowQuality<=2?4:8;for(int k=0;k<8;k++){if(k>=taps)break;
    float a=float(k)*2.399963;vec2 offset=vec2(cos(a),sin(a))*sqrt((float(k)+.5)/float(taps))*radius/size;
    visible+=texture(shadowPcf,vec3(clamp(center+offset,tile+1./size,tile+extent-1./size),reference));}
-  return visible/float(taps);
+  return mix(1.,visible/float(taps),localShadowBlend[j]);
  }return 1.;
 }
 float directHash(uvec2 p){uint v=p.x*1664525u+p.y*1013904223u+uint(stochasticFrame)*747796405u;v^=v>>16u;v*=2246822519u;return float(v>>8u)/16777216.;}
@@ -184,17 +196,19 @@ float contactVisibility(vec3 n,vec3 ray,float limit,int steps){
  }return visibility;
 }
 vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
- vec4 a=texelFetch(lightData,index*4);
+ int record=index*lightTexels;
+ vec4 a=texelFetch(lightData,record);
  vec3 delta=a.xyz-P;float dd=dot(delta,delta);
  if(dd>=a.w*a.w||dd<.000001||dot(n,delta)<=0.)return vec3(0);
- vec4 b=texelFetch(lightData,index*4+1),c=texelFetch(lightData,index*4+2),d=texelFetch(lightData,index*4+3);
+ vec4 b=texelFetch(lightData,record+1),c=texelFetch(lightData,record+2),d=texelFetch(lightData,record+3);
  float dist=sqrt(dd),range=max(1.-pow(dist/a.w,4.),0.);
  float attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);
- if(d.y>.5)attenuation*=smoothstep(c.w,d.x,dot(-delta/dist,normalize(c.xyz)));
+ if(spotEmitter(d.y))attenuation*=smoothstep(c.w,d.x,dot(-delta/dist,normalize(c.xyz)));
  if(attenuation<.000001)return vec3(0);
  emitterRadius=d.w;emitterDistance=dist;
- vec3 reflected=reflect(-v,n),towardRay=reflected*max(dot(delta,reflected),0.)-delta;
- emitterSpecular=safeNormal(delta+towardRay*min(1.,d.w/max(length(towardRay),.0001)),delta/dist);
+ vec3 reflected=reflect(-v,n),source=emitterAlongRay(record,d.y,delta,reflected);
+ vec3 towardRay=reflected*max(dot(source,reflected),0.)-source;
+ emitterSpecular=safeNormal(source+towardRay*min(1.,d.w/max(length(towardRay),.0001)),delta/dist);
  float visibility=1.;
  if(receiveShadow!=0 && shadowQuality!=0){
   visibility=mappedLocalVisibility(index,P,geometricNormal);
@@ -211,12 +225,13 @@ vec3 localLighting(vec3 base,vec3 n,vec3 v,float r,float metal){
   result+=evaluateLocal(int(texelFetch(lightIndices,int(range.x+i)).r),base,n,v,r,metal);}return result;}
  float weights[128];float sum=0.;
  for(uint j=0u;j<128u;j++){if(j>=range.y)break;
-  int index=int(texelFetch(lightIndices,int(range.x+j)).r)*4;
+  int index=int(texelFetch(lightIndices,int(range.x+j)).r)*lightTexels;
   vec4 a=texelFetch(lightData,index),b=texelFetch(lightData,index+1),c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);
   vec3 delta=a.xyz-P;float dd=max(dot(delta,delta),.0001),dist=sqrt(dd),nl=max(dot(n,delta/dist),0.);
   float attenuation=pow(max(1.-pow(dist/a.w,4.),0.),2.)/(d.z>.5?max(dd,d.w*d.w):dd+1.);
-  if(d.y>.5)attenuation*=smoothstep(c.w,d.x,dot(-delta/dist,normalize(c.xyz)));
-  vec3 h=safeNormal(v+delta/dist,n);float nh=max(dot(n,h),0.),a2=pow(r,4.);
+  if(spotEmitter(d.y))attenuation*=smoothstep(c.w,d.x,dot(-delta/dist,normalize(c.xyz)));
+  vec3 specDirection=safeNormal(emitterAlongRay(index,d.y,delta,reflect(-v,n)),delta/dist);
+  vec3 h=safeNormal(v+specDirection,n);float nh=max(dot(n,h),0.),a2=pow(r,4.);
   float spec=a2/max(3.141593*pow(nh*nh*(a2-1.)+1.,2.),.000001);
   float weight=max(.00000001,dot(b.rgb,vec3(.2126,.7152,.0722))*b.w*attenuation*nl*(.05+(1.-metal)*.31831+spec*(.04+metal)));
   sum+=weight;weights[j]=sum;

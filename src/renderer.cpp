@@ -479,7 +479,8 @@ void Renderer::begin(const Camera &camera, const Environment &environment) {
             throw std::invalid_argument("Nonfinite camera/environment state");
     if (!std::isfinite(camera.fovDegrees) || camera.fovDegrees < 10 || camera.fovDegrees > 150 ||
         !std::isfinite(camera.nearPlane) || camera.nearPlane <= 0 ||
-        camera.nearPlane >= i.settings().viewDistance || length(camera.direction) < .001f)
+        !std::isfinite(camera.farPlane) || camera.farPlane<0 ||
+        camera.nearPlane >= (camera.farPlane>0?camera.farPlane:i.settings().viewDistance) || length(camera.direction) < .001f)
         throw std::invalid_argument("Invalid camera projection");
     auto &a = environment.atmosphere;
     for (float f : {a.time, a.turbidity, a.cloudCoverage, a.cloudDensity, a.cloudBase, a.cloudThickness,
@@ -570,7 +571,8 @@ void Renderer::submit(const Draw &draw) {
                     draw.material.occlusionStrength})
         if (!std::isfinite(f))
             throw std::invalid_argument("Nonfinite draw state");
-    for(float f:{draw.material.wetness,draw.material.dust,draw.material.sheen,draw.material.wetnessVariation})
+    for(float f:{draw.material.wetness,draw.material.dust,draw.material.sheen,draw.material.wetnessVariation,
+                 draw.material.grazingOpacity})
         if(!std::isfinite(f)||f<0||f>1)throw std::invalid_argument("Invalid material layer weight");
     const auto& detail=draw.material.detail;
     if (!std::isfinite(detail.cellsPerMetre) || detail.cellsPerMetre<0 || detail.cellsPerMetre>1024)
@@ -651,7 +653,7 @@ void Renderer::check() {
         throw std::runtime_error("OpenGL error: " + std::to_string(error));
 }
 void Renderer::Impl::initializeSmaa() {
-    std::string common = "#version 330 core\n#define SMAA_GLSL_3\n#define SMAA_PRESET_HIGH\nuniform vec4 "
+    std::string common = "#version 330 core\n#define SMAA_GLSL_3\n#define SMAA_PRESET_ULTRA\nuniform vec4 "
                          "rtMetrics;\n#define SMAA_RT_METRICS rtMetrics\n";
     auto vertex = [&](const std::string &outputs, const std::string &body) {
         return common + "#define SMAA_INCLUDE_PS 0\n" + smaaReference + "\n" + outputs +

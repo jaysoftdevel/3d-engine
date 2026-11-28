@@ -42,16 +42,37 @@ color=vec4(clamp(background,vec3(0),vec3(60000)),1);normal=vec4(.5,1,.5,1);surfa
 inline const char *particleVertex = R"GLSL(#version 330 core
 layout(location=0)in vec4 centerSize;layout(location=1)in vec4 velocityStretch;
 layout(location=2)in vec4 rgba;layout(location=3)in vec4 properties;
-uniform mat4 vp,view;uniform vec3 right,up;
+uniform mat4 vp,view;uniform vec3 right,up;uniform float projectionHeight;
 out vec2 uv;out vec4 tint;out vec4 options;out float linearDepth;out vec3 world;
-void main(){vec2 corners[6]=vec2[](vec2(-1,-1),vec2(1,-1),vec2(1,1),vec2(-1,-1),vec2(1,1),vec2(-1,1));uv=corners[gl_VertexID];float a=properties.x;vec2 q=mat2(cos(a),-sin(a),sin(a),cos(a))*uv;vec3 along=right,across=up;float extent=1.;if(velocityStretch.w>0.){vec2 v=vec2(dot(velocityStretch.xyz,right),dot(velocityStretch.xyz,up));if(length(v)>.01){v=normalize(v);along=right*v.x+up*v.y;across=right*(-v.y)+up*v.x;extent+=length(velocityStretch.xyz)*velocityStretch.w;}}world=centerSize.xyz+(along*q.x*extent+across*q.y)*centerSize.w;gl_Position=vp*vec4(world,1);linearDepth=-(view*vec4(world,1)).z;tint=rgba;options=properties;}
+void main(){
+ vec2 corners[6]=vec2[](vec2(-1,-1),vec2(1,-1),vec2(1,1),vec2(-1,-1),vec2(1,1),vec2(-1,1));
+ uv=corners[gl_VertexID];float a=properties.x;
+ vec2 q=mat2(cos(a),-sin(a),sin(a),cos(a))*uv;
+ vec3 along=right,across=up;float extent=1.,size=centerSize.w;
+ if(properties.w>3.5){
+  // Resolve a lamp core and soft edge even when the fixture is smaller than one pixel.
+  float z=-(view*vec4(centerSize.xyz,1)).z;
+  size=max(size,2.45*z/projectionHeight);
+ }else if(velocityStretch.w>0.){
+  vec2 v=vec2(dot(velocityStretch.xyz,right),dot(velocityStretch.xyz,up));
+  if(length(v)>.01){v=normalize(v);along=right*v.x+up*v.y;across=right*(-v.y)+up*v.x;extent+=length(velocityStretch.xyz)*velocityStretch.w;}
+ }
+ world=centerSize.xyz+(along*q.x*extent+across*q.y)*size;
+ gl_Position=vp*vec4(world,1);linearDepth=-(view*vec4(world,1)).z;tint=rgba;options=properties;
+}
 )GLSL";
 inline const char *particleFragment = R"GLSL(#version 330 core
 in vec2 uv;in vec4 tint,options;in float linearDepth;in vec3 world;
 uniform sampler2D depthMap;uniform sampler3D noiseVolume;uniform vec2 viewport;
 uniform vec2 depthTerms;uniform vec3 eye,sun,sunColor,skyColor;uniform float sunIntensity;
 layout(location=0)out vec4 color;layout(location=1)out vec4 reactive;
-void main(){float radius=length(uv);if(radius>1.)discard;vec2 screen=gl_FragCoord.xy/viewport;float scene=depthTerms.y/(texture(depthMap,screen).r*2.-1.+depthTerms.x);float fade=clamp((scene-linearDepth)/max(options.y,.001),0.,1.)*tint.a;if(fade<.0014)discard;int style=int(options.w+.5);float alpha=exp(-radius*radius*3.2)*(1.-smoothstep(.72,1.,radius));if(style<2){vec3 q=vec3(uv*1.15+world.xz*.017,options.z*.19);float noise=texture(noiseVolume,q*.46).g*.6+texture(noiseVolume,q*1.4).r*.4;alpha*=smoothstep(.16,.76,noise);if(style==1)alpha*=1.4;}if(style==2)alpha=(1.-smoothstep(.05,1.,abs(uv.y)))*(1.-smoothstep(.35,1.,abs(uv.x)));if(style==3)alpha=(1.-smoothstep(.35,1.,radius));
+void main(){float radius=length(uv);if(radius>1.)discard;vec2 screen=gl_FragCoord.xy/viewport;float scene=depthTerms.y/(texture(depthMap,screen).r*2.-1.+depthTerms.x);float fade=clamp((scene-linearDepth)/max(options.y,.001),0.,1.)*tint.a;if(fade<.0014)discard;int style=int(options.w+.5);
+if(style==4){float core=1.-smoothstep(.11,.48,radius),halo=exp(-radius*radius*4.)*(1.-smoothstep(.68,1.,radius));
+ color=vec4(tint.rgb*fade*(core+.24*halo),0.);
+ // A depth-occluded lamp can use regular AA history, like its opaque fixture.
+ reactive=vec4(0);return;
+}
+float alpha=exp(-radius*radius*3.2)*(1.-smoothstep(.72,1.,radius));if(style<2){vec3 q=vec3(uv*1.15+world.xz*.017,options.z*.19);float noise=texture(noiseVolume,q*.46).g*.6+texture(noiseVolume,q*1.4).r*.4;alpha*=smoothstep(.16,.76,noise);if(style==1)alpha*=1.4;}if(style==2)alpha=(1.-smoothstep(.05,1.,abs(uv.y)))*(1.-smoothstep(.35,1.,abs(uv.x)));if(style==3)alpha=(1.-smoothstep(.35,1.,radius));
 alpha*=fade;if(alpha<.002)discard;vec3 radiance=tint.rgb;if(style<2){float phase=.12+.4*pow(max(dot(normalize(world-eye),sun),0.),8.);radiance*=skyColor*.8+sunColor*sunIntensity*phase;}color=vec4(radiance*alpha,style==2?0.:alpha);reactive=vec4(0,0,0,1);}
 )GLSL";
 inline const char *imageVertex = R"GLSL(#version 330 core

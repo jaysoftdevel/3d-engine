@@ -1,5 +1,6 @@
 #include "cinematic_tests.hpp"
 #include "lighting_tests.hpp"
+#include "anti_aliasing_tests.hpp"
 #include "camera_collision_tests.hpp"
 #include "procedural_surface_tests.hpp"
 #include "light_bounds_tests.hpp"
@@ -94,6 +95,7 @@ int main(int argc, char **argv) {
             Platform platform(true, 640, 360);
             Renderer renderer(platform, GraphicsSettings::legacy());
             lightingGraphicsTests(renderer,test);
+            antiAliasingGraphicsTests(renderer,test);
             proceduralSurfaceTests(renderer,test);
             std::vector<unsigned char> pixels(2048 * 1024 * 4, 180);
             auto texture = renderer.createTexture(2048, 1024, pixels);

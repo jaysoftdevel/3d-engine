@@ -24,6 +24,12 @@ All presets use the native output resolution (`render_scale=1`) and textured mod
 
 Matching general settings files are in `configs/minimal.ini`, `low.ini`, `medium.ini`, `high.ini`, and `max.ini`. Applications may use `rf::gfx::graphicsPreset(GraphicsPreset::High)` or the `GraphicsSettings::minimal/low/medium/high/max` factories. Existing `legacy`, `balanced`, and `ultra` factories remain available.
 
+## Anti-aliasing
+
+Temporal AA accumulates 16 subpixel phases at the output resolution. The resolve separates projection jitter from motion and checks reprojected depth per history tap. A variance clamp controls history at thin features and disocclusions. Transparent surfaces contribute a mask weighted by opacity. The temporal path retains floating-point color through the resolve, and sharpening is reduced along high-contrast edges.
+
+SMAA uses the longer diagonal search and corner handling from the bundled Ultra preset. Full materials widen very sharp highlights where the filtered normal varies across a pixel. FXAA and MSAA remain available through the same settings fields.
+
 ## Autofocus
 
 When depth of field is enabled, autofocus is on by default. It measures a small nine-sample region around the camera's center using the resolved scene depth. The median rejects isolated edges; a 0.2% dead band avoids small focus fluctuations. Focus moves exponentially toward the subject using real frame time and reacquires immediately after a camera cut or history reset. Looking at empty sky moves focus toward the view-distance limit.

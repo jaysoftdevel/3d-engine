@@ -114,9 +114,11 @@ bool Renderer::requestMesh(MeshId id,float distanceMetres) {
     return i.meshes.contains(id.value);
 }
 
-TextureId Renderer::stageTexture(int w,int h,std::span<const unsigned char> rgba,bool srgb,bool compress) {
+TextureId Renderer::stageTexture(int w,int h,std::span<const unsigned char> rgba,bool srgb,bool compress,int coarseEdge) {
     if (w<=0 || h<=0 || w>4096 || h>4096 || std::size_t(w)*h*4!=rgba.size())
         throw std::invalid_argument("Invalid staged texture dimensions");
+    if (coarseEdge<1 || coarseEdge>4096)
+        throw std::invalid_argument("Invalid staged texture coarse edge");
     if (compress)
         for (std::size_t i=3;i<rgba.size();i+=4)
             if (rgba[i]!=255) throw std::invalid_argument("Compressed staged textures require opaque texels");
@@ -125,6 +127,7 @@ TextureId Renderer::stageTexture(int w,int h,std::span<const unsigned char> rgba
     texture.width=w;
     texture.height=h;
     texture.srgb=srgb;
+    texture.coarseEdge=coarseEdge;
     if (compress && i.bc1 && (!srgb || i.bc1Srgb)) texture.compression=srgb?0x8C4C:0x83F0;
     std::vector<unsigned char> pixels(rgba.begin(),rgba.end());
     for (;;) {
@@ -192,15 +195,16 @@ void Renderer::Impl::uploadMip(GpuTexture& t,int level) {
 
 void Renderer::Impl::refreshStreamTexture(GpuTexture& t) {
     const int cap=textureMip(t,caps.maxTextureSize);
-    const int coarse=textureMip(t,32);
+    const int coarse=textureMip(t,t.coarseEdge);
     if (!t.object || t.residentMip<cap) {
         if (t.object) gl.DeleteTextures(1,&t.object);
         gl.GenTextures(1,&t.object);
         t.residentBytes=0;
+        t.residentMip=static_cast<int>(t.mips.size());
         gl.BindTexture(GL_TEXTURE_2D,t.object);
-        gl.TexParameteri(GL_TEXTURE_2D,0x813D,static_cast<int>(t.mips.size())-1);
-        for (int level=static_cast<int>(t.mips.size())-1;level>=coarse;--level) uploadMip(t,level);
+        gl.TexParameteri(GL_TEXTURE_2D,0x813D,t.residentMip-1);
     }
+    for (int level=t.residentMip-1;level>=coarse;--level) uploadMip(t,level);
     gl.BindTexture(GL_TEXTURE_2D,t.object);
     gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,0x2703);
     gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
@@ -255,7 +259,7 @@ void Renderer::Impl::streamResources() {
     }
     if (frameIndex%32u==0) for (auto& [id,t]:textures) {
         (void)id;
-        if (t.mips.empty() || frameIndex-t.lastRequested<=retainFrames || t.residentMip>=textureMip(t,32)) continue;
+        if (t.mips.empty() || frameIndex-t.lastRequested<=retainFrames || t.residentMip>=textureMip(t,t.coarseEdge)) continue;
         gl.DeleteTextures(1,&t.object);
         t.object=0;
         refreshStreamTexture(t);

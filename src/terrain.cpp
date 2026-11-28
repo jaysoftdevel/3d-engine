@@ -150,7 +150,7 @@ void Renderer::Impl::streamTerrain() {
     stats.pendingTerrainJobs = pending.size();
 }
 void Renderer::Impl::drawTerrain(bool shadow, bool depthOnly) {
-    if (shadow && !terrainSpec.material.castShadow)
+    if (shadow && (!terrainSpec.material.castShadow || (localShadowPass && !terrainSpec.material.castLocalShadow)))
         return;
     const bool opaque = terrainSpec.material.alphaMode == AlphaMode::Opaque;
     if (depthOnly && !opaque)

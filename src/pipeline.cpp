@@ -147,7 +147,7 @@ void Renderer::Impl::allocate() {
     lit = target();
     if (settings().depthOfField != Quality::Off)
         dof = target();
-    display = target(GL_RGBA8);
+    display = target(settings().antiAliasing==AntiAliasing::TAA?GL_RGBA16F:GL_RGBA8);
     gl.GenFramebuffers(1, &transparentFbo);
     gl.BindFramebuffer(GL_FRAMEBUFFER, transparentFbo);
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, lit.texture, 0);
@@ -283,6 +283,7 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
     V3 constantOrm{1,1,1};if(settings().textureQuality==TextureQuality::Lowest){auto orm=textures.find(m.ormTexture.value);if(orm!=textures.end()&&orm->second.averageReady)constantOrm={orm->second.average[0],orm->second.average[1],orm->second.average[2]};}
     integer(p,"surfaceKind",int(m.surface));integer(p,"surfaceSeed",int(m.surfaceSeed));integer(p,"surfaceWorld",m.surfaceWorld);integer(p,"surfaceUV",m.surfaceUV);
     const bool procedural=m.surface!=SurfaceKind::Textured;
+    scalar(p,"grazingOpacity",m.grazingOpacity);
     if(p==minimalProgram){scalar(p,"normalScale",m.normalScale);scalar(p,"windStrength",m.windStrength);scalar(p,"alphaCutoff",m.alphaCutoff);integer(p,"alphaMode",int(m.alphaMode));integer(p,"doubleSided",m.doubleSided);integer(p,"textureProjection",int(m.projection));scalar(p,"textureScale",m.textureScale);scalar(p,"roughness",std::clamp(m.roughness*(procedural?1:constantOrm.y),.06f,1.f));scalar(p,"metallic",std::clamp(m.metallic*(procedural?1:constantOrm.z),0.f,1.f));vector(p,"emissive",{m.emissive.r,m.emissive.g,m.emissive.b});auto a=textures.find(m.albedoTexture.value),e=textures.find(m.emissiveTexture.value);integer(p,"textured",!procedural&&a!=textures.end());integer(p,"hasEmissive",e!=textures.end());sampler(p,"albedoMap",a==textures.end()?0:a->second.object,0);sampler(p,"emissiveMap",e==textures.end()?0:e->second.object,1);return;}
     scalar(p,"wetness",m.wetness);scalar(p,"dust",m.dust);scalar(p,"sheen",m.sheen);scalar(p,"anisotropy",m.anisotropy);
     const bool lowest=settings().textureQuality==TextureQuality::Lowest;
@@ -436,7 +437,8 @@ void Renderer::Impl::prepareCommands() {
                         bits(a.clearcoatRoughness),
                         bits(a.windStrength),
                         bits(a.occlusionStrength),unsigned(a.surface),a.surfaceSeed,unsigned(a.surfaceWorld),bits(a.wetness),bits(a.dust),bits(a.sheen),bits(a.anisotropy),unsigned(a.surfaceUV),
-                        bits(a.detail.cellsPerMetre),bits(a.detail.color),bits(a.detail.relief),bits(a.detail.roughness),bits(a.wetnessVariation)};
+                        bits(a.detail.cellsPerMetre),bits(a.detail.color),bits(a.detail.relief),bits(a.detail.roughness),
+                        bits(a.wetnessVariation),bits(a.grazingOpacity)};
     };
     const auto &meshLookup = std::as_const(meshes);
     const auto &motionLookup = std::as_const(previousModels);
@@ -514,7 +516,8 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
     };
     for (auto index : transparent ? transparentOrder : opaqueOrder) {
         const auto &draw = prepared[index];
-        if (shadow && !draw.source->material.castShadow)
+        if (shadow && (!draw.source->material.castShadow ||
+                       (localShadowPass && !draw.source->material.castLocalShadow)))
             continue;
         if (depthOnly && draw.source->material.alphaMode != AlphaMode::Opaque)
             continue;
@@ -648,8 +651,10 @@ void Renderer::Impl::pipeline() {
         }
     }
     view = lookAt(camera.position, camera.position + camera.direction);
+    const float farDistance=camera.farPlane>0?camera.farPlane:settings().viewDistance;
     projection = perspective(camera.fovDegrees * pi / 180, float(outputWidth) / outputHeight,
-                             camera.nearPlane, settings().viewDistance);
+                             camera.nearPlane, farDistance);
+    jitter={};
     if (settings().antiAliasing == AntiAliasing::TAA) {
         auto halton = [](unsigned n, unsigned base) {
             float value = 0, factor = 1;
@@ -659,13 +664,16 @@ void Renderer::Impl::pipeline() {
             }
             return value;
         };
-        projection.m[8] += (halton(frameIndex % 8 + 1, 2) - .5f) * 2 / width;
-        projection.m[9] += (halton(frameIndex % 8 + 1, 3) - .5f) * 2 / height;
+        jitter={(.5f-halton(frameIndex%16+1,2))/width,(.5f-halton(frameIndex%16+1,3))/height};
+        // Perspective divides by -z, so these entries move the image by +jitter UV.
+        projection.m[8]-=2.f*jitter[0];
+        projection.m[9]-=2.f*jitter[1];
     }
     vp = projection * view;
     if (!historyValid) {
         previousVP = vp;
         previousView = view;
+        previousJitter=jitter;
     }
     stats.lightweightRendering=compactScene;stats.sceneColorAttachments=compactScene?1:6;
     prepareCommands();
@@ -731,7 +739,7 @@ void Renderer::Impl::pipeline() {
     matrix(skyProgram, "invProjection", invProjection);
     matrix(skyProgram, "invView", inverse(view));
     matrix(skyProgram, "previousVP", previousVP);
-    scalar(skyProgram, "farDistance", settings().viewDistance);
+    scalar(skyProgram, "farDistance", farDistance);
     matrix(skyProgram,"starOrientation",environment.stars.orientation);
     const float daylight=std::clamp((normalized(environment.sunDirection).y+.10f)/.22f,0.f,1.f);
     const float visibility=environment.atmosphere.enabled?1.f-daylight*daylight*(3.f-2.f*daylight):1.f;
@@ -851,7 +859,10 @@ void Renderer::Impl::pipeline() {
             unsigned reactiveOutputs[] = {0, 0, GL_COLOR_ATTACHMENT0 + 2, 0,0,0};
             gl.DrawBuffers(6, reactiveOutputs);
             gl.ColorMask(0, 0, 0, 1);
+            gl.Enable(GL_BLEND);
+            gl.BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             drawCommands(reactiveProgram, vp, false, true);
+            gl.Disable(GL_BLEND);
             gl.ColorMask(1, 1, 1, 1);
         }
         gl.DepthMask(1);
@@ -869,7 +880,7 @@ void Renderer::Impl::pipeline() {
             sampler(focusProgram, "previous", focus[focusIndex].texture, 1);
             projectionTerms(focusProgram, false);
             gl.Uniform2f(uniform(focusProgram, "pixel"), 1.f / width, 1.f / height);
-            scalar(focusProgram, "farDistance", settings().viewDistance);
+            scalar(focusProgram, "farDistance", farDistance);
             scalar(focusProgram, "dt", std::clamp(environment.deltaSeconds, 0.f, .25f));
             scalar(focusProgram, "speed", settings().focusAdaptation);
             integer(focusProgram, "valid", focusValid);
@@ -929,6 +940,7 @@ void Renderer::Impl::pipeline() {
     gl.Viewport(0, 0, outputWidth, outputHeight);
     previousVP = vp;
     previousView = view;
+    previousJitter=jitter;
     lastEye = camera.position;
     lastDirection = camera.direction;
     previousModels.clear();

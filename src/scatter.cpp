@@ -45,7 +45,7 @@ void Renderer::Impl::drawScatter(bool shadow,bool depthOnly){
  unsigned p=shadow||depthOnly?scatterShadowProgram:compactScene?scatterMinimalProgram:scatterProgram;
  common(p,shadow?lightVP:vp);
  for(auto&s:scatterCommands){
-  if(shadow&&!s.material.castShadow)continue;
+  if(shadow&&(!s.material.castShadow||(localShadowPass&&!s.material.castLocalShadow)))continue;
   if(depthOnly&&s.material.alphaMode!=AlphaMode::Opaque)continue;
   material(p,s.material);bind(p,"scatterHeight",scatterCache.at(s.id).height,16,GL_TEXTURE_2D);
   vector(p,"scatterCenter",s.center);vector(p,"scatterExtent",s.halfExtent);integer(p,"scatterSeed",int(s.seed));

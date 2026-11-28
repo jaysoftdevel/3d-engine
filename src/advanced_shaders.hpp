@@ -7,13 +7,68 @@ inline const char *motionBlur = R"GLSL(#version 330 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source,motionMap,depthMap,surfaceMap;uniform vec2 size;uniform int samples;uniform float strength;
 void main(){vec2 velocity=texture(motionMap,texcoord).xy*strength;float pixels=length(velocity*size);velocity*=min(1.,24./max(pixels,.001));if(pixels<1.5||texture(surfaceMap,texcoord).a>.5){color=texture(source,texcoord);return;}vec3 total=vec3(0);float weights=0.,depth=texture(depthMap,texcoord).r;for(int i=0;i<17;i++){if(i>=samples)break;float t=float(i)/float(samples-1)-.5;vec2 uv=texcoord+velocity*t;float w=exp(-abs(texture(depthMap,uv).r-depth)*2000.);total+=texture(source,uv).rgb*w;weights+=w;}color=vec4(total/max(weights,.001),1);})GLSL";
 inline const char *taa = R"GLSL(#version 330 core
-in vec2 texcoord;out vec4 color;uniform sampler2D source,history,motionMap,surfaceMap;uniform vec2 pixel;uniform float weight;uniform int valid;
-void main(){vec3 current=texture(source,texcoord).rgb;vec4 motion=texture(motionMap,texcoord);vec2 oldUV=texcoord-motion.xy;vec4 old=texture(history,oldUV);vec3 minimum=current,maximum=current;for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec3 value=texture(source,texcoord+vec2(x,y)*pixel).rgb;minimum=min(minimum,value);maximum=max(maximum,value);}vec3 clamped=clamp(old.rgb,minimum,maximum);float difference=abs(old.a-motion.z),confidence=valid!=0&&all(greaterThanEqual(oldUV,vec2(0)))&&all(lessThanEqual(oldUV,vec2(1)))&&difference<max(.12,abs(motion.z)*.02)?1.:0.;confidence*=1.-clamp(texture(surfaceMap,texcoord).a,0.,1.);float blend=weight*confidence*exp(-length(motion.xy/pixel)*.075);color=vec4(mix(current,clamped,blend),motion.w);})GLSL";
+in vec2 texcoord;out vec4 color;
+uniform sampler2D source,history,motionMap,surfaceMap;
+uniform vec2 pixel;uniform vec4 jitter;uniform float weight;uniform int valid;
+vec3 toYCoCg(vec3 c){return vec3(dot(c,vec3(.25,.5,.25)),.5*(c.r-c.b),.5*c.g-.25*(c.r+c.b));}
+vec3 toRGB(vec3 c){return vec3(c.x+c.y-c.z,c.x+c.z,c.x-c.y-c.z);}
+void main(){
+ vec2 uv=texcoord+jitter.xy;
+ vec3 current=texture(source,uv).rgb;
+ ivec2 size=textureSize(motionMap,0),at=clamp(ivec2(floor(uv*vec2(size))),ivec2(0),size-1);
+ vec4 motion=texelFetch(motionMap,at,0);
+ color=vec4(current,motion.w);
+ if(valid==0||motion.z<=0.||motion.w<=0.)return;
+ vec2 velocity=motion.xy-jitter.xy+jitter.zw,oldUV=texcoord-velocity;
+ if(any(isnan(oldUV))||any(lessThan(oldUV,vec2(0)))||any(greaterThan(oldUV,vec2(1))))return;
+
+ // Filter only previous samples that belong to the reprojected surface.
+ ivec2 historySize=textureSize(history,0);
+ vec2 p=oldUV*vec2(historySize)-.5,f=fract(p);
+ ivec2 origin=ivec2(floor(p));
+ float depthTolerance=max(.06,motion.z*.014),coverage=0.;
+ vec3 oldColor=vec3(0);
+ for(int y=0;y<2;++y)for(int x=0;x<2;++x){
+  vec4 tap=texelFetch(history,clamp(origin+ivec2(x,y),ivec2(0),historySize-1),0);
+  float tapWeight=(x==0?1.-f.x:f.x)*(y==0?1.-f.y:f.y);
+  tapWeight*=1.-smoothstep(depthTolerance,depthTolerance*2.,abs(tap.a-motion.z));
+  oldColor+=tap.rgb*tapWeight;
+  coverage+=tapWeight;
+ }
+ float motionPixels=length(velocity/pixel);
+ // Retain partial coverage on static hairlines that move in and out of a sample with jitter.
+ float silhouette=(1.-coverage)*.52*(1.-smoothstep(.08,.85,motionPixels));
+ if(silhouette>0.){
+  oldColor+=texture(history,oldUV).rgb*silhouette;
+  coverage+=silhouette;
+ }
+ if(coverage<.06)return;
+ vec3 center=toYCoCg(current),low=center,high=center,mean=vec3(0),square=vec3(0);
+ for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
+  vec3 tap=toYCoCg(texture(source,uv+vec2(x,y)*pixel).rgb);
+  low=min(low,tap);high=max(high,tap);mean+=tap/9.;square+=tap*tap/9.;
+ }
+ vec3 spread=sqrt(max(vec3(0),square-mean*mean))*1.65+vec3(.006,.004,.004);
+ vec3 bounded=clamp(toYCoCg(oldColor/coverage),max(low,mean-spread),min(high,mean+spread));
+ float reactive=texture(surfaceMap,uv).a;
+ float blend=weight*sqrt(coverage)*(1.-reactive)/(1.+motionPixels*.065);
+ color.rgb=clamp(mix(current,toRGB(bounded),blend),0.,1.);
+})GLSL";
 inline const char *upscale = R"GLSL(#version 330 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source;uniform float sharpening;uniform vec2 pixel;uniform int sameSize;
 vec4 cubic(float v){float v2=v*v,v3=v2*v;return vec4(-.5*v+v2-.5*v3,1.-2.5*v2+1.5*v3,.5*v+2.*v2-1.5*v3,-.5*v2+.5*v3);}
 vec3 sampleCubic(vec2 uv){vec2 size=vec2(textureSize(source,0)),p=uv*size-.5,base=floor(p),f=fract(p);vec4 cx=cubic(f.x),cy=cubic(f.y);vec3 c=vec3(0);for(int y=0;y<4;y++)for(int x=0;x<4;x++)c+=texture(source,(base+vec2(x-1,y-1)+.5)/size).rgb*cx[x]*cy[y];return c;}
-void main(){vec3 center=sameSize!=0?texture(source,texcoord).rgb:sampleCubic(texcoord),blur=(texture(source,texcoord+vec2(pixel.x,0)).rgb+texture(source,texcoord-vec2(pixel.x,0)).rgb+texture(source,texcoord+vec2(0,pixel.y)).rgb+texture(source,texcoord-vec2(0,pixel.y)).rgb)*.25;color=vec4(clamp(center+(center-blur)*sharpening,0.,1.),1);})GLSL";
+void main(){
+ vec3 base=texture(source,texcoord).rgb;
+ if(sameSize!=0&&sharpening<=0.){color=vec4(base,1);return;}
+ vec3 a=texture(source,texcoord+vec2(pixel.x,0)).rgb,b=texture(source,texcoord-vec2(pixel.x,0)).rgb;
+ vec3 c=texture(source,texcoord+vec2(0,pixel.y)).rgb,d=texture(source,texcoord-vec2(0,pixel.y)).rgb;
+ vec3 low=min(base,min(min(a,b),min(c,d))),high=max(base,max(max(a,b),max(c,d)));
+ float contrast=dot(high-low,vec3(.25,.5,.25));
+ vec3 center=sameSize!=0?base:clamp(sampleCubic(texcoord),low,high);
+ float amount=sharpening*(1.-.86*smoothstep(.07,.38,contrast));
+ color=vec4(clamp(center+(center-(a+b+c+d)*.25)*amount,low,high),1);
+})GLSL";
 inline const char *bloom = R"GLSL(#version 330 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source,exposureMap;uniform float threshold,exposureEV;uniform int first,autoExposure;
 void main(){vec2 pixel=1./vec2(textureSize(source,0));vec3 c=vec3(0);for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++)c+=texture(source,texcoord+vec2(x,y)*pixel).rgb/9.;

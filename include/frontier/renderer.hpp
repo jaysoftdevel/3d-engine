@@ -10,7 +10,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.29";
+inline constexpr const char *Version = "0.5.33";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -65,6 +65,10 @@ struct Material {
     MaterialDetail detail{};
     // Weight of the optional water-retention mask in the alpha channel of the ORM map.
     float wetnessVariation = 0;
+    // Moving props can keep sun and contact shadows without invalidating cached spot shadows.
+    bool castLocalShadow = true;
+    // Blended glass can grow more reflective and opaque at grazing angles.
+    float grazingOpacity = 0;
 };
 // Screen-width, depth-tested engineering guides, composited after temporal AA.
 struct LineSegment { V3 a{},b{}; Color color{}; float width=1; };
@@ -80,6 +84,8 @@ struct Camera {
     V3 position{12, 6, -20}, direction{-.3f, -.15f, 1};
     float fovDegrees = 70, nearPlane = .08f;
     std::optional<CameraOptics> optics;
+    // Zero uses the view distance. A longer clip plane can keep distant light sprites visible.
+    float farPlane = 0;
 };
 struct Atmosphere {
     bool enabled = false;
@@ -148,6 +154,11 @@ struct Light {
     bool castShadow = false;
     uint64_t shadowId = 0;
     unsigned shadowRevision = 0;
+    // Frames to fade in a newly selected map. Zero applies it as soon as it is ready.
+    unsigned shadowBlendFrames = 0;
+    float shadowStrength = 1;
+    // Vector from the center to one end of an elongated emitter, in world metres.
+    V3 sourceSpan{};
 };
 // Helpers accept luminous flux in lumens; returned intensity is candela.
 Light pointLightLumens(V3 position,float lumens,float rangeMetres,Color color={});
@@ -197,7 +208,7 @@ struct ProceduralScatter {
     std::array<AABB,2> exclusions{};
 };
 
-enum class ParticleStyle { Dust, Steam, Spark, Sand };
+enum class ParticleStyle { Dust, Steam, Spark, Sand, Light };
 struct ParticleSprite {
     V3 position{}, velocity{};
     Color color{};
@@ -216,6 +227,8 @@ struct Statistics {
     double cpuMilliseconds = 0, gpuMilliseconds = 0;
     bool temporalHistoryValid = false;
     unsigned particleSprites = 0, particleDrawCalls = 0;
+    unsigned lightSprites = 0;
+    float farthestLightSpriteMetres = 0;
     unsigned preparationWorkers = 1;
     double preparationMilliseconds = 0;
     bool lightweightRendering = false;
@@ -262,7 +275,9 @@ class Renderer {
     TextureId createTexture(int width, int height, std::span<const unsigned char> rgba, bool srgb = true);
     // Coarse-to-fine streaming. Opaque color uses BC1 where available.
     // Disable compression for alpha-bearing textures and independent packed material channels.
-    TextureId stageTexture(int width,int height,std::span<const unsigned char> rgba,bool srgb=true,bool compress=true);
+    // A larger coarse edge keeps atlas tiles legible before higher mips arrive.
+    TextureId stageTexture(int width,int height,std::span<const unsigned char> rgba,bool srgb=true,bool compress=true,
+                           int coarseEdge=32);
     void requestTexture(TextureId texture,int edgePixels,float distanceMetres=0);
     void destroyTexture(TextureId);
     std::pair<int, int> textureDimensions(TextureId) const;

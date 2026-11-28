@@ -1,5 +1,19 @@
 # Reflections, lighting and scenery
 
+## Linear emitters
+
+Set `Light::sourceSpan` to the world-space vector from the fixture center to one end, in metres. The full emitter length is twice the length of this vector. The default zero vector describes a spherical source. `sourceRadiusMetres` sets the thickness and softness of highlights. Light range, cone falloff, and the shadow map use the fixture center.
+
+```cpp
+auto canopy = rf::gfx::spotLightLumens({0, 2.8f, 0}, {0, -1, 0}, 640.f, 9.8f,
+    .41f, 1.05f, rf::gfx::lightColorTemperature(2960.f));
+canopy.sourceSpan = {1.3f, 0, 0};
+canopy.sourceRadiusMetres = .065f;
+renderer.light(canopy);
+```
+
+JSD projects store `components.sourceSpan` as a local-space three-element array. The runtime applies the light object's world transform to the span, so moving or rotating its parent keeps the highlight aligned with the fixture.
+
 ## Photographic skies and local atmosphere in 0.5.28
 
 Load an HDR equirectangular image with `jsd::loadHdr` and create its environment once. Vary the two image weights from 0 to 1 as gameplay changes. `imageBackgroundWeight` controls the visible dome. `imageLightingWeight` controls irradiance, specular fallback, and the sky captured by local reflection probes. `imageRotation` rotates those paths together in radians. Probes retain their last complete capture while significant lighting changes trigger a new capture over subsequent frames.
@@ -41,6 +55,16 @@ Disable compression for linear normal and packed ORM maps to retain independent 
 The reflection pass traces the base and top coat at their own roughness. Reflection reconstruction and history reject samples across depth, normal, and roughness changes. A directional sky fallback and cached local probes supply offscreen radiance. Custom full-material fragment shaders can write coat roughness to the alpha of the normal attachment and coat weight to the alpha of the base color attachment.
 
 Sun cascades filter around the receiver plane and use world-scale occluder distances to estimate penumbra width. `Environment::sunAngularRadius` sets the apparent emitter radius in radians. Projects can set `environment.sunAngularRadius`. Nearby geometry adds depth-based contact shadows. Spotlight depth bias scales with the projected texel footprint, and finite light sources broaden direct highlights.
+
+### Shadows for moving vehicles
+
+Local shadow maps use the geometry and terrain near each spotlight to decide when they need to redraw. Set `Material::castLocalShadow` to `false` on moving car bodies, wheels, or similar props to retain sun and contact shadows while reusing the nearby spotlights' maps. Static casters continue to occlude spotlights. Set `Light::shadowBlendFrames` to fade in a map when a spotlight takes over an atlas slot. The default applies the shadow as soon as the map is ready.
+
+### Distant fixtures
+
+Submit `ParticleStyle::Light` through `Renderer::particles` for a depth-tested, emissive sprite with a minimum screen footprint. The sprite contributes to the HDR scene and regular bloom. Supply actual radiance and opacity in `ParticleSprite::color` and the fixture's world-space radius in `size`. Rendering a light sprite leaves the tiled analytic-light budget available for illumination and shadows. `Statistics::lightSprites` and `farthestLightSpriteMetres` report the submitted appearances.
+
+Set `Camera::farPlane` when the sprite clip range should extend beyond the geometry view distance. Leave it at zero to use the configured view distance for both. `Light::shadowStrength` accepts a weight from zero to one so the shadow can fade as the viewer approaches or leaves an authored fixture. It multiplies the regular map publication fade.
 
 Version 0.5.10 adds cached spotlight scene shadows, finite-emitter highlights, indirect-only ambient occlusion and improved exposure/bloom. See [LIGHTING-0.5.10.md](LIGHTING-0.5.10.md) for API examples, shadow-atlas changes, profiling and limits. The feature comparison below describes the original 0.5.8 foundation; the 0.5.10 additions remain custom raster and screen-space techniques.
 
@@ -96,6 +120,14 @@ Create detail geometry with `Renderer::stageMesh`. Request it before submission 
 Use `stageTexture` for opaque RGB layers. It builds a complete mip chain, compresses opaque color mips to BC1 on capable drivers, and uploads a coarse mip tail immediately. `requestTexture` requests a finer edge size subject to the renderer texture-quality cap. Finer levels upload under a 512 KiB frame target. A mip larger than that target can upload on its own. Unsupported formats use RGBA and the same residency rules. Statistics report compressed bytes and per-frame geometry and texture uploads.
 
 The full material path now has six color attachments, including albedo/coat and direct-light radiance used to avoid blurring generated surface detail during denoising. The minimal path retains one. Custom full-material fragment shaders need location 4 for base RGB/coat and location 5 for local direct radiance to participate in the new buffer contract. Antialiasing, render scale and quality controls remain available. First captures, shadow rendering and material sampling have real GPU costs; no target-hardware FPS improvement is claimed.
+
+## Glazing
+
+For `AlphaMode::Blend`, set `albedo.a` to the base opacity and `Material::grazingOpacity` to a weight from 0 to 1. The weight increases opacity as the viewing direction approaches the plane of the glass. Geometry behind the pane can stay visible from the front. The pane still uses the material's lighting, roughness and clearcoat settings. Use a recessed pane and render the room behind it as opaque geometry.
+
+The default weight is zero. In a project file, set `grazingOpacity` in the surface's `engine` object. The same field is saved when capturing a project from a renderer.
+
+Set the optional `coarseEdge` argument of `Renderer::stageTexture` for an atlas that needs more than 32 pixels to show its individual tiles. It controls the initial mip tail and the resolution retained after idle eviction, within the selected texture quality cap. Finer mips still use the upload budget.
 
 ## Materials and volumes
 

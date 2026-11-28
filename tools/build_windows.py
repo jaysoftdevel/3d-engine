@@ -12,6 +12,7 @@ os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 from project_guard import (GuardError, build_path, cache_values, install_prefix,
                            no_symlinks, operation_lock, require, source)
 from build_report import BuildReport, run_stage
+from sign_windows import signing_settings
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 IS_WINDOWS = os.name == 'nt'
 GENERATORS = {18: 'Visual Studio 18 2026', 17: 'Visual Studio 17 2022'}
@@ -66,11 +67,11 @@ def select_toolchain(explicit_cmake=None, explicit_generator=None):
         '(or the Visual Studio CMake component). Use --cmake PATH or --generator NAME if needed. '
         + '; '.join(diagnostics))
 
-def run(root, configuration, jobs, test, install, check=False, cmake=None, generator=None):
+def run(root, configuration, jobs, test, install, check=False, cmake=None, generator=None, sign=False):
     require(jobs > 0, 'Jobs must be positive')
     root = no_symlinks(root).resolve()
     require(root == SOURCE_ROOT, 'Build driver belongs to another source tree')
-    meta = source(root,'jsd.engine','0.5.29')
+    meta = source(root,'jsd.engine','0.5.33')
     cmake, generator, instance = select_toolchain(cmake,generator)
     folder = 'windows-vs2026' if generator == GENERATORS[18] else 'windows-vs2022'
     build = build_path(root,Path(os.environ.get('JSD_BUILD_DIR') or root/'build'/folder),meta)
@@ -83,11 +84,13 @@ def run(root, configuration, jobs, test, install, check=False, cmake=None, gener
     if instance and cache.get('CMAKE_GENERATOR_INSTANCE'):
         require(Path(cache['CMAKE_GENERATOR_INSTANCE'].split(',')[0]).resolve() == Path(instance).resolve(),
                 f'Build cache belongs to a different Visual Studio installation: {build}')
-    print(f'Engine 0.5.29 / {generator} / x64 / {configuration}\nCMake: {cmake}\nBuild: {build}',flush=True)
+    print(f'Engine 0.5.33 / {generator} / x64 / {configuration}\nCMake: {cmake}\nBuild: {build}',flush=True)
+    if sign:
+        signing_settings()
     if check:
         print('Preflight passed; no files changed.'); return
     with operation_lock(root):
-        meta = source(root,'jsd.engine','0.5.29')
+        meta = source(root,'jsd.engine','0.5.33')
         build_path(root,build,meta); install_prefix(root,prefix,meta)
         build.mkdir(parents=True,exist_ok=True)
         # Claim ownership before logs appear in a fresh guarded build directory.
@@ -102,6 +105,8 @@ def run(root, configuration, jobs, test, install, check=False, cmake=None, gener
             report.run('Configure', configure)
             report.run('Build', [cmake, '--build', str(build), '--config', configuration,
                                  '--parallel', str(jobs), '--verbose'])
+            if sign:
+                report.run('Sign', [sys.executable, '-B', str(root/'tools/sign_windows.py'), str(build), configuration])
             if test:
                 ctest = Path(cmake).with_name('ctest.exe')
                 require(ctest.is_file(), f'ctest.exe is missing beside {cmake}')
@@ -119,16 +124,17 @@ def main():
     parser.add_argument('--test',action='store_true')
     parser.add_argument('--install',action='store_true')
     parser.add_argument('--check',action='store_true')
+    parser.add_argument('--sign',action='store_true',help='sign executables and runtime DLLs with Windows SignTool')
     parser.add_argument('--cmake')
     parser.add_argument('--generator',choices=tuple(GENERATORS.values()))
     args = parser.parse_args()
     require(IS_WINDOWS,'Use build.sh on Linux; the batch installer requires Windows')
     if args.mode == 'Clean':
-        require(not any((args.configuration, args.jobs is not None, args.test, args.install, args.check, args.cmake, args.generator)),
+        require(not any((args.configuration, args.jobs is not None, args.test, args.install, args.check, args.cmake, args.generator, args.sign)),
                 'clean accepts no additional options')
         require(args.root.resolve() == SOURCE_ROOT,'Build driver belongs to another source tree')
         from build_project import run as clean_project
-        clean_project(SOURCE_ROOT,'jsd.engine','0.5.29',['clean'])
+        clean_project(SOURCE_ROOT,'jsd.engine','0.5.33',['clean'])
         return
     require(not(args.mode and args.configuration and args.mode!=args.configuration),'Conflicting configurations')
     requested = args.configuration or args.mode or (os.environ.get('JSD_BUILD_TYPE') or 'Release').title()
@@ -137,7 +143,7 @@ def main():
     cmake = args.cmake or os.environ.get('CMAKE')
     if cmake:
         cmake = shutil.which(cmake) or cmake
-    run(args.root,requested,jobs,args.test,args.install,args.check,cmake,args.generator)
+    run(args.root,requested,jobs,args.test,args.install,args.check,cmake,args.generator,args.sign)
 
 if __name__ == '__main__':
     try:

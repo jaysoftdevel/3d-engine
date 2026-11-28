@@ -43,7 +43,13 @@ void main(){
     iblProgram = program(shader::fullscreen, advanced::environment);
     brdfProgram = program(shader::fullscreen, advanced::brdf);
     reactiveProgram = program(shader::meshVertex, R"GLSL(#version 330 core
-in vec2 texcoord;in vec4 tint;uniform sampler2D albedoMap;uniform int textured;layout(location=2)out vec4 reactive;void main(){float alpha=tint.a*(textured!=0?texture(albedoMap,texcoord).a:1.);if(alpha<.001)discard;reactive=vec4(0,0,0,1);})GLSL");
+in vec2 texcoord;in vec4 tint;
+uniform sampler2D albedoMap;uniform int textured,alphaMode;uniform float textureScale;
+layout(location=2)out vec4 reactive;
+void main(){float alpha=tint.a*(textured!=0?texture(albedoMap,texcoord*textureScale).a:1.);
+ if(alpha<.001)discard;
+ reactive=vec4(0,0,0,clamp(alpha*(alphaMode==3?1.8:1.18),0.,1.));
+})GLSL");
     gl.GenQueries(3, gpuQueries.data());
     gl.GenFramebuffers(1, &iblFbo);
     gl.GenBuffers(1, &lightDataBuffer);
@@ -308,6 +314,7 @@ void Renderer::Impl::temporalResolve(unsigned source) {
     sampler(taaProgram, "motionMap", sceneMotion, 2);
     sampler(taaProgram, "surfaceMap", sceneSurface, 3);
     gl.Uniform2f(uniform(taaProgram, "pixel"), 1.f / width, 1.f / height);
+    gl.Uniform4f(uniform(taaProgram,"jitter"),jitter[0],jitter[1],previousJitter[0],previousJitter[1]);
     scalar(taaProgram, "weight", settings().temporalWeight);
     integer(taaProgram, "valid", historyValid);
     gl.BindFramebuffer(GL_FRAMEBUFFER, temporal[next].fbo);
@@ -340,13 +347,15 @@ void Renderer::light(const Light &light) {
     for (float f :
          {light.position.x, light.position.y, light.position.z, light.radius, light.intensity,
           light.direction.x, light.direction.y, light.direction.z, light.innerCone, light.outerCone,
-          light.color.r, light.color.g, light.color.b})
+          light.color.r, light.color.g, light.color.b, light.shadowStrength,
+          light.sourceSpan.x,light.sourceSpan.y,light.sourceSpan.z})
         if (!std::isfinite(f))
             throw std::invalid_argument("nonfinite light");
     if (light.radius <= 0 || light.intensity < 0 || !std::isfinite(light.sourceRadiusMetres) || light.sourceRadiusMetres <= 0 || light.innerCone < 0 ||
         light.outerCone <= light.innerCone || light.outerCone >= pi ||
         (light.falloff != LightFalloff::Legacy && light.falloff != LightFalloff::InverseSquare) ||
-        light.color.r < 0 || light.color.g < 0 || light.color.b < 0 ||
+        light.color.r < 0 || light.color.g < 0 || light.color.b < 0 || light.shadowStrength<0 || light.shadowStrength>1 ||
+        length(light.sourceSpan)>light.radius ||
         (light.type == LightType::Spot && length(light.direction) < 1e-8f))
         throw std::invalid_argument("invalid local light");
     if(light.castShadow){

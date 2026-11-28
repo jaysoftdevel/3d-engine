@@ -53,7 +53,7 @@ void Renderer::particles(std::span<const ParticleSprite> particles) {
               p.color.g, p.color.b, p.color.a, p.size, p.rotation, p.stretch, p.softness, p.age})
             if (!std::isfinite(f))
                 throw std::invalid_argument("nonfinite particle sprite");
-        if (p.size <= 0 || p.softness < 0 || p.stretch < 0 || int(p.style) < 0 || int(p.style) > 3)
+        if (p.size <= 0 || p.softness < 0 || p.stretch < 0 || int(p.style) < 0 || p.style>ParticleStyle::Light)
             throw std::invalid_argument("invalid particle sprite");
     }
     i.particleCommands.insert(i.particleCommands.end(), particles.begin(), particles.end());
@@ -79,10 +79,15 @@ void Renderer::Impl::drawParticles() {
     });
     std::vector<std::array<float, 16>> gpu;
     gpu.reserve(particleCommands.size());
-    for (auto &p : particleCommands)
+    for (auto &p : particleCommands) {
         gpu.push_back({p.position.x, p.position.y, p.position.z, p.size, p.velocity.x, p.velocity.y,
                        p.velocity.z, p.stretch, p.color.r, p.color.g, p.color.b, p.color.a, p.rotation,
                        p.softness, p.age, float(p.style)});
+        if (p.style==ParticleStyle::Light) {
+            ++stats.lightSprites;
+            stats.farthestLightSpriteMetres=std::max(stats.farthestLightSpriteMetres,distance(camera.position,p.position));
+        }
+    }
     gl.UseProgram(particleProgram);
     matrix(particleProgram, "vp", vp);
     matrix(particleProgram, "view", view);
@@ -97,6 +102,7 @@ void Renderer::Impl::drawParticles() {
            {environment.skyColor.r, environment.skyColor.g, environment.skyColor.b});
     scalar(particleProgram, "sunIntensity", environment.sunIntensity);
     gl.Uniform2f(uniform(particleProgram, "viewport"), width, height);
+    scalar(particleProgram,"projectionHeight",projection.m[5]*float(height)*.5f);
     sampler(particleProgram, "depthMap", particleDepth, 0);
     bind(particleProgram, "noiseVolume", noiseVolume, 1, 0x806F);
     gl.BindVertexArray(particleVao);

@@ -8,14 +8,17 @@ void Renderer::Impl::uploadLights() {
     lightRects.clear();
     lightUpload.clear();
     auto &data = lightUpload;
-    data.reserve(lights.size() * 4);
+    constexpr unsigned lightTexels=5;
+    data.reserve(lights.size()*lightTexels);
     for (size_t i = 0; i < lights.size(); i++) {
         auto &l = lights[i];
         auto d = normalized(l.direction);
         data.push_back({l.position.x, l.position.y, l.position.z, l.radius});
         data.push_back({l.color.r, l.color.g, l.color.b, l.intensity});
         data.push_back({d.x, d.y, d.z, std::cos(l.outerCone)});
-        data.push_back({std::cos(l.innerCone), float(l.type == LightType::Spot), float(l.falloff == LightFalloff::InverseSquare), l.sourceRadiusMetres});
+        const unsigned flags=unsigned(l.type==LightType::Spot)+2u*unsigned(dot(l.sourceSpan,l.sourceSpan)>1e-8f);
+        data.push_back({std::cos(l.innerCone),float(flags),float(l.falloff==LightFalloff::InverseSquare),l.sourceRadiusMetres});
+        data.push_back({l.sourceSpan.x,l.sourceSpan.y,l.sourceSpan.z,0.f});
         auto p = transformPoint(view, l.position);
         float z = -p.z;
         if (z + l.radius < camera.nearPlane || z - l.radius > settings().viewDistance)
@@ -54,7 +57,7 @@ void Renderer::Impl::uploadLights() {
     auto &ranges = lightRanges;
     auto &indices = lightIndices;
     if (data.empty())
-        data.resize(4);
+        data.resize(lightTexels);
     auto upload = [&](unsigned buffer, unsigned texture, unsigned format, const void *p, size_t size) {
         gl.BindBuffer(0x8C2A, buffer);
         gl.BufferData(0x8C2A, size, p, vl::GL_STREAM_DRAW);

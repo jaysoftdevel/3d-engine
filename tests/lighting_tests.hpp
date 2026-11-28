@@ -34,6 +34,20 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  for(int frame=0;frame<15;frame++)reflected(true);
  probe.refreshFrames=1;reflected(true);check(r.statistics().reflectionProbeFaces==1,"dynamic probe refresh amortizes one face per frame");
  settings.reflections=Quality::Off;settings.globalIllumination=GlobalIllumination::Off;r.setSettings(settings);
+ auto glazing=[&](float opacity, bool angled){
+  const V3 target{0,1,0},eye=angled?V3{-7,1,-1.4f}:V3{0,1,-4};
+  r.begin({eye,normalized(target-eye),38,.08f},env);
+  Material interior;interior.albedo={0,0,0,1};interior.emissive={.62f,.08f,.014f,1};
+  r.primitive(Primitive::Box,{{0,1,.36f},{15,7,.10f},0},interior);
+  Material pane;pane.albedo={.18f,.27f,.34f,.22f};pane.alphaMode=AlphaMode::Blend;pane.grazingOpacity=opacity;
+  r.primitive(Primitive::Box,{{0,1,0},{10,7,.015f},0},pane);
+  r.end();return image();
+ };
+ const auto straightGlass=glazing(0,false),straightCoat=glazing(.92f,false);
+ const auto angledGlass=glazing(0,true),angledCoat=glazing(.92f,true);
+ check(std::abs(center(straightCoat,0)-center(straightGlass,0))<1
+       &&center(angledGlass,0)>center(angledCoat,0)+14,
+       "grazing opacity preserves a head-on view through a pane and reduces transmission at shallow angles");
  auto lights=[&](bool sampled){settings.stochasticLighting=sampled;settings.directLightSamples=4;r.setSettings(settings);r.resetHistory();r.begin(camera,env);
   Material matte;matte.albedo={.5f,.4f,.3f,1};r.primitive(Primitive::Box,{{0,1,3},{4,4,1},0},matte);
   for(int j=0;j<40;j++){Light l;l.position={0,2,-1};l.radius=15;l.intensity=.22f;r.light(l);}r.end();return image();};
@@ -44,18 +58,28 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  // path to the visible wall. A screen-space ray cannot supply this shadow.
  settings.stochasticLighting=false;settings.shadows=Quality::High;r.setSettings(settings);
  Camera shadowCamera{{0,1,-4},{0,0,1},30,.08f};
- auto spot=[&](bool shadowed,bool blocked,unsigned revision=0){
+ auto spot=[&](bool shadowed,bool blocked,unsigned revision=0,float moving=0.f,unsigned fade=0){
   r.begin(shadowCamera,env);Material wall;wall.albedo={.45f,.45f,.45f,1};wall.roughness=.85f;
   r.primitive(Primitive::Box,{{0,1,3},{6,6,1},0},wall);
   r.primitive(Primitive::Box,{{blocked?3.f:5.f,3,.25f},{1.2f,1.2f,.8f},0},wall);
-  Light l;l.type=LightType::Spot;l.position={6,5,-2};l.direction=normalized(V3{0,1,2.5f}-l.position);l.radius=18;l.intensity=1200;l.falloff=LightFalloff::InverseSquare;l.innerCone=.35f;l.outerCone=.65f;l.sourceRadiusMetres=.18f;l.castShadow=shadowed;l.shadowId=900;l.shadowRevision=revision;r.light(l);r.end();return image();
+  auto movingProp=wall;movingProp.castLocalShadow=false;
+  r.primitive(Primitive::Box,{{3.f+moving,3,.25f},{1.2f,1.2f,.8f},0},movingProp);
+  r.primitive(Primitive::Box,{{2.f+moving,3,30.f},{1,1,1},0},wall);
+  Light l;l.type=LightType::Spot;l.position={6,5,-2};l.direction=normalized(V3{0,1,2.5f}-l.position);l.radius=18;l.intensity=1200;l.falloff=LightFalloff::InverseSquare;l.innerCone=.35f;l.outerCone=.65f;l.sourceRadiusMetres=.18f;l.castShadow=shadowed;l.shadowId=fade?901:900;l.shadowRevision=revision;l.shadowBlendFrames=fade;r.light(l);r.end();return image();
  };
  auto contactOnly=spot(false,true),mapped=spot(true,true);
  std::cout<<"Offscreen blocker contact="<<center(contactOnly,0)<<" shadow="<<center(mapped,0)<<'\n';
  check(center(contactOnly,0)>80&&center(mapped,0)<center(contactOnly,0)*.4,"spotlight shadow maps block light from an offscreen occluder");
  spot(true,true);check(r.statistics().localShadowMaps==1&&r.statistics().localShadowUpdates==0,"unchanged spotlight and caster geometry reuse the cached shadow map");
  auto opened=spot(true,false);check(center(opened,0)>center(mapped,0)+50&&r.statistics().localShadowUpdates==1,"moving a caster refreshes the shadow and opens the previously occluded light path");
+ auto moved=spot(true,false,0,-.14f);
+ check(r.statistics().localShadowUpdates==0&&std::abs(center(moved,0)-center(opened,0))<2,
+       "moving an excluded prop through a spotlight and a caster outside its range leaves the map stable");
  spot(true,false,1);check(r.statistics().localShadowUpdates==1,"explicit light revision invalidates its cached shadow map");
+ auto fading=spot(true,true,0,0,6),faded=fading;
+ for(int frame=0;frame<6;++frame)faded=spot(true,true,0,0,6);
+ check(center(fading,0)>center(faded,0)+35&&std::abs(center(faded,0)-center(mapped,0))<2,
+       "newly selected spotlight shadows fade to their full coverage while reusing the captured map");
  r.setSettings(settings);bool budget=true;
  for(int frame=0;frame<3;frame++){
   r.begin(shadowCamera,env);r.primitive(Primitive::Box,{{0,1,3},{6,6,1},0});
@@ -64,12 +88,21 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  }
  check(budget&&r.statistics().localShadowMaps==4&&r.statistics().localShadowUpdates==0,"many shadow requests retain four maps with at most two updates per frame and settle into cache reuse");
  settings.shadows=Quality::Off;r.setSettings(settings);
- auto sphereEmitter=[&](float radius){r.begin(camera,env);Material m;m.albedo={.7f,.7f,.7f,1};m.metallic=1;m.roughness=.1f;
-  r.primitive(Primitive::Box,{{0,1,3},{4,4,1},0},m);Light l;l.position={0,1,-2};l.intensity=.15f;l.radius=15;l.sourceRadiusMetres=radius;l.falloff=LightFalloff::InverseSquare;r.light(l);r.end();r.validateFrame();return image();};
- auto pointEmitter=sphereEmitter(.001f),wideEmitter=sphereEmitter(.5f);
+ auto glossyEmitter=[&](float radius,V3 span=V3{}){r.begin(camera,env);Material m;m.albedo={.7f,.7f,.7f,1};m.metallic=1;m.roughness=.1f;
+  r.primitive(Primitive::Box,{{0,1,3},{4,4,1},0},m);Light l;l.position={0,1,-2};l.intensity=.15f;l.radius=15;l.sourceRadiusMetres=radius;l.sourceSpan=span;l.falloff=LightFalloff::InverseSquare;r.light(l);r.end();r.validateFrame();return image();};
+ auto pointEmitter=glossyEmitter(.001f),wideEmitter=glossyEmitter(.5f);
  auto highlightPixels=[](auto &i){unsigned count=0;for(size_t p=0;p<i.rgba.size();p+=4)if(i.rgba[p]>20)count++;return count;};
  std::cout<<"Emitter highlight footprint="<<highlightPixels(pointEmitter)<<'/'<<highlightPixels(wideEmitter)<<'\n';
  check(highlightPixels(wideEmitter)>highlightPixels(pointEmitter)*1.2,"finite emitter radius broadens glossy highlights instead of behaving like a point source");
+ auto horizontalEmitter=glossyEmitter(.05f,{1.4f,0,0});
+ auto verticalEmitter=glossyEmitter(.05f,{0,1.4f,0});
+ auto horizontalHighlights=[](const jsd::Image &im){unsigned count=0;
+  for(int x=0;x<im.width;++x)if(im.rgba[(size_t(im.height/2)*im.width+x)*4]>20)++count;
+  return count;
+ };
+ std::cout<<"Linear emitter horizontal pixels="<<horizontalHighlights(horizontalEmitter)<<'/'<<horizontalHighlights(verticalEmitter)<<'\n';
+ check(horizontalHighlights(horizontalEmitter)>horizontalHighlights(verticalEmitter)*1.4,
+       "turning a linear emitter rotates the glossy highlight footprint");
  r.begin(camera,env);Material polished;polished.albedo={.95f,.95f,.95f,1};polished.metallic=1;polished.roughness=.06f;
  r.primitive(Primitive::Box,{{0,1,3},{4,4,1},0},polished);Light intense;intense.position={0,1,-1};intense.intensity=1000000;intense.radius=15;intense.falloff=LightFalloff::InverseSquare;r.light(intense);r.end();r.validateFrame();
  check(true,"strong emitter highlights remain finite in half-float scene and lighting buffers");
@@ -166,6 +199,8 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  const std::vector<unsigned char> texels(128*128*4,255);
  auto mip=r.stageTexture(128,128,texels);
  check(r.textureDimensions(mip)==std::pair{32,32},"streamed textures initially allocate a complete coarse mip tail");
+ auto atlas=r.stageTexture(128,128,texels,true,true,96);
+ check(r.textureDimensions(atlas)==std::pair{64,64},"an atlas can retain a larger coarse mip while finer detail streams");
  r.begin(camera,env);
  check(!r.requestMesh(streamed,4.f),"staged meshes become resident during the upload phase");
  r.requestTexture(mip,128);
@@ -200,6 +235,7 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  check(detailed.rgba!=finestDry.rgba,"metre-scale detail affects material roughness over the authored map");
  std::filesystem::remove_all(maps);
  r.destroyTexture(retention);
+ r.destroyTexture(atlas);
  r.destroyMesh(streamed);
  r.destroyTexture(mip);
  r.setSettings(initial);r.resetHistory();std::filesystem::remove(path);

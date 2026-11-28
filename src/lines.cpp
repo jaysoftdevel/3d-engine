@@ -96,11 +96,13 @@ void Renderer::Impl::drawLines(){
         }
         uploadedLines=lineCommands;stats.lineUploadBytes=lineCommands.size()*sizeof(LineSegment);
     }
-    auto stableProjection=perspective(camera.fovDegrees*pi/180,float(outputWidth)/outputHeight,camera.nearPlane,settings().viewDistance);
+    auto stableProjection=projection;
+    stableProjection.m[8]+=2.f*jitter[0];
+    stableProjection.m[9]+=2.f*jitter[1];
     const auto lineVP=stableProjection*view;
     matrix(lineProgram,"lineVP",lineVP);
     gl.Uniform2f(uniform(lineProgram,"viewport"),float(outputWidth),float(outputHeight));
-    gl.Uniform2f(uniform(lineProgram,"depthOffset"),-(projection.m[8]-stableProjection.m[8])*.5f,-(projection.m[9]-stableProjection.m[9])*.5f);
+    gl.Uniform2f(uniform(lineProgram,"depthOffset"),jitter[0],jitter[1]);
     sampler(lineProgram,"depthMap",sceneDepth,0);
     const auto drawRange=[&](std::size_t first,std::size_t end){
         if(first==end)return;
