@@ -53,6 +53,8 @@ An `EnvironmentId` comes from `createEnvironment(width,height,floatRGB)`; set it
 
 Use `<jsd/particles.hpp>` and `<jsd/cinematic.hpp>` for new emitters and camera tracks; `<jsd/engine.hpp>` includes both. See [particle integration](PARTICLES.md). Emission and physics are game-owned; submit particles between `begin()` and `end()`. `Renderer::image` uses the same 1280x720 logical UI canvas as text/rects.
 
+Call `beginUi(Color)` for a map or menu covering the display. It skips world rendering and resets temporal history while retaining cached reflection probes. The clear color is in display space. Submit UI rectangles, lines, convex polygons, and images, then call `end()` and present as usual. `imageRegion()` takes normalized top-left origin coordinates within a texture atlas. Consecutive images using the same texture share an instanced draw and preserve submission order.
+
 Graphics settings may be changed before/between frames; inspect the returned requested/effective report. `resetHistory()` is available for scene cuts. Match physics body shapes and render transforms in game code; the engine does not infer collisions from render meshes.
 
 ## Deploy and relocate

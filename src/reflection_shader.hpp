@@ -44,7 +44,7 @@ vec4 traceReflection(vec3 origin,vec3 ray,float rough){
 }
 vec3 reflectionFallback(vec3 world,vec3 ray,float rough,vec2 weights){
  vec3 radiance=backgroundSpecular(ray,rough);
- return probeSpecular(radiance,world,ray,rough*probeMaxLod,weights);
+ return probeSpecular(radiance,world,ray,rough,weights);
 }
 void main(){
  vec3 base=radianceAt(texcoord,0.);

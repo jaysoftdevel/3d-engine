@@ -164,6 +164,7 @@ X(void,GetQueryObjectiv,(GLuint,GLenum,GLint*)) \
 X(void,GetQueryObjectui64v,(GLuint,GLenum,unsigned long long*)) \
 X(void,QueryCounter,(GLuint,GLenum)) \
 X(void,CompressedTexImage2D,(GLenum,GLint,GLenum,GLsizei,GLsizei,GLint,GLsizei,const void*)) \
+X(void,TexSubImage2D,(GLenum,GLint,GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,const void*)) \
 X(void,GenSamplers,(GLsizei,GLuint*)) \
 X(void,DeleteSamplers,(GLsizei,const GLuint*)) \
 X(void,BindSampler,(GLuint,GLuint)) \

@@ -25,9 +25,10 @@ void Renderer::Impl::updateLocalShadows(){
    return dot(offset,offset)<=reach*reach;
   };
   for(const auto& draw:prepared){
+   if(!draw.source)continue;
    const auto& m=draw.source->material;
    if(!m.castShadow||!m.castLocalShadow||m.alphaMode==AlphaMode::Blend||m.alphaMode==AlphaMode::Additive||
-      !nearLight(draw.center,draw.radius))continue;
+      draw.bounds.distanceSquared(light.position)>light.radius*light.radius)continue;
    add(draw.source->mesh.value);add(draw.mesh->vao);add(draw.mesh->revision);add(unsigned(m.alphaMode));
    if(m.alphaMode==AlphaMode::Mask){add(m.albedoTexture.value);add(std::bit_cast<unsigned>(m.alphaCutoff));add(std::bit_cast<unsigned>(m.albedo.a));}
    for(float f:draw.instance.model.m)add(std::bit_cast<unsigned>(f));

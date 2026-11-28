@@ -7,7 +7,11 @@
 namespace rf::gfx {
 using namespace vl;
 void Renderer::Impl::initializeAdvanced() {
-    focusProgram = program(shader::fullscreen, R"GLSL(#version 330 core
+    const bool temporal=settings().antiAliasing==AntiAliasing::TAA;
+    const bool fog=settings().volumetricFog!=Quality::Off;
+    const bool bloom=settings().bloom!=Quality::Off;
+    const bool meter=settings().autoExposure || settings().localExposure>0.f;
+    schedule(focusProgram,settings().depthOfField!=Quality::Off && settings().autoFocus,shader::fullscreen, R"GLSL(#version 330 core
 in vec2 texcoord;out vec4 outputColor;
 uniform sampler2D depthMap,previous;
 uniform vec2 pixel,depthTerms;
@@ -29,24 +33,32 @@ void main(){
     }
     outputColor=vec4(focus,0,0,1);
 })GLSL");
-    skyProgram = program(shader::fullscreen, advanced::sky);
-    fogProgram = program(shader::fullscreen, lighting::volumeFog);
-    fogCompositeProgram=program(shader::fullscreen,lighting::fogComposite);
-    aerialProgram=program(shader::fullscreen,lighting::aerialFragment);
-    motionProgram = program(shader::fullscreen, advanced::motionBlur);
-    taaProgram = program(shader::fullscreen, advanced::taa);
-    upscaleProgram = program(shader::fullscreen, advanced::upscale);
-    bloomProgram = program(shader::fullscreen, advanced::bloom);
-    bloomBlurProgram = program(shader::fullscreen, advanced::blur);
-    exposureProgram = program(shader::fullscreen, advanced::luminance);
-    exposureAdaptProgram = program(shader::fullscreen, advanced::exposure);
-    iblProgram = program(shader::fullscreen, advanced::environment);
-    brdfProgram = program(shader::fullscreen, advanced::brdf);
-    reactiveProgram = program(shader::meshVertex, R"GLSL(#version 330 core
-in vec2 texcoord;in vec4 tint;
-uniform sampler2D albedoMap;uniform int textured,alphaMode;uniform float textureScale;
+    schedule(fogProgram,fog,shader::fullscreen, lighting::volumeFog);
+    schedule(fogCompositeProgram,fog,shader::fullscreen,lighting::fogComposite);
+    schedule(aerialProgram,true,shader::fullscreen,lighting::aerialFragment);
+    schedule(motionProgram,settings().motionBlur!=Quality::Off,shader::fullscreen, advanced::motionBlur);
+    schedule(taaProgram,temporal,shader::fullscreen, advanced::taa);
+    schedule(upscaleProgram,settings().antiAliasing!=AntiAliasing::FXAA &&
+        settings().antiAliasing!=AntiAliasing::SMAA,shader::fullscreen,advanced::upscale);
+    schedule(bloomProgram,bloom,shader::fullscreen, advanced::bloom);
+    schedule(bloomBlurProgram,bloom,shader::fullscreen, advanced::blur);
+    schedule(exposureProgram,meter,shader::fullscreen, advanced::luminance);
+    schedule(exposureAdaptProgram,meter,shader::fullscreen, advanced::exposure);
+    schedule(iblProgram,true,shader::fullscreen, advanced::environment);
+    schedule(brdfProgram,true,shader::fullscreen, advanced::brdf);
+    schedule(reactiveProgram,temporal,shader::meshVertex, std::string(R"GLSL(#version 330 core
+in vec2 texcoord;in vec4 tint;in vec3 N,P;
+uniform sampler2D albedoMap;uniform int textured,alphaMode;uniform float textureScale;uniform vec3 eye;
 layout(location=2)out vec4 reactive;
-void main(){float alpha=tint.a*(textured!=0?texture(albedoMap,texcoord*textureScale).a:1.);
+)GLSL") + shader::grazingTransmission + R"GLSL(
+void main(){
+ vec3 normal=normalize(N),toward=normalize(eye-P);
+ float opacity=clamp(tint.a,0.,1.);
+ if(thinGlass(alphaMode)){
+  float reflectance=thinGlassReflection(normal,toward);
+  opacity=reflectance+(1.-reflectance)*opacity;
+ }else opacity=glassAlpha(opacity,alphaMode,normal,toward);
+ float alpha=opacity*(textured!=0?texture(albedoMap,texcoord*textureScale).a:1.);
  if(alpha<.001)discard;
  reactive=vec4(0,0,0,clamp(alpha*(alphaMode==3?1.8:1.18),0.,1.));
 })GLSL");
@@ -60,11 +72,6 @@ void main(){float alpha=tint.a*(textured!=0?texture(albedoMap,texcoord*textureSc
     gl.GenTextures(1, &lightIndexTexture);
 }
 void Renderer::Impl::releaseAdvanced() {
-    for (unsigned p :
-         {fogCompositeProgram,aerialProgram,focusProgram, skyProgram, fogProgram, motionProgram, reactiveProgram, taaProgram, upscaleProgram, bloomProgram,
-          bloomBlurProgram, exposureProgram, exposureAdaptProgram, iblProgram, brdfProgram})
-        if (p)
-            gl.DeleteProgram(p);
     gl.DeleteQueries(3, gpuQueries.data());
     gl.DeleteFramebuffers(1, &iblFbo);
     for (unsigned b : {lightDataBuffer, lightGridBuffer, lightIndexBuffer})
@@ -223,15 +230,20 @@ unsigned Renderer::Impl::postAdvanced(unsigned source) {
         fullscreen(aerialProgram,aerialTarget.fbo);
         source=aerialTarget.texture;
     }
-    if (motionTarget.fbo) {
+    const float shutter = camera.optics ? camera.optics->shutterSeconds : settings().motionBlurStrength / 60.f;
+    const float exposureFraction = std::clamp(shutter * environment.motionBlurScale /
+        std::max(.0001f, environment.deltaSeconds), 0.f, 2.5f);
+    if (motionTarget.fbo && historyValid && exposureFraction > 0.f) {
         gl.UseProgram(motionProgram);
         sampler(motionProgram, "source", source, 0);
         sampler(motionProgram, "motionMap", sceneMotion, 1);
-        sampler(motionProgram, "depthMap", sceneDepth, 2);
-        sampler(motionProgram, "surfaceMap", sceneSurface, 3);
-        integer(motionProgram, "samples", std::array{0, 5, 9, 13, 17}[int(settings().motionBlur)]);
-        scalar(motionProgram, "strength", camera.optics ? std::clamp(camera.optics->shutterSeconds / std::max(.0001f, environment.deltaSeconds), 0.f, 2.f) : settings().motionBlurStrength);
+        sampler(motionProgram, "surfaceMap", sceneSurface, 2);
+        const int quality = int(settings().motionBlur);
+        integer(motionProgram, "maxSamples", std::array{0, 7, 11, 19, 25}[quality]);
+        scalar(motionProgram, "maxPixels", std::array{0.f, 24.f, 40.f, 64.f, 88.f}[quality] * height / 1080.f);
+        scalar(motionProgram, "exposure", exposureFraction);
         gl.Uniform2f(uniform(motionProgram, "size"), width, height);
+        gl.Uniform2f(uniform(motionProgram, "jitterDelta"), jitter[0]-previousJitter[0], jitter[1]-previousJitter[1]);
         fullscreen(motionProgram, motionTarget.fbo);
         source = motionTarget.texture;
     }
@@ -408,9 +420,8 @@ void Renderer::updateMesh(MeshId id, std::span<const Vertex> v) {
 bool Renderer::reloadMaterialShaders(const std::string &vs, const std::string &fs, std::string &error) {
     try {
         unsigned next = impl->program(vs, fs);
-        impl->uniforms.erase(impl->sceneProgram);
-        impl->gl.DeleteProgram(impl->sceneProgram);
-        impl->sceneProgram = next;
+        impl->uniforms.erase(impl->sceneProgram.linked());
+        impl->sceneProgram.replace(next);
         // Replacement vertex stages can move geometry, so their depth cannot be prepassed with the built-in shader.
         impl->customMaterialShader = true;
         impl->historyValid = false;

@@ -1,8 +1,16 @@
-# JSD Game Engine 0.5.34
+# JSD Game Engine 0.5.38
 
 An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
 
 **No compiled executables, libraries, object files, Gradle wrapper JARs or build caches are distributed.** All engine, SDL2 and Jolt code is built locally; cgltf/stb/SMAA source is compiled as part of the engine. Images, meshes and audio are runtime input data.
+
+Version 0.5.38 filters sun shadows in metres across overlapping cascades. High and Ultra use one mapped solar penumbra. Local reflection probes support 64, 128, and 256 pixels per cubemap face. Applications can keep moving objects out of those captures and specify the normal-incidence reflectance of coated glass. Graphics settings can be written to and read from a profile stream.
+
+Version 0.5.37 supports animated startup images and determinate shader progress in the game shell. Applications can opt into `RendererStartup::warmup = ShaderWarmup::Configured` to load the programs for the active graphics settings. Deferred programs use the same driver-specific cache on first use. Compatible 0.5.36 shader binaries can be restored. The batched UI renderer also supports antialiased rounded panels and meters.
+
+Version 0.5.36 adds shutter-scaled motion blur with adaptive sampling, linear-depth rejection, and removal of temporal jitter from motion vectors. `Environment::motionBlurScale` controls the shutter contribution per frame.
+
+Version 0.5.35 adds UI-only frames, batched atlas rectangles, query-only sphere sweeps, and tighter frustum culling for scene meshes. Glass uses its angle-dependent opacity in temporal reconstruction and blends from the first frame on the minimal path.
 
 Version 0.5.34 adds an optical index for blended glass. The renderer uses Fresnel reflectance to balance the reflection and the transmitted color. Glass can reflect sky and local captures without requiring the opaque screen-space trace. [Glazing](docs/MODERN-LIGHTING.md#glazing)
 

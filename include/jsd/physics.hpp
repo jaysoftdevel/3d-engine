@@ -60,6 +60,8 @@ public:
     void teleport(Body,V3 positionMetres,Quat rotation={},bool clearVelocity=true);
     MovementResult moveKinematic(Body,V3 targetMetres,Quat rotation,float seconds,MoveOptions={});
     std::optional<RayHit> sweep(Body,V3 displacementMetres,QueryFilter={}) const;
+    // A query-only sphere. The fraction locates its center along the cast and position is the contact on the obstacle.
+    std::optional<RayHit> sweepSphere(V3 fromMetres,V3 toMetres,float radiusMetres,QueryFilter={}) const;
     std::optional<RayHit> rayCast(V3 fromMetres,V3 toMetres,QueryFilter={}) const;
     bool occluded(V3 fromMetres,V3 toMetres,QueryFilter filter={}) const { return rayCast(fromMetres,toMetres,filter).has_value(); }
     void gravity(V3 metresPerSecondSquared); V3 gravity() const;

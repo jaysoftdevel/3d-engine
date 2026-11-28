@@ -1,5 +1,6 @@
 #pragma once
 #include <filesystem>
+#include <iosfwd>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -81,6 +82,8 @@ const char *name(ToneMapper value);
 const char *name(GraphicsPreset value);
 GraphicsSettings graphicsPreset(GraphicsPreset);
 bool parseGraphicsPreset(std::string_view, GraphicsPreset &);
+void writeSettings(std::ostream &, const GraphicsSettings &);
+bool readSettings(std::istream &, GraphicsSettings &, std::string &error);
 bool saveSettings(const std::filesystem::path &, const GraphicsSettings &, std::string &error);
 bool loadSettings(const std::filesystem::path &, GraphicsSettings &, std::string &error);
 } // namespace rf::gfx

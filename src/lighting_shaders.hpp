@@ -10,7 +10,7 @@ uniform int hybridReflection;
 #ifdef BLEND_LOCAL_PROBES
 uniform samplerCube secondProbe,secondIrradiance;
 uniform vec3 secondPosition,secondExtent;
-uniform float secondBlend,secondReady;
+uniform float secondBlend,secondReady,secondMaxLod;
 #endif
 vec3 boxDirection(vec3 p,vec3 r,vec3 center,vec3 extent){
  vec3 safeR=mix(mix(vec3(-.00001),vec3(.00001),greaterThanEqual(r,vec3(0))),r,greaterThan(abs(r),vec3(.00001)));
@@ -43,11 +43,11 @@ vec3 probeDiffuse(vec3 fallback,vec3 n,vec2 w){
 #endif
  return value;
 }
-vec3 probeSpecular(vec3 fallback,vec3 p,vec3 r,float lod,vec2 w){
+vec3 probeSpecular(vec3 fallback,vec3 p,vec3 r,float roughness,vec2 w){
  vec3 value=fallback*(1.-w.x-w.y);
- if(w.x>0.)value+=textureLod(localProbe,boxDirection(p,r,probePosition,probeExtent),lod).rgb*w.x;
+ if(w.x>0.)value+=textureLod(localProbe,boxDirection(p,r,probePosition,probeExtent),roughness*probeMaxLod).rgb*w.x;
 #ifdef BLEND_LOCAL_PROBES
- if(w.y>0.)value+=textureLod(secondProbe,boxDirection(p,r,secondPosition,secondExtent),lod).rgb*w.y;
+ if(w.y>0.)value+=textureLod(secondProbe,boxDirection(p,r,secondPosition,secondExtent),roughness*secondMaxLod).rgb*w.y;
 #endif
  return value;
 }
@@ -83,57 +83,104 @@ vec3 indirectLighting(vec3 base,vec3 n,vec3 v,float r,float metal,vec3 p,float o
  if(hybridReflection==0){
   vec3 ray=reflect(-v,n);
   vec3 radiance=backgroundSpecular(ray,r);
-  radiance=probeSpecular(radiance,p,ray,r*probeMaxLod,pw);
+  radiance=probeSpecular(radiance,p,ray,r,pw);
   vec2 lut=iblEnabled!=0?mix(vec2(1,0),texture(brdfMap,vec2(nv,r)).rg,iblWeight):vec2(1,0);
   value+=radiance*(f0*lut.x+lut.y)*(1.-coat*coatF);
   if(coat>0.){
    vec3 top=backgroundSpecular(ray,coatRoughness);
-   value+=probeSpecular(top,p,ray,coatRoughness*probeMaxLod,pw)*coat*coatF;
+   value+=probeSpecular(top,p,ray,coatRoughness,pw)*coat*coatF;
   }
  }
  return value*orm;
 }
 )AMBIENT";
 inline const char* shadows=R"SHADOW(
-uniform mat4 shadowMatrices[4];uniform vec4 shadowSplits;
-uniform int cascadeCount;uniform sampler2D shadowMap;uniform float sunAngularRadius;
-vec3 cascadeUV(vec3 p,int c){vec4 q=shadowMatrices[c]*vec4(p,1);return q.xyz/q.w*.5+.5;}
-float cascadeShadow(vec3 n,int c,vec3 uv){
- if(any(lessThan(uv,vec3(.001)))||any(greaterThan(uv,vec3(.999))))return 1.;
- vec2 tile=vec2(float(c%2)*.5,float(c/2)*.25),extent=vec2(.5,.25),size=vec2(textureSize(shadowPcf,0));
- mat4 matrix=shadowMatrices[c];
- vec3 x=vec3(matrix[0].x,matrix[1].x,matrix[2].x),y=vec3(matrix[0].y,matrix[1].y,matrix[2].y),
-      z=vec3(matrix[0].z,matrix[1].z,matrix[2].z);
- float texel=2./(length(x)*size.x*extent.x),depthScale=length(z)*.5;
- float nl=clamp(dot(n,sun),0.,1.),shift=min(.065,texel*(.20+.38*(1.-nl)));
- uv+=vec3(dot(x,n),dot(y,n),dot(z,n))*(.5*shift);
- float reference=uv.z-max(.0018,texel*.09)*depthScale;
- // Adjust each tap's comparison for the slope of the receiver in shadow-map space.
- vec2 slope=clamp(vec2(dot(normalize(x),n),dot(normalize(y),n))/max(nl,.23),vec2(-2.),vec2(2.))*texel*depthScale;
- vec2 center=tile+uv.xy*extent;float radius=shadowQuality<=1?.6:1.25;
- if(shadowQuality>=3){float total=0.,count=0.;for(int i=0;i<8;i++){
-  float angle=float(i)*2.399963;vec2 o=vec2(cos(angle),sin(angle))*2.65;
-  float d=texture(shadowMap,clamp(center+o/size,tile+2./size,tile+extent-2./size)).r;
-  float gap=reference+dot(slope,o)-d;
-  if(gap>texel*depthScale*.22){total+=gap;count+=1.;}}
-  if(count>0.)radius=clamp(1.+total/count/(depthScale*texel)*tan(sunAngularRadius),1.,6.);
+uniform mat4 shadowMatrices[4];
+uniform vec4 shadowSplits,shadowBlendStarts;
+uniform int cascadeCount;
+uniform sampler2D shadowMap;
+uniform float sunAngularRadius;
+const vec2 sunTile=vec2(.5,.25);
+struct SunSample {
+ vec2 coordinate, minimum, maximum, pixelsPerMetre, planeSlope;
+ float reference, depthScale, texel;
+ bool visible;
+};
+SunSample sunSample(vec3 n,int cascade,vec2 atlasSize){
+ mat4 m=shadowMatrices[cascade];
+ vec3 x=vec3(m[0].x,m[1].x,m[2].x);
+ vec3 y=vec3(m[0].y,m[1].y,m[2].y);
+ vec3 z=vec3(m[0].z,m[1].z,m[2].z);
+ float nl=clamp(dot(n,normalize(sun)),0.,1.);
+ vec3 uv=(m*vec4(P+n*(.015+.012*(1.-nl)),1)).xyz*.5+.5;
+ vec2 tile=vec2(float(cascade%2)*sunTile.x,float(cascade/2)*sunTile.y);
+ float depthScale=.5*length(z);
+ vec2 grid=.5*vec2(length(x),length(y))*atlasSize*sunTile;
+ vec2 slope=clamp(vec2(dot(normalize(x),n),dot(normalize(y),n))/max(nl,.21),vec2(-3.),vec2(3.))*depthScale;
+ vec2 margin=2./(atlasSize*sunTile);
+ bool inside=all(greaterThan(uv,vec3(margin,.001))) && all(lessThan(uv,vec3(1.-margin,.999)));
+ return SunSample(tile+uv.xy*sunTile,tile+1.5/atlasSize,tile+sunTile-1.5/atlasSize,
+    grid/atlasSize,slope,uv.z-(.0031+.16/max(grid.x,1.))*depthScale,
+    depthScale,1./max(grid.x,1.),inside);
+}
+vec2 shadowTap(SunSample s,vec2 offset){
+ return clamp(s.coordinate+offset*s.pixelsPerMetre,s.minimum,s.maximum);
+}
+vec2 sunDisc(int tap,int count){
+ float a=float(tap)*2.399963;
+ return vec2(cos(a),sin(a))*sqrt((float(tap)+.5)/float(count));
+}
+float blockerDepth(SunSample s,float footprint){
+ float metres=0.,hits=0.;
+ float search=clamp(footprint*3.2,.19,.78);
+ for(int i=0;i<8;i++){
+  vec2 offset=sunDisc(i,8)*search;
+  float depth=texture(shadowMap,shadowTap(s,offset)).r;
+  float separation=(s.reference+dot(s.planeSlope,offset)-depth)/s.depthScale;
+  if(separation>max(.025,s.texel*.21)){metres+=separation;hits+=1.;}
  }
- float result=0.;int taps=shadowQuality<=1?4:shadowQuality==2?8:16;
- for(int i=0;i<16;i++){if(i>=taps)break;float a=float(i)*2.399963;
-  vec2 o=vec2(cos(a),sin(a))*sqrt((float(i)+.5)/float(taps))*radius;
-  result+=texture(shadowPcf,vec3(clamp(center+o/size,tile+1./size,tile+extent-1./size),reference+dot(slope,o)));}
- return result/float(taps);
+ return metres/max(hits,1.);
+}
+float filterSun(SunSample s,float radius,int count){
+ float value=0.;
+ for(int i=0;i<16;i++){
+  if(i>=count)break;
+  vec2 offset=sunDisc(i,count)*radius;
+  value+=texture(shadowPcf,vec3(shadowTap(s,offset),s.reference+dot(s.planeSlope,offset)));
+ }
+ return value/float(count);
 }
 float shadow(vec3 n){
  if(shadowQuality==0||receiveShadow==0||cascadeCount==0)return 1.;
- float z=-(view*vec4(P,1)).z;int c=0;
- if(z>shadowSplits.x)c=1;if(z>shadowSplits.y)c=2;if(z>shadowSplits.z)c=3;
- c=min(c,cascadeCount-1);vec3 uv=cascadeUV(P,c);
- while(c<cascadeCount-1&&(any(lessThan(uv,vec3(.002)))||any(greaterThan(uv,vec3(.998))))){c++;uv=cascadeUV(P,c);}
- float value=cascadeShadow(n,c,uv);
- if(c<cascadeCount-1){float start=c==0?0.:shadowSplits[c-1],end=shadowSplits[c];
-  float blend=smoothstep(mix(start,end,.85),end,z);if(blend>0.)value=mix(value,cascadeShadow(n,c+1,cascadeUV(P,c+1)),blend);}
- else value=mix(value,1.,smoothstep(shadowSplits[c]*.88,shadowSplits[c],z));
+ float z=-(view*vec4(P,1.)).z;
+ if(z>=shadowSplits[cascadeCount-1])return 1.;
+ int cascade=min(int(z>shadowSplits.x)+int(z>shadowSplits.y)+int(z>shadowSplits.z),cascadeCount-1);
+ vec2 atlasSize=vec2(textureSize(shadowPcf,0));
+ SunSample nearSample=sunSample(n,cascade,atlasSize);
+ while(!nearSample.visible && cascade+1<cascadeCount){
+  ++cascade;
+  nearSample=sunSample(n,cascade,atlasSize);
+ }
+ if(!nearSample.visible)return 1.;
+ float blend=smoothstep(shadowBlendStarts[cascade],shadowSplits[cascade],z);
+ SunSample farSample=nearSample;
+ bool overlap=blend>0. && cascade+1<cascadeCount;
+ if(overlap){
+  farSample=sunSample(n,cascade+1,atlasSize);
+  overlap=farSample.visible;
+ }
+ // Both maps evaluate the same world-space penumbra throughout the overlap.
+ float footprint=mix(nearSample.texel,farSample.texel,overlap?blend:0.);
+ float radius=clamp(footprint*(shadowQuality<=1?.74:1.02),.031,.64);
+ if(shadowQuality>=3){
+  float metres=blockerDepth(nearSample,footprint);
+  if(overlap)metres=mix(metres,blockerDepth(farSample,footprint),blend);
+  radius=min(1.32,radius+metres*tan(sunAngularRadius));
+ }
+ int taps=shadowQuality<=1?4:shadowQuality==2?8:16;
+ float value=filterSun(nearSample,radius,taps);
+ if(overlap)value=mix(value,filterSun(farSample,radius,taps),blend);
+ else if(cascade==cascadeCount-1)value=mix(value,1.,blend);
  return value;
 }
 )SHADOW";
@@ -292,7 +339,9 @@ inline const char* probeFilter=R"GLSL(#version 330 core
 in vec2 texcoord;out vec4 color;uniform samplerCube source;uniform int face,irradiance;uniform float roughness;
 float radical(uint bits){bits=(bits<<16u)|(bits>>16u);bits=((bits&0x55555555u)<<1u)|((bits&0xAAAAAAAAu)>>1u);bits=((bits&0x33333333u)<<2u)|((bits&0xCCCCCCCCu)>>2u);bits=((bits&0x0F0F0F0Fu)<<4u)|((bits&0xF0F0F0F0u)>>4u);bits=((bits&0x00FF00FFu)<<8u)|((bits&0xFF00FF00u)>>8u);return float(bits)*2.3283064365386963e-10;}
 vec3 direction(vec2 uv){vec2 p=uv*2.-1.;if(face==0)return normalize(vec3(1,-p.y,-p.x));if(face==1)return normalize(vec3(-1,-p.y,p.x));if(face==2)return normalize(vec3(p.x,1,p.y));if(face==3)return normalize(vec3(p.x,-1,-p.y));if(face==4)return normalize(vec3(p.x,-p.y,1));return normalize(vec3(-p.x,-p.y,-1));}
-void main(){vec3 n=direction(texcoord),up=abs(n.y)<.99?vec3(0,1,0):vec3(1,0,0),t=normalize(cross(up,n)),b=cross(n,t),sum=vec3(0);float weights=0.;
+void main(){vec3 n=direction(texcoord);
+ if(roughness==0.&&irradiance==0){color=vec4(textureLod(source,n,0.).rgb,1.);return;}
+ vec3 up=abs(n.y)<.99?vec3(0,1,0):vec3(1,0,0),t=normalize(cross(up,n)),b=cross(n,t),sum=vec3(0);float weights=0.;
  for(uint i=0u;i<32u;i++){float x=float(i)/32.,y=radical(i),a=6.283185*x;
   float ct=irradiance!=0?sqrt(1.-y):sqrt((1.-y)/(1.+(pow(max(roughness,.001),4.)-1.)*y));
   vec3 h=normalize(t*cos(a)*sqrt(1.-ct*ct)+b*sin(a)*sqrt(1.-ct*ct)+n*ct),l=irradiance!=0?h:reflect(-n,h);

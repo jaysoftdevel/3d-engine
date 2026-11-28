@@ -64,7 +64,8 @@ class DrawState {
     GL& gl;
     DrawFunctions functions;
     int viewport[4]{}, mask[4]{};
-    int program, vao, buffer, draw, read, unit, texture, sampler;
+    int program, vao, buffer, draw, read, unit;
+    std::array<int,2> texture{},sampler{};
     int srcRgb, dstRgb, srcAlpha, dstAlpha, opRgb, opAlpha, blend;
     std::array<int,capabilities.size()> enabled{};
 
@@ -77,9 +78,12 @@ class DrawState {
         opRgb(integer(gl,blendEquationRgb)), opAlpha(integer(gl,blendEquationAlpha)), blend(integer(gl,GL_BLEND)) {
         gl.GetIntegerv(viewportBinding,viewport);
         gl.GetIntegerv(colorWriteMask,mask);
+        for (unsigned i=0;i<texture.size();++i) {
+            gl.ActiveTexture(GL_TEXTURE0+i);
+            texture[i]=integer(gl,textureBinding);
+            sampler[i]=integer(gl,samplerBinding);
+        }
         gl.ActiveTexture(GL_TEXTURE0);
-        texture=integer(gl,textureBinding);
-        sampler=integer(gl,samplerBinding);
         for (std::size_t i=0;i<capabilities.size();++i)
             enabled[i]=integer(gl,capabilities[i]);
     }
@@ -94,6 +98,7 @@ class DrawState {
         gl.BlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
         functions.blendEquation(blendAdd,blendAdd);
         gl.BindSampler(0,0);
+        gl.BindSampler(1,0);
     }
 
     ~DrawState() {
@@ -104,8 +109,11 @@ class DrawState {
         gl.UseProgram(program);
         gl.BindVertexArray(vao);
         gl.BindBuffer(GL_ARRAY_BUFFER,buffer);
-        gl.BindSampler(0,sampler);
-        gl.BindTexture(GL_TEXTURE_2D,texture);
+        for (unsigned i=0;i<texture.size();++i) {
+            gl.ActiveTexture(GL_TEXTURE0+i);
+            gl.BindSampler(i,sampler[i]);
+            gl.BindTexture(GL_TEXTURE_2D,texture[i]);
+        }
         gl.ActiveTexture(unit);
         gl.BlendFuncSeparate(srcRgb,dstRgb,srcAlpha,dstAlpha);
         functions.blendEquation(opRgb,opAlpha);
@@ -139,9 +147,12 @@ struct Window::Impl final : Canvas {
     GL gl;
     DrawFunctions drawFunctions;
     std::vector<Vertex> vertices;
-    unsigned program{}, vao{}, vbo{}, atlas{};
-    int viewportUniform{}, fontUniform{};
-    const Clock::time_point began=Clock::now();
+    unsigned program{}, vao{}, vbo{}, atlas{}, filmTexture{};
+    int viewportUniform{}, fontUniform{}, filmUniform{}, filmWidth{}, filmHeight{};
+    std::optional<unsigned> filmFrame;
+    bool skipOpening{};
+    std::function<StartupFrame(float)> scene;
+    Clock::time_point began=Clock::now();
     Clock::time_point updated{};
 
     explicit Impl(rf::Platform& p, std::string_view t) : platform(p), title(t) {}
@@ -150,6 +161,7 @@ struct Window::Impl final : Canvas {
         if (vao) gl.DeleteVertexArrays(1,&vao);
         if (vbo) gl.DeleteBuffers(1,&vbo);
         if (atlas) gl.DeleteTextures(1,&atlas);
+        if (filmTexture) gl.DeleteTextures(1,&filmTexture);
     }
 
     unsigned compile(unsigned stage, const char* source) {
@@ -192,9 +204,10 @@ void main(){
             fs=compile(GL_FRAGMENT_SHADER,R"GLSL(#version 330 core
 in vec2 vUV;
 in vec4 vTint;
-uniform sampler2D fontAtlas;
+uniform sampler2D fontAtlas,startupImage;
 out vec4 color;
 void main(){
+    if(vUV.y>=2.){color=texture(startupImage,vec2(vUV.x,vUV.y-2.))*vTint;return;}
     float coverage=1.;
     if(vUV.x>=0.){
         float d=texture(fontAtlas,vUV).r;
@@ -219,6 +232,7 @@ void main(){
             throw std::runtime_error("Game shell shader linking failed");
         viewportUniform=gl.GetUniformLocation(program,"viewport");
         fontUniform=gl.GetUniformLocation(program,"fontAtlas");
+        filmUniform=gl.GetUniformLocation(program,"startupImage");
 
         const DrawState state(gl,drawFunctions);
         gl.GenVertexArrays(1,&vao);
@@ -236,7 +250,14 @@ void main(){
         gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
         gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
 
-        // A caller can create the shell while an unpack buffer is bound.
+        unpack([&] {
+            gl.TexImage2D(GL_TEXTURE_2D,0,0x8229,detail::atlasWidth,detail::atlasHeight,0,0x1903,
+                GL_UNSIGNED_BYTE,detail::fontAtlas().data());
+        });
+    }
+
+    void unpack(const auto& upload) {
+        // Startup can draw while the renderer has its own pixel upload state bound.
         const int unpack=integer(gl,unpackBufferBinding);
         constexpr std::array<GLenum,4> stores{0x0CF5,0x0CF2,0x0CF3,0x0CF4};
         std::array<int,stores.size()> previous{};
@@ -245,11 +266,32 @@ void main(){
             gl.PixelStorei(stores[i],i==0?1:0);
         }
         gl.BindBuffer(pixelUnpackBuffer,0);
-        gl.TexImage2D(GL_TEXTURE_2D,0,0x8229,detail::atlasWidth,detail::atlasHeight,0,0x1903,
-                      GL_UNSIGNED_BYTE,detail::fontAtlas().data());
+        upload();
         gl.BindBuffer(pixelUnpackBuffer,unpack);
         for (std::size_t i=0;i<stores.size();++i)
             gl.PixelStorei(stores[i],previous[i]);
+    }
+
+    void uploadFilm(const StartupFrame& frame) {
+        gl.ActiveTexture(GL_TEXTURE0+1);
+        if (!filmTexture) {
+            gl.GenTextures(1,&filmTexture);
+            gl.BindTexture(GL_TEXTURE_2D,filmTexture);
+            gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+            gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+            gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        } else gl.BindTexture(GL_TEXTURE_2D,filmTexture);
+        if (filmFrame==frame.index && filmWidth==frame.width && filmHeight==frame.height) return;
+        unpack([&] {
+            if (filmWidth==frame.width && filmHeight==frame.height)
+                gl.TexSubImage2D(GL_TEXTURE_2D,0,0,0,frame.width,frame.height,GL_RGBA,GL_UNSIGNED_BYTE,frame.rgba.data());
+            else
+                gl.TexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,frame.width,frame.height,0,GL_RGBA,GL_UNSIGNED_BYTE,frame.rgba.data());
+        });
+        filmFrame=frame.index;
+        filmWidth=frame.width;
+        filmHeight=frame.height;
     }
 
     void quad(Rect r, rf::Color top, rf::Color bottom, Point uv0={-1,-1}, Point uv1={-1,-1}) {
@@ -307,12 +349,15 @@ void main(){
         }
     }
 
-    void flush(float w, float h) {
+    void flush(float w, float h,const StartupFrame* frame=nullptr) {
         DrawState state(gl,drawFunctions);
         state.prepare(platform.width,platform.height);
         gl.UseProgram(program);
         gl.Uniform2f(viewportUniform,w,h);
         gl.Uniform1i(fontUniform,0);
+        gl.Uniform1i(filmUniform,1);
+        if (frame) uploadFilm(*frame);
+        gl.ActiveTexture(GL_TEXTURE0);
         gl.BindTexture(GL_TEXTURE_2D,atlas);
         gl.BindVertexArray(vao);
         gl.BindBuffer(GL_ARRAY_BUFFER,vbo);
@@ -327,14 +372,27 @@ Window::Window(rf::Platform& platform, std::string_view title) : impl(std::make_
 }
 Window::~Window() = default;
 
-void Window::showStartup(std::string_view phase, std::string_view detailText, bool force) {
+void Window::setStartupScene(std::function<StartupFrame(float)> scene) {
+    impl->scene=std::move(scene);
+    beginStartup();
+}
+
+void Window::beginStartup() {
+    impl->began=Clock::now();
+    impl->updated={};
+    impl->filmFrame.reset();
+    impl->skipOpening=false;
+}
+
+void Window::showStartup(std::string_view phase, std::string_view detailText, bool force,std::optional<float> completion) {
     auto& p=*impl;
-    const auto input=pollInput();
-    if (input.quit || input.back)
-        throw StartupCancelled{};
     const auto now=Clock::now();
     if (!force && phase==p.lastPhase && now-p.updated<std::chrono::milliseconds(33))
         return;
+    const auto input=pollInput();
+    if (input.quit || input.back)
+        throw StartupCancelled{};
+    p.skipOpening|=input.select;
     if (p.platform.width<=0 || p.platform.height<=0)
         return;
 
@@ -343,6 +401,26 @@ void Window::showStartup(std::string_view phase, std::string_view detailText, bo
     const float w=float(p.platform.width), h=float(p.platform.height);
     const float scale=std::min({w/1280.f,h/720.f,3.f}), cx=w*.5f, cy=h*.37f;
     p.vertices.clear();
+    const float elapsed=std::chrono::duration<float>(now-p.began).count();
+    const auto picture=p.scene?p.scene(elapsed):StartupFrame{};
+    if (picture.width>0 && picture.height>0 && picture.width<=4096 && picture.height<=4096 &&
+        picture.rgba.size()==std::size_t(picture.width)*picture.height*4u) {
+        const float aspect=float(picture.width)/float(picture.height);
+        const float keepX=std::min(1.f,(w/h)/aspect),keepY=std::min(1.f,aspect/(w/h));
+        p.quad({0,0,w,h},{1,1,1,1},{1,1,1,1},{.5f-.5f*keepX,2.5f-.5f*keepY},{.5f+.5f*keepX,2.5f+.5f*keepY});
+        p.gradient({0,h*.51f,w,h*.49f},{.013f,.022f,.037f,0},{.013f,.019f,.027f,.95f});
+        const float x=48.f*scale,y=h-146.f*scale;
+        const rf::Color cream{.94f,.96f,.95f,1}, accent{.76f,.98f,.46f,1}, mute{.71f,.77f,.82f,1};
+        p.text({x,y},p.title,3.75f*scale,cream);
+        p.text({x,y+46.f*scale},phase,2.10f*scale,accent);
+        p.text({x,y+73.f*scale},detailText,1.56f*scale,mute);
+        const float bar=std::min(w-x*2.f,428.f*scale),level=y+111.f*scale;
+        p.gradient({x,level,bar,3.f*scale},{.27f,.34f,.39f,.89f},{.27f,.34f,.39f,.89f});
+        if (completion) p.gradient({x,level,bar*rf::clamp(*completion),3.f*scale},accent,accent);
+        else p.gradient({x+bar*.78f*std::fmod(elapsed*.40f,1.f),level,bar*.22f,3.f*scale},accent,accent);
+        p.flush(w,h,&picture);
+        return;
+    }
     p.gradient({0,0,w,h},{.015f,.024f,.038f,1},{.035f,.055f,.075f,1});
     for (int i=0;i<90;++i) {
         const float x=float((i*193+31)%1279)/1280*w, y=float((i*317+47)%719)/720*h;
@@ -367,16 +445,30 @@ void Window::showStartup(std::string_view phase, std::string_view detailText, bo
     const float barW=380*scale, barY=cy+245*scale;
     const rf::Color track{.11f,.19f,.23f,1}, progress{.38f,.88f,.78f,1};
     p.gradient({cx-barW*.5f,barY,barW,3*scale},track,track);
-    const float t=std::fmod(std::chrono::duration<float>(now-p.began).count()*.40f,1.f);
-    p.gradient({cx-barW*.5f+t*(barW-70*scale),barY,70*scale,3*scale},progress,progress);
+    const float t=std::fmod(elapsed*.40f,1.f);
+    if (completion) p.gradient({cx-barW*.5f,barY,barW*rf::clamp(*completion),3*scale},progress,progress);
+    else p.gradient({cx-barW*.5f+t*(barW-70*scale),barY,70*scale,3*scale},progress,progress);
     p.flush(w,h);
 }
 
 void Window::showShaderProgress(const rf::gfx::ShaderBuildProgress& progress) {
-    auto detailText=std::to_string(progress.completed)+" shaders ready";
+    auto detailText=std::to_string(progress.completed);
+    if (progress.planned) detailText+=" of "+std::to_string(progress.planned);
+    detailText+=" shaders ready";
     if (progress.caching)
         detailText+=" / "+std::to_string(progress.cached)+" cached";
-    showStartup(progress.phase,detailText);
+    const auto completed=progress.planned?std::optional(float(progress.completed)/progress.planned):std::nullopt;
+    showStartup(progress.phase,detailText,false,completed);
+}
+
+void Window::finishStartup(float durationSeconds) {
+    auto& p=*impl;
+    if (!p.scene || !std::isfinite(durationSeconds)) return;
+    const auto duration=std::chrono::duration<float>(durationSeconds);
+    while (!p.skipOpening && Clock::now()-p.began<duration) {
+        showStartup("Ready to drive","Press Enter to skip",false,1.f);
+        if (!p.skipOpening) SDL_Delay(12);
+    }
 }
 
 rf::gfx::RendererStartup Window::rendererStartup(bool cacheShaders) {

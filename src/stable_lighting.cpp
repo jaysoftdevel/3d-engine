@@ -97,15 +97,15 @@ void main(){
 }
 
 void Renderer::Impl::initializeStableLighting() {
-    lightingGeometryProgram=program(shader::fullscreen,geometryFragment);
-    lightingResolveProgram=program(shader::fullscreen,resolveFragment);
-    lightingAddProgram=program(shader::fullscreen,addFragment);
+    const bool resolve=settings().reflections!=Quality::Off || settings().globalIllumination==GlobalIllumination::ScreenSpace ||
+        settings().globalIllumination==GlobalIllumination::Hybrid;
+    schedule(lightingGeometryProgram,resolve,shader::fullscreen,geometryFragment);
+    schedule(lightingResolveProgram,resolve,shader::fullscreen,resolveFragment);
+    schedule(lightingAddProgram,resolve,shader::fullscreen,addFragment);
     for (auto& slot:passTimings)
         for (auto& stage:slot) gl.GenQueries(2,stage.query.data());
 }
 void Renderer::Impl::releaseStableLighting() {
-    for (const auto program:{lightingGeometryProgram,lightingResolveProgram,lightingAddProgram})
-        if (program) gl.DeleteProgram(program);
     for (const auto& slot:passTimings)
         for (const auto& stage:slot) gl.DeleteQueries(2,stage.query.data());
 }
@@ -166,7 +166,7 @@ void Renderer::Impl::resolveLighting() {
     if (!lightingGeometry.front().fbo) return;
     const int w=std::max(1,width/2),h=std::max(1,height/2);
     const unsigned previous=lightingHistoryIndex,next=1-previous;
-    auto p=lightingGeometryProgram;
+    unsigned p=lightingGeometryProgram;
     gl.UseProgram(p);
     sampler(p,"normals",sceneNormal,0);
     sampler(p,"motion",sceneMotion,1);
@@ -184,7 +184,7 @@ void Renderer::Impl::resolveLighting() {
         sampler(lightingProgram,"surfaceMap",sceneSurface,3);
         sampler(lightingProgram,"aoMap",aoB.texture,4);
         fullscreen(lightingProgram,state.raw.fbo,w,h);
-        const auto shader=lightingResolveProgram;
+        const unsigned shader=lightingResolveProgram;
         gl.UseProgram(shader);
         sampler(shader,"current",state.raw.texture,0);
         sampler(shader,"history",state.filtered[previous].texture,1);

@@ -7,7 +7,7 @@ using namespace vl;
 void Renderer::Impl::initializeLines(){
     // Each segment is one instance. Expand in clip space on the GPU; no CPU
     // triangle extrusion, normals, shadow passes or PBR work for guide lines.
-    lineProgram=program(R"GLSL(#version 330 core
+    schedule(lineProgram,false,R"GLSL(#version 330 core
 layout(location=0) in vec3 startPoint;layout(location=1) in vec3 endPoint;
 layout(location=2) in vec4 segmentColor;layout(location=3) in float segmentWidth;
 uniform mat4 lineVP;uniform vec2 viewport;
@@ -49,7 +49,7 @@ void Renderer::Impl::bindLineAttributes(std::size_t first){
     lineAttributeStart=first;
 }
 void Renderer::Impl::releaseLines(){
-    gl.DeleteProgram(lineProgram);gl.DeleteBuffers(1,&lineVbo);gl.DeleteVertexArrays(1,&lineVao);
+    gl.DeleteBuffers(1,&lineVbo);gl.DeleteVertexArrays(1,&lineVao);
 }
 void Renderer::lines(std::span<const LineSegment> segments,const Mat4& transform){
     auto& i=*impl;

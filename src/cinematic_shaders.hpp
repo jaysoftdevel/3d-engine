@@ -76,9 +76,15 @@ float alpha=exp(-radius*radius*3.2)*(1.-smoothstep(.72,1.,radius));if(style<2){v
 alpha*=fade;if(alpha<.002)discard;vec3 radiance=tint.rgb;if(style<2){float phase=.12+.4*pow(max(dot(normalize(world-eye),sun),0.),8.);radiance*=skyColor*.8+sunColor*sunIntensity*phase;}color=vec4(radiance*alpha,style==2?0.:alpha);reactive=vec4(0,0,0,1);}
 )GLSL";
 inline const char *imageVertex = R"GLSL(#version 330 core
-uniform vec4 rectangle;out vec2 uv;void main(){vec2 p[6]=vec2[](vec2(0,0),vec2(1,0),vec2(1,1),vec2(0,0),vec2(1,1),vec2(0,1));uv=p[gl_VertexID];vec2 position=rectangle.xy+uv*rectangle.zw;gl_Position=vec4(position.x/640.-1.,1.-position.y/360.,0,1);}
+layout(location=0)in vec4 rectangle;layout(location=1)in vec4 region;layout(location=2)in vec4 tint;
+out vec2 uv;out vec4 colorTint;
+void main(){
+ const vec2 corners[6]=vec2[](vec2(0,0),vec2(1,0),vec2(1,1),vec2(0,0),vec2(1,1),vec2(0,1));
+ vec2 p=corners[gl_VertexID];uv=mix(region.xy,region.zw,p);colorTint=tint;
+ vec2 position=rectangle.xy+p*rectangle.zw;gl_Position=vec4(position.x/640.-1.,1.-position.y/360.,0,1);
+}
 )GLSL";
 inline const char *imageFragment = R"GLSL(#version 330 core
-in vec2 uv;out vec4 color;uniform sampler2D source;uniform vec4 tint;void main(){color=texture(source,uv)*tint;}
+in vec2 uv;in vec4 colorTint;out vec4 color;uniform sampler2D source;void main(){color=texture(source,uv)*colorTint;}
 )GLSL";
 } // namespace rf::gfx::cinematic

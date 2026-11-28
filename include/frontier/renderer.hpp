@@ -10,7 +10,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.34";
+inline constexpr const char *Version = "0.5.38";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -19,6 +19,7 @@ struct TextureId {
     unsigned value = 0;
     bool operator==(const TextureId &) const = default;
 };
+struct ImageRegion { float u0=0.f,v0=0.f,u1=1.f,v1=1.f; };
 struct EnvironmentId {
     unsigned value = 0;
     bool operator==(const EnvironmentId &) const = default;
@@ -71,6 +72,8 @@ struct Material {
     float grazingOpacity = 0;
     // Thin dielectric panes use separate reflected and transmitted energy. Zero disables it.
     float glassIOR = 0;
+    // Additional normal-incidence reflectance of a coated pane. Zero retains the dielectric value.
+    float glassReflectance = 0;
 };
 // Screen-width, depth-tested engineering guides, composited after temporal AA.
 struct LineSegment { V3 a{},b{}; Color color{}; float width=1; };
@@ -80,6 +83,7 @@ struct Draw {
     Material material;
     uint64_t objectId = 0;
     std::optional<Mat4> modelMatrix;
+    bool captureInReflections = true;
 };
 enum class Primitive { Box, Rock, Cylinder };
 struct Camera {
@@ -126,6 +130,8 @@ struct Environment {
     float sunAngularRadius = .00465f;
     float imageLightingWeight = 1, imageBackgroundWeight = 1;
     AerialPerspective aerial{};
+    // Multiplies the camera shutter exposure used for motion blur in this frame.
+    float motionBlurScale = 1;
 };
 // Scene-rasterized radiance, box projected inside a bounded region.
 struct ReflectionProbe {
@@ -133,6 +139,7 @@ struct ReflectionProbe {
     V3 position{}, halfExtent{20, 12, 20};
     unsigned revision = 0, refreshFrames = 60;
     float blendDistance = 2;
+    unsigned resolution = 128;
 };
 struct FogVolume {
     V3 position{}, halfExtent{4, 3, 4};
@@ -181,11 +188,14 @@ struct ShaderBuildProgress {
     std::string phase;
     unsigned completed{},cached{},compiled{};
     bool caching{};
+    unsigned planned{};
 };
+enum class ShaderWarmup { All, Configured };
 struct RendererStartup {
     bool cacheShaders=true;
     std::filesystem::path cacheDirectory;
     std::function<void(const ShaderBuildProgress&)> progress;
+    ShaderWarmup warmup=ShaderWarmup::All;
 };
 struct ShaderCacheStatistics {
     bool supported{},enabled{};
@@ -302,13 +312,19 @@ class Renderer {
     void resetHistory(bool invalidateProbes);
     bool reloadMaterialShaders(const std::string &vertex, const std::string &fragment, std::string &error);
     void begin(const Camera &, const Environment &environment = {});
+    // Start a screen UI frame with a display-space clear color and skip the 3D pipeline.
+    void beginUi(Color background);
     void submit(const Draw &);
     void lines(std::span<const LineSegment> segments,const Mat4& transform=Mat4::identity());
     void primitive(Primitive, const Transform &, const Material &material = {});
     void terrain(const Terrain &);
     void render();
     void image(TextureId, float x, float y, float width, float height, Color tint = {});
+    // Normalized, top-left texture coordinates. Consecutive images from the same atlas are instanced in order.
+    void imageRegion(TextureId, float x, float y, float width, float height, ImageRegion, Color tint = {});
     void rect(float x, float y, float width, float height, Color color);
+    void convexPolygon(std::span<const std::array<float,2>> points, Color color);
+    void roundedRect(float x,float y,float width,float height,float radius,Color color);
     void line(float x1, float y1, float x2, float y2, Color color, float thickness = 1);
     void text(float x, float y, std::string_view, float scale = 2, Color color = {.86f, .91f, .93f, 1});
     // UI uses a stable 1280x720 logical canvas and is drawn after all effects.

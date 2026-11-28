@@ -40,7 +40,7 @@ class WindowsBuild(unittest.TestCase):
 
     def test_check_writes_nothing_and_build_failure_never_installs(self):
         with tempfile.TemporaryDirectory(prefix='engine with spaces ') as temp:
-            root=Path(temp);meta={'project_id':'jsd.engine','version':'0.5.34'}
+            root=Path(temp);meta={'project_id':'jsd.engine','version':'0.5.38'}
             cmake=root/'cmake.exe'
             common=[patch.object(driver,'SOURCE_ROOT',root),
                     patch.dict(os.environ, {'JSD_BUILD_DIR': '', 'JSD_INSTALL_PREFIX': ''}),

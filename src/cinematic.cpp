@@ -6,10 +6,19 @@
 namespace rf::gfx {
 using namespace vl;
 void Renderer::Impl::initializeCinematic() {
-    gl.DeleteProgram(skyProgram);
-    skyProgram = program(cinematic::skyVertex, cinematic::sky);
-    particleProgram = program(cinematic::particleVertex, cinematic::particleFragment);
-    imageProgram = program(cinematic::imageVertex, cinematic::imageFragment);
+    schedule(skyProgram,true,cinematic::skyVertex, cinematic::sky);
+    schedule(particleProgram,true,cinematic::particleVertex, cinematic::particleFragment);
+    schedule(imageProgram,true,cinematic::imageVertex, cinematic::imageFragment);
+    gl.GenVertexArrays(1,&imageVao);
+    gl.GenBuffers(1,&imageVbo);
+    gl.BindVertexArray(imageVao);
+    gl.BindBuffer(GL_ARRAY_BUFFER,imageVbo);
+    constexpr std::array offsets{offsetof(ImageInstance,rectangle),offsetof(ImageInstance,uv),offsetof(ImageInstance,tint)};
+    for (unsigned n=0;n<offsets.size();++n) {
+        gl.EnableVertexAttribArray(n);
+        gl.VertexAttribPointer(n,4,GL_FLOAT,0,sizeof(ImageInstance),reinterpret_cast<const void*>(offsets[n]));
+        gl.VertexAttribDivisor(n,1);
+    }
     gl.GenVertexArrays(1, &particleVao);
     gl.GenBuffers(1, &particleVbo);
     gl.BindVertexArray(particleVao);
@@ -37,8 +46,8 @@ void Renderer::Impl::initializeCinematic() {
 }
 
 void Renderer::Impl::releaseCinematic() {
-    gl.DeleteProgram(particleProgram);
-    gl.DeleteProgram(imageProgram);
+    gl.DeleteBuffers(1,&imageVbo);
+    gl.DeleteVertexArrays(1,&imageVao);
     gl.DeleteBuffers(1, &particleVbo);
     gl.DeleteVertexArrays(1, &particleVao);
     gl.DeleteTextures(1, &noiseVolume);
@@ -120,10 +129,17 @@ void Renderer::Impl::drawParticles() {
     gl.Disable(0x0B71);
 }
 void Renderer::image(TextureId texture, float x, float y, float w, float h, Color tint) {
-    if (!impl->textures.contains(texture.value) || !std::isfinite(x + y + w + h) || w <= 0 || h <= 0)
+    imageRegion(texture,x,y,w,h,{},tint);
+}
+void Renderer::imageRegion(TextureId texture,float x,float y,float w,float h,ImageRegion region,Color tint) {
+    auto found=impl->textures.find(texture.value);
+    if (found==impl->textures.end() || !std::isfinite(x+y+w+h) || w<=0.f || h<=0.f ||
+        !(region.u0>=0.f && region.v0>=0.f && region.u1<=1.f && region.v1<=1.f &&
+          region.u0<region.u1 && region.v0<region.v1))
         throw std::invalid_argument("invalid UI image");
-    auto &image=impl->textures.at(texture.value);if(!image.screenImage){image.screenImage=true;impl->upload(image);}
-    impl->uiImages.push_back({texture, x, y, w, h, tint});
+    auto &image=found->second;
+    if (!image.screenImage) { image.screenImage=true; impl->upload(image); }
+    impl->uiImages.push_back({texture,{{x,y,w,h},region,tint}});
 }
 void Renderer::Impl::drawImages() {
     if (uiImages.empty())
@@ -132,16 +148,21 @@ void Renderer::Impl::drawImages() {
     gl.Enable(GL_BLEND);
     gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     gl.UseProgram(imageProgram);
-    gl.BindVertexArray(fullscreenVao);
-    for (auto &i : uiImages) {
-        auto it = textures.find(i.texture.value);
-        if (it == textures.end())
-            continue;
-        sampler(imageProgram, "source", it->second.object, 0);
-        gl.Uniform4f(uniform(imageProgram, "rectangle"), i.x, i.y, i.w, i.h);
-        gl.Uniform4f(uniform(imageProgram, "tint"), i.tint.r, i.tint.g, i.tint.b, i.tint.a);
-        gl.DrawArrays(GL_TRIANGLES, 0, 6);
-        stats.drawCalls++;
+    gl.BindVertexArray(imageVao);
+    gl.BindBuffer(GL_ARRAY_BUFFER,imageVbo);
+    for (std::size_t start=0;start<uiImages.size();) {
+        const auto texture=uiImages[start].texture;
+        auto end=start+1;
+        while (end<uiImages.size() && uiImages[end].texture==texture) ++end;
+        if (const auto found=textures.find(texture.value);found!=textures.end()) {
+            imageScratch.clear();
+            for (std::size_t i=start;i<end;++i) imageScratch.push_back(uiImages[i].instance);
+            sampler(imageProgram,"source",found->second.object,0);
+            gl.BufferData(GL_ARRAY_BUFFER,imageScratch.size()*sizeof(ImageInstance),imageScratch.data(),GL_STREAM_DRAW);
+            gl.DrawArraysInstanced(GL_TRIANGLES,0,6,imageScratch.size());
+            ++stats.drawCalls;
+        }
+        start=end;
     }
     gl.Disable(GL_BLEND);
 }

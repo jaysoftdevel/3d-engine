@@ -228,8 +228,9 @@ void Renderer::Impl::vector(unsigned p, const char *name, V3 value) {
 void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     gl.UseProgram(p);
     matrix(p, "vp", m);
-    if (p == shadowProgram) {
+    if (p == shadowProgram || p == reactiveProgram) {
         scalar(p, "windTime", environment.atmosphere.time);
+        if (p == reactiveProgram) vector(p, "eye", camera.position);
         return;
     }
     matrix(p, "lightVP", lightVP);
@@ -258,6 +259,7 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     matrix(p, "previousView", previousView);
     for(int i=0;i<4;i++)matrix(p,("shadowMatrices["+std::to_string(i)+"]").c_str(),shadowMatrices[i]);
     gl.Uniform4f(uniform(p,"shadowSplits"),shadowSplits[0],shadowSplits[1],shadowSplits[2],shadowSplits[3]);
+    gl.Uniform4f(uniform(p,"shadowBlendStarts"),shadowBlendStarts[0],shadowBlendStarts[1],shadowBlendStarts[2],shadowBlendStarts[3]);
     integer(p,"cascadeCount",cascadeCount);
     bindLocalShadows(p);
     integer(p,"hybridReflection",!probeCapture&&settings().reflections!=Quality::Off);
@@ -269,6 +271,19 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     bindAdvanced(p);bindProbe(p);
 }
 void Renderer::Impl::material(unsigned p, const Material &m) {
+    if (p == reactiveProgram) {
+        scalar(p, "windStrength", m.windStrength);
+        scalar(p, "textureScale", m.textureScale);
+        scalar(p, "grazingOpacity", m.grazingOpacity);
+        scalar(p, "glassIOR", m.glassIOR);
+        scalar(p, "glassReflectance", m.glassReflectance);
+        integer(p, "alphaMode", int(m.alphaMode));
+        auto texture=textures.find(m.albedoTexture.value);
+        const bool textured=m.surface==SurfaceKind::Textured && texture!=textures.end();
+        integer(p,"textured",textured);
+        if (textured) sampler(p,"albedoMap",texture->second.object,0);
+        return;
+    }
     if (p == shadowProgram) {
         scalar(p, "windStrength", m.windStrength);
         scalar(p, "alphaCutoff", m.alphaCutoff);
@@ -285,6 +300,7 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
     const bool procedural=m.surface!=SurfaceKind::Textured;
     scalar(p,"grazingOpacity",m.grazingOpacity);
     scalar(p,"glassIOR",m.glassIOR);
+    scalar(p,"glassReflectance",m.glassReflectance);
     if(p==minimalProgram){scalar(p,"normalScale",m.normalScale);scalar(p,"windStrength",m.windStrength);scalar(p,"alphaCutoff",m.alphaCutoff);integer(p,"alphaMode",int(m.alphaMode));integer(p,"doubleSided",m.doubleSided);integer(p,"textureProjection",int(m.projection));scalar(p,"textureScale",m.textureScale);scalar(p,"roughness",std::clamp(m.roughness*(procedural?1:constantOrm.y),.06f,1.f));scalar(p,"metallic",std::clamp(m.metallic*(procedural?1:constantOrm.z),0.f,1.f));vector(p,"emissive",{m.emissive.r,m.emissive.g,m.emissive.b});auto a=textures.find(m.albedoTexture.value),e=textures.find(m.emissiveTexture.value);integer(p,"textured",!procedural&&a!=textures.end());integer(p,"hasEmissive",e!=textures.end());sampler(p,"albedoMap",a==textures.end()?0:a->second.object,0);sampler(p,"emissiveMap",e==textures.end()?0:e->second.object,1);return;}
     scalar(p,"wetness",m.wetness);scalar(p,"dust",m.dust);scalar(p,"sheen",m.sheen);scalar(p,"anisotropy",m.anisotropy);
     const bool lowest=settings().textureQuality==TextureQuality::Lowest;
@@ -439,7 +455,7 @@ void Renderer::Impl::prepareCommands() {
                         bits(a.windStrength),
                         bits(a.occlusionStrength),unsigned(a.surface),a.surfaceSeed,unsigned(a.surfaceWorld),bits(a.wetness),bits(a.dust),bits(a.sheen),bits(a.anisotropy),unsigned(a.surfaceUV),
                         bits(a.detail.cellsPerMetre),bits(a.detail.color),bits(a.detail.relief),bits(a.detail.roughness),
-                        bits(a.wetnessVariation),bits(a.grazingOpacity),bits(a.glassIOR)};
+                        bits(a.wetnessVariation),bits(a.grazingOpacity),bits(a.glassIOR),bits(a.glassReflectance)};
     };
     const auto &meshLookup = std::as_const(meshes);
     const auto &motionLookup = std::as_const(previousModels);
@@ -452,18 +468,21 @@ void Renderer::Impl::prepareCommands() {
             continue;
         Mat4 x = c.modelMatrix ? *c.modelMatrix : model(c.transform);
         auto old = compactScene?motionLookup.end():motionLookup.find(c.objectId);
-        auto center = transformPoint(x, mesh->second.center);
-        float bound = 0;
-        for (int col = 0; col < 3; col++)
-            for (int row = 0; row < 3; row++)
-                bound += x.m[col * 4 + row] * x.m[col * 4 + row];
-        auto delta = center - camera.position;
+        const auto &geometry=mesh->second;
+        const auto extent=geometry.halfExtent;
+        // The vertex shader applies wind in world X/Z, after the affine model transform.
+        const float sway=std::abs(c.material.windStrength)*geometry.maxAbsV*geometry.maxAbsV;
+        const auto support=[&](int row) {
+            return std::abs(x.m[row])*extent.x+std::abs(x.m[row+4])*extent.y+
+                   std::abs(x.m[row+8])*extent.z+.003f;
+        };
+        const DrawBounds bounds{transformPoint(x,geometry.center),{support(0)+sway,support(1),support(2)+sway}};
         prepared[index] = 
             {&c, &mesh->second,
              GpuInstance{x, historyValid && c.objectId && old != motionLookup.end() ? old->second : x,
                          c.material.albedo},
-             key(c), center, mesh->second.radius * std::sqrt(bound), dot(delta, delta),
-             dot(delta, camera.direction)};
+             key(c), bounds, bounds.distanceSquared(camera.position),
+             dot(bounds.center-camera.position,camera.direction)};
       }
     };
     stats.preparationWorkers = jobs.parallelFor(commands.size(), 2048, prepare);
@@ -508,7 +527,7 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             gl.DepthMask(!opaque);
         }
         material(p, first->source->material);
-        if (transparent && p == sceneProgram)
+        if (transparent && p == surfaceProgram())
             gl.BlendFunc(GL_SRC_ALPHA, first->source->material.alphaMode == AlphaMode::Additive
                                            ? GL_ONE
                                            : GL_ONE_MINUS_SRC_ALPHA);
@@ -517,21 +536,26 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
     };
     for (auto index : transparent ? transparentOrder : opaqueOrder) {
         const auto &draw = prepared[index];
+        if (probeCapture && !draw.source->captureInReflections)
+            continue;
         if (shadow && (!draw.source->material.castShadow ||
                        (localShadowPass && !draw.source->material.castLocalShadow)))
             continue;
         if (depthOnly && draw.source->material.alphaMode != AlphaMode::Opaque)
             continue;
-        float range = settings().viewDistance + draw.radius;
+        const float range = settings().viewDistance;
         if (draw.distanceSquared > range * range)
             continue;
         bool outside = false;
-        for (const auto &plane : planes)
-            if (plane[0] * draw.center.x + plane[1] * draw.center.y + plane[2] * draw.center.z + plane[3] <
-                -draw.radius) {
+        const auto &bounds=draw.bounds;
+        for (const auto &plane : planes) {
+            const V3 normal{plane[0],plane[1],plane[2]};
+            const V3 absolute{std::abs(normal.x),std::abs(normal.y),std::abs(normal.z)};
+            if (dot(normal,bounds.center)+plane[3]<-dot(absolute,bounds.halfExtent)) {
                 outside = true;
                 break;
             }
+        }
         if (outside)
             continue;
         // Opaque depth-only draws depend on geometry and wind alone, so batches merge across material differences.
@@ -960,16 +984,18 @@ void Renderer::Impl::pipeline() {
     queryIndex++;
 }
 void Renderer::Impl::drawUi() {
-    gl.Disable(0x0B71);
-    gl.Enable(GL_BLEND);
-    gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    gl.UseProgram(uiProgram);
-    gl.BindVertexArray(uiVao);
-    gl.BindBuffer(GL_ARRAY_BUFFER, uiVbo);
-    gl.BufferData(GL_ARRAY_BUFFER, ui.size() * sizeof(UiVertex), ui.data(), GL_STREAM_DRAW);
-    gl.DrawArrays(GL_TRIANGLES, 0, ui.size());
-    stats.drawCalls++;
-    gl.Disable(GL_BLEND);
+    if (!ui.empty()) {
+        gl.Disable(0x0B71);
+        gl.Enable(GL_BLEND);
+        gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        gl.UseProgram(uiProgram);
+        gl.BindVertexArray(uiVao);
+        gl.BindBuffer(GL_ARRAY_BUFFER, uiVbo);
+        gl.BufferData(GL_ARRAY_BUFFER, ui.size() * sizeof(UiVertex), ui.data(), GL_STREAM_DRAW);
+        gl.DrawArrays(GL_TRIANGLES, 0, ui.size());
+        stats.drawCalls++;
+        gl.Disable(GL_BLEND);
+    }
     drawImages();
 }
 } // namespace rf::gfx

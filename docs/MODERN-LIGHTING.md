@@ -127,6 +127,8 @@ Set `Material::glassIOR` with `AlphaMode::Blend` for thin dielectric glazing. An
 
 `glassIOR=0` preserves the existing blend behavior. Project files store the field in the surface's `engine` object, and project capture retains it.
 
+Temporal AA accounts for the stronger Fresnel coverage at shallow angles, weighting those reflected pixels toward the current frame. The minimal renderer also applies explicit blend state for each glass or additive draw.
+
 For `AlphaMode::Blend`, set `albedo.a` to the base opacity and `Material::grazingOpacity` to a weight from 0 to 1. The weight increases opacity as the viewing direction approaches the plane of the glass. Geometry behind the pane can stay visible from the front. The pane still uses the material's lighting, roughness and clearcoat settings. Use a recessed pane and render the room behind it as opaque geometry.
 
 The default weight is zero. In a project file, set `grazingOpacity` in the surface's `engine` object. The same field is saved when capturing a project from a renderer.

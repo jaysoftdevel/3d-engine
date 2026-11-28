@@ -17,11 +17,11 @@ invariant gl_Position;uniform mat4 vp;uniform float windStrength,windTime;out ve
 void main(){vec4 world=model*vec4(position,1);if(windStrength!=0.)world.xz+=vec2(sin(dot(world.xz,vec2(.37,.21))+windTime*1.9),cos(dot(world.xz,vec2(.19,.28))+windTime*1.3))*windStrength*uv.y*uv.y;gl_Position=vp*world;texcoord=uv;tint=color*instanceColor;}
 )GLSL";
 inline const char *grazingTransmission = R"GLSL(
-uniform float grazingOpacity,glassIOR;
+uniform float grazingOpacity,glassIOR,glassReflectance;
 bool thinGlass(int mode){return mode==2&&glassIOR>=1.;}
 float thinGlassReflection(vec3 normal,vec3 toEye){
  float cosine=clamp(abs(dot(normal,toEye)),0.,1.);
- float f0=(glassIOR-1.)/(glassIOR+1.);f0*=f0;
+ float f0=(glassIOR-1.)/(glassIOR+1.);f0=max(f0*f0,glassReflectance);
  return f0+(1.-f0)*pow(1.-cosine,5.);
 }
 vec3 thinGlassColor(vec3 surface,vec3 reflection,float opacity,float f,out float coverage){
@@ -151,8 +151,8 @@ if(sunIntensity!=0.){
  vec3 l=normalize(sun);
  if(dot(n,l)>0.){
   float visibility=shadow(geometricNormal);
-  if(receiveShadow!=0 && shadowQuality>=2 && visibility>.05 && linearDepths.y<23. && dot(geometricNormal,l)>.13)
-   visibility=min(visibility,mix(contactVisibility(geometricNormal,l,1.55,7),1.,smoothstep(9.,23.,linearDepths.y)));
+  if(receiveShadow!=0 && shadowQuality==2 && visibility>.98 && linearDepths.y<16. && dot(geometricNormal,l)>.19)
+   visibility=mix(contactVisibility(geometricNormal,l,.48,5),visibility,smoothstep(7.,16.,linearDepths.y));
   lit+=layeredBrdf(base,n,v,l,r,metal)*sunColor*sunIntensity*visibility;
  }
 }
@@ -161,7 +161,7 @@ vec3 e=emissive*surfaceEmission();if(hasEmissive!=0)e*=mapped(emissiveMap).rgb;l
 float opacity=glassAlpha(baseColor.a,alphaMode,geometricNormal,v);
 if(glass){
  vec3 ray=reflect(-v,n);
- vec3 reflected=probeSpecular(backgroundSpecular(ray,r),P,ray,r*probeMaxLod,probeWeights(P,true));
+ vec3 reflected=probeSpecular(backgroundSpecular(ray,r),P,ray,r,probeWeights(P,true));
  lit=thinGlassColor(lit,reflected,clamp(baseColor.a,0.,1.),thinGlassReflection(geometricNormal,v),opacity);
 }
 float fog=smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(P-eye))*fogDensity;lit=mix(lit,mix(groundColor,skyColor,.65),clamp(fog,0.,1.));color=vec4(clamp(lit,vec3(0),vec3(60000)),alphaMode>=2?surfaceAlpha(opacity):1.);normal=vec4(n*.5+.5,coatRoughness);albedo=vec4(base,coatAmount);surface=vec4(r,metal,orm.r,reactive!=0||alphaMode>=2?1.:0.);motion=vec4(currentClip.xy/currentClip.w*.5-previousClip.xy/previousClip.w*.5,linearDepths);}

@@ -218,6 +218,33 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
             c.hardwareTessellation ? TessellationBackend::Hardware : TessellationBackend::Mesh;
     return r;
 }
+void writeSettings(std::ostream &o, const GraphicsSettings &s) {
+    o << std::setprecision(9) << "version=1\nanti_aliasing=" << name(s.antiAliasing)
+      << "\nmsaa_samples=" << s.msaaSamples << "\ntexture_quality=" << name(s.textureQuality)
+      << "\nanisotropy=" << s.anisotropy << "\nshadows=" << name(s.shadows)
+      << "\nview_distance=" << s.viewDistance << "\nambient_occlusion=" << name(s.ambientOcclusion)
+      << "\ndepth_of_field=" << name(s.depthOfField) << "\nfocus_distance=" << s.focusDistance
+      << "\naperture=" << s.aperture << "\nmaximum_blur=" << s.maximumBlur
+      << "\nglobal_illumination=" << name(s.globalIllumination)
+      << "\nillumination_quality=" << name(s.illuminationQuality)
+      << "\nreflections=" << name(s.reflections) << "\nedge_fusion=" << name(s.edgeFusion)
+      << "\nterrain_tessellation=" << name(s.terrainTessellation)
+      << "\ntessellation_backend=" << name(s.tessellationBackend) << "\nwireframe=" << s.wireframe
+      << '\n';
+    o << "render_scale=" << s.renderScale << "\nsharpening=" << s.sharpening
+      << "\ntemporal_weight=" << s.temporalWeight << "\nbloom=" << name(s.bloom)
+      << "\nbloom_threshold=" << s.bloomThreshold << "\nbloom_strength=" << s.bloomStrength
+      << "\nauto_exposure=" << s.autoExposure << "\nexposure_compensation=" << s.exposureCompensation
+      << "\nexposure_adaptation=" << s.exposureAdaptation << "\nmin_exposure_ev=" << s.minExposureEV << "\nmax_exposure_ev=" << s.maxExposureEV << "\nlocal_exposure=" << s.localExposure << "\ntone_mapper=" << name(s.toneMapper)
+      << "\ncontrast=" << s.contrast << "\nsaturation=" << s.saturation
+      << "\ntemperature=" << s.temperature << "\nvignette=" << s.vignette
+      << "\ngpu_profiling=" << s.gpuProfiling << '\n';
+    o << "motion_blur=" << name(s.motionBlur) << "\nmotion_blur_strength=" << s.motionBlurStrength
+      << "\nvolumetric_fog=" << name(s.volumetricFog) << "\nfog_density=" << s.fogDensity
+      << "\nfog_height_falloff=" << s.fogHeightFalloff << '\n';
+    o << "stochastic_lighting=" << s.stochasticLighting << "\ndirect_light_samples=" << s.directLightSamples << '\n';
+    o << "auto_focus=" << s.autoFocus << "\nfocus_adaptation=" << s.focusAdaptation << '\n';
+}
 bool saveSettings(const std::filesystem::path &p, const GraphicsSettings &s, std::string &error) {
     try {
         if (p.has_parent_path())
@@ -227,31 +254,7 @@ bool saveSettings(const std::filesystem::path &p, const GraphicsSettings &s, std
         std::ofstream o(temp);
         if (!o)
             throw std::runtime_error("Cannot open settings file");
-        o << std::setprecision(9) << "version=1\nanti_aliasing=" << name(s.antiAliasing)
-          << "\nmsaa_samples=" << s.msaaSamples << "\ntexture_quality=" << name(s.textureQuality)
-          << "\nanisotropy=" << s.anisotropy << "\nshadows=" << name(s.shadows)
-          << "\nview_distance=" << s.viewDistance << "\nambient_occlusion=" << name(s.ambientOcclusion)
-          << "\ndepth_of_field=" << name(s.depthOfField) << "\nfocus_distance=" << s.focusDistance
-          << "\naperture=" << s.aperture << "\nmaximum_blur=" << s.maximumBlur
-          << "\nglobal_illumination=" << name(s.globalIllumination)
-          << "\nillumination_quality=" << name(s.illuminationQuality)
-          << "\nreflections=" << name(s.reflections) << "\nedge_fusion=" << name(s.edgeFusion)
-          << "\nterrain_tessellation=" << name(s.terrainTessellation)
-          << "\ntessellation_backend=" << name(s.tessellationBackend) << "\nwireframe=" << s.wireframe
-          << '\n';
-        o << "render_scale=" << s.renderScale << "\nsharpening=" << s.sharpening
-          << "\ntemporal_weight=" << s.temporalWeight << "\nbloom=" << name(s.bloom)
-          << "\nbloom_threshold=" << s.bloomThreshold << "\nbloom_strength=" << s.bloomStrength
-          << "\nauto_exposure=" << s.autoExposure << "\nexposure_compensation=" << s.exposureCompensation
-          << "\nexposure_adaptation=" << s.exposureAdaptation << "\nmin_exposure_ev=" << s.minExposureEV << "\nmax_exposure_ev=" << s.maxExposureEV << "\nlocal_exposure=" << s.localExposure << "\ntone_mapper=" << name(s.toneMapper)
-          << "\ncontrast=" << s.contrast << "\nsaturation=" << s.saturation
-          << "\ntemperature=" << s.temperature << "\nvignette=" << s.vignette
-          << "\ngpu_profiling=" << s.gpuProfiling << '\n';
-        o << "motion_blur=" << name(s.motionBlur) << "\nmotion_blur_strength=" << s.motionBlurStrength
-          << "\nvolumetric_fog=" << name(s.volumetricFog) << "\nfog_density=" << s.fogDensity
-          << "\nfog_height_falloff=" << s.fogHeightFalloff << '\n';
-        o << "stochastic_lighting=" << s.stochasticLighting << "\ndirect_light_samples=" << s.directLightSamples << '\n';
-        o << "auto_focus=" << s.autoFocus << "\nfocus_adaptation=" << s.focusAdaptation << '\n';
+        writeSettings(o, s);
         o.close();
         if (!o)
             throw std::runtime_error("Settings write failed");
@@ -263,10 +266,15 @@ bool saveSettings(const std::filesystem::path &p, const GraphicsSettings &s, std
     }
 }
 bool loadSettings(const std::filesystem::path &p, GraphicsSettings &result, std::string &error) {
+    std::ifstream in(p);
+    if (!in) {
+        error = "Cannot read settings";
+        return false;
+    }
+    return readSettings(in, result, error);
+}
+bool readSettings(std::istream &in, GraphicsSettings &result, std::string &error) {
     try {
-        std::ifstream in(p);
-        if (!in)
-            throw std::runtime_error("Cannot read settings");
         GraphicsSettings s = result;
         std::string line;
         bool version = false;
@@ -407,6 +415,8 @@ bool loadSettings(const std::filesystem::path &p, GraphicsSettings &result, std:
                 s.wireframe = b;
             }
         }
+        if (in.bad())
+            throw std::runtime_error("Settings read failed");
         if (!version)
             throw std::runtime_error("Missing settings version");
         result = s;

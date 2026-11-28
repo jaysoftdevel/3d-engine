@@ -6,6 +6,41 @@ void Renderer::rect(float x, float y, float w, float h, Color c) {
     UiVertex a{x, y, c}, b{x + w, y, c}, d{x, y + h, c}, e{x + w, y + h, c};
     impl->ui.insert(impl->ui.end(), {a, b, e, a, e, d});
 }
+void Renderer::convexPolygon(std::span<const std::array<float,2>> points,Color color) {
+    if (points.size()<3) return;
+    const auto vertex=[color](const auto& point) { return UiVertex{point[0],point[1],color}; };
+    const auto first=vertex(points.front());
+    for (std::size_t i=2;i<points.size();++i)
+        impl->ui.insert(impl->ui.end(),{first,vertex(points[i-1]),vertex(points[i])});
+}
+void Renderer::roundedRect(float x,float y,float w,float h,float radius,Color color) {
+    if (w<=0.f || h<=0.f || color.a<=0.f) return;
+    const float r=std::min(radius,std::min(w,h)*.5f);
+    if (r<.55f) {
+        rect(x,y,w,h,color);
+        return;
+    }
+    const float feather=std::min(.85f,r*.55f);
+    const int segments=std::clamp(int(std::ceil(std::sqrt(r)*1.36f)),4,16);
+    const std::array<V3,4> corners{{{x+w-r,y+r,0},{x+w-r,y+h-r,0},{x+r,y+h-r,0},{x+r,y+r,0}}};
+    const auto point=[&](int index,float inset,Color tint) {
+        const auto center=corners[std::size_t(index/(segments+1))];
+        const float angle=(float(index/(segments+1))-1.f+float(index%(segments+1))/float(segments))*pi*.5f;
+        return UiVertex{center.x+(r-inset)*std::cos(angle),center.y+(r-inset)*std::sin(angle),tint};
+    };
+    auto& vertices=impl->ui;
+    const UiVertex center{x+w*.5f,y+h*.5f,color};
+    auto edge=color;
+    edge.a=0;
+    const int count=4*(segments+1);
+    auto outer=point(0,0,edge),inner=point(0,feather,color);
+    for (int i=1;i<=count;++i) {
+        const auto a=point(i%count,0,edge),b=point(i%count,feather,color);
+        vertices.insert(vertices.end(),{center,inner,b,inner,outer,a,inner,a,b});
+        outer=a;
+        inner=b;
+    }
+}
 void Renderer::line(float x1, float y1, float x2, float y2, Color c, float thickness) {
     float dx = x2 - x1, dy = y2 - y1, len = std::hypot(dx, dy);
     if (len < .01f)

@@ -31,7 +31,7 @@ Renderer::Renderer(Context c, GraphicsSettings s, RendererStartup startup) : imp
     impl->programCache->complete();
 }
 Renderer::~Renderer() = default;
-Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : context(std::move(c)) {
+Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : context(std::move(c)), warmup(startup.warmup) {
     if (!context.resolve || !context.dimensions)
         throw std::invalid_argument("Context requires resolver and dimensions callbacks");
     gl.load(context.resolve);
@@ -78,24 +78,25 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     const float shadowBorder[] = {1, 1, 1, 1};
     gl.SamplerParameterfv(shadowSampler, 0x1004, shadowBorder);
     gl.GenVertexArrays(1, &fullscreenVao);
-    sceneProgram = program(shader::meshVertex, shader::sceneFragment);
-    minimalProgram = program(shader::meshVertex, shader::minimalFragment);
-    shadowProgram = program(shader::shadowVertex, shader::shadowFragment);
+    schedule(sceneProgram,!minimalFrame(),shader::meshVertex, shader::sceneFragment);
+    schedule(minimalProgram,minimalFrame(),shader::meshVertex, shader::minimalFragment);
+    schedule(shadowProgram,!minimalFrame(),shader::shadowVertex, shader::shadowFragment);
     if (caps.hardwareTessellation) {
+        const bool tessellated=settings().terrainTessellation!=Quality::Off &&
+            settings().tessellationBackend==TessellationBackend::Hardware;
         std::string fs = shader::sceneFragment;
         fs.replace(0, 17, "#version 400 core");
-        tessProgram = program(shader::tessVertex, fs, shader::tessControl, shader::tessEvaluation);
-        tessShadowProgram = program(shader::tessVertex, "#version 400 core\nvoid main(){}",
+        schedule(tessProgram,tessellated,shader::tessVertex, fs, shader::tessControl, shader::tessEvaluation);
+        schedule(tessShadowProgram,tessellated,shader::tessVertex, "#version 400 core\nvoid main(){}",
                                     shader::tessControl, shader::tessEvaluation);
     }
-    aoProgram = program(shader::fullscreen, shader::aoFragment);
-    aoBlurProgram = program(shader::fullscreen, shader::aoBlur);
-    lightingProgram = program(shader::fullscreen, shader::hybridLightingFragment);
-    dofProgram = program(shader::fullscreen, shader::dofFragment);
-    tonemapProgram = program(shader::fullscreen, shader::tonemapFragment);
-    copyProgram = program(shader::fullscreen, shader::copyFragment);
-    fxaaProgram = program(shader::fullscreen, shader::fxaaFragment);
-    uiProgram = program(shader::uiVertex, shader::uiFragment);
+    schedule(aoProgram,settings().ambientOcclusion!=Quality::Off,shader::fullscreen, shader::aoFragment);
+    schedule(aoBlurProgram,settings().ambientOcclusion!=Quality::Off,shader::fullscreen, shader::aoBlur);
+    schedule(lightingProgram,!minimalFrame(),shader::fullscreen, shader::hybridLightingFragment);
+    schedule(dofProgram,settings().depthOfField!=Quality::Off,shader::fullscreen, shader::dofFragment);
+    schedule(tonemapProgram,true,shader::fullscreen, shader::tonemapFragment);
+    schedule(fxaaProgram,settings().antiAliasing==AntiAliasing::FXAA,shader::fullscreen, shader::fxaaFragment);
+    schedule(uiProgram,true,shader::uiVertex, shader::uiFragment);
     gl.GenVertexArrays(1, &uiVao);
     gl.GenBuffers(1, &uiVbo);
     gl.BindVertexArray(uiVao);
@@ -111,10 +112,12 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     initializeLighting();
     initializeStableLighting();
     initializeCinematic();
+    programCache->beginWarmup(static_cast<unsigned>(startupPrograms.size()));
+    for (const auto* pass:startupPrograms) static_cast<void>(static_cast<unsigned>(*pass));
+    startupPrograms.clear();
 }
 Renderer::Impl::~Impl() {
     releaseLines();
-    gl.DeleteProgram(minimalProgram);
     releaseCinematic();
     releaseLighting();
     releaseStableLighting();
@@ -132,11 +135,6 @@ Renderer::Impl::~Impl() {
         (void)id;
         gl.DeleteTextures(1, &t.object);
     }
-    for (unsigned p : {sceneProgram, shadowProgram, tessProgram, tessShadowProgram, aoProgram, aoBlurProgram,
-                       lightingProgram, dofProgram, tonemapProgram, copyProgram, fxaaProgram, uiProgram,
-                       smaaEdgeProgram, smaaWeightProgram, smaaBlendProgram})
-        if (p)
-            gl.DeleteProgram(p);
     gl.DeleteTextures(1, &smaaArea);
     gl.DeleteTextures(1, &smaaSearch);
     gl.DeleteBuffers(1, &instanceBuffer);
@@ -144,6 +142,13 @@ Renderer::Impl::~Impl() {
     gl.DeleteBuffers(1, &uiVbo);
     gl.DeleteVertexArrays(1, &uiVao);
     gl.DeleteVertexArrays(1, &fullscreenVao);
+}
+void Renderer::Impl::schedule(ShaderProgram& pass,bool active,std::string vertex,std::string fragment,
+                              const char* control,const char* evaluation) {
+    pass.prepare(gl,[this,vertex=std::move(vertex),fragment=std::move(fragment),control,evaluation] {
+        return program(vertex,fragment,control,evaluation);
+    });
+    if (active || warmup==ShaderWarmup::All) startupPrograms.push_back(&pass);
 }
 unsigned Renderer::Impl::program(const std::string &vs, const std::string &fs, const char *tcs,
                                  const char *tes) {
@@ -275,8 +280,11 @@ GpuMesh Renderer::Impl::upload(std::span<const Vertex> v) {
             hi = {std::max(hi.x, p.p.x), std::max(hi.y, p.p.y), std::max(hi.z, p.p.z)};
         }
         m.center = (lo + hi) * .5f;
-        for (auto &p : v)
+        m.halfExtent = (hi - lo) * .5f;
+        for (auto &p : v) {
             m.radius = std::max(m.radius, distance(p.p, m.center));
+            m.maxAbsV = std::max(m.maxAbsV, std::abs(p.v));
+        }
     }
     return m;
 }
@@ -530,11 +538,19 @@ void Renderer::begin(const Camera &camera, const Environment &environment) {
     i.particleCommands.clear();
     i.uiImages.clear();
     i.ui.clear();
+    i.uiBackground.reset();
     i.terrainRequested = false;
     i.rendered = false;
     i.stats = {};
     i.stats.gpuMilliseconds = i.lastGpuMilliseconds;
     i.stats.terrainWorkers = i.jobs.count();
+}
+void Renderer::beginUi(Color background) {
+    for(float value:{background.r,background.g,background.b,background.a})
+        if(!std::isfinite(value))throw std::invalid_argument("Nonfinite UI background");
+    begin({{}, {0,0,1},60.f,.08f,std::nullopt});
+    impl->uiBackground=background;
+    resetHistory(false);
 }
 void Renderer::submit(const Draw &draw) {
     auto &i = *impl;
@@ -572,7 +588,7 @@ void Renderer::submit(const Draw &draw) {
         if (!std::isfinite(f))
             throw std::invalid_argument("Nonfinite draw state");
     for(float f:{draw.material.wetness,draw.material.dust,draw.material.sheen,draw.material.wetnessVariation,
-                 draw.material.grazingOpacity})
+                 draw.material.grazingOpacity,draw.material.glassReflectance})
         if(!std::isfinite(f)||f<0||f>1)throw std::invalid_argument("Invalid material layer weight");
     const float ior=draw.material.glassIOR;
     if (!std::isfinite(ior) || (ior!=0.f && (ior<1.f || ior>2.6f || draw.material.alphaMode!=AlphaMode::Blend)))
@@ -622,10 +638,25 @@ void Renderer::terrain(const Terrain &t) {
     impl->rendered = false;
 }
 void Renderer::render() {
-    if (!impl->rendered) {
-        impl->pipeline();
-        impl->rendered = true;
-    }
+    auto &i=*impl;
+    if (i.rendered) return;
+    if (i.uiBackground) {
+        const auto [width,height]=i.context.dimensions();
+        const int limit=std::min(i.caps.maxTextureSize,8192);
+        const int w=std::clamp(width,1,limit),h=std::clamp(height,1,limit);
+        i.buffersDirty|=i.outputWidth!=w || i.outputHeight!=h;
+        i.outputWidth=i.stats.outputWidth=w;
+        i.outputHeight=i.stats.outputHeight=h;
+        i.stats.gpuMilliseconds=0;
+        const auto color=*i.uiBackground;
+        i.gl.BindFramebuffer(GL_FRAMEBUFFER,i.outputFramebuffer());
+        i.gl.Viewport(0,0,w,h);
+        i.gl.Disable(0x0C11); // Scissor test
+        i.gl.ColorMask(1,1,1,1);
+        i.gl.ClearColor(color.r,color.g,color.b,color.a);
+        i.gl.Clear(GL_COLOR_BUFFER_BIT);
+    } else i.pipeline();
+    i.rendered=true;
 }
 void Renderer::end() {
     if(impl->observer&&impl->observer->recordOnly)return;
@@ -656,6 +687,7 @@ void Renderer::check() {
         throw std::runtime_error("OpenGL error: " + std::to_string(error));
 }
 void Renderer::Impl::initializeSmaa() {
+    const bool smaa=settings().antiAliasing==AntiAliasing::SMAA;
     std::string common = "#version 330 core\n#define SMAA_GLSL_3\n#define SMAA_PRESET_ULTRA\nuniform vec4 "
                          "rtMetrics;\n#define SMAA_RT_METRICS rtMetrics\n";
     auto vertex = [&](const std::string &outputs, const std::string &body) {
@@ -669,17 +701,16 @@ void Renderer::Impl::initializeSmaa() {
         return common + "#define SMAA_INCLUDE_VS 0\n" + smaaReference + "\n" + inputs + "\nvoid main(){" +
                body + "}\n";
     };
-    smaaEdgeProgram =
-        program(vertex("out vec2 texcoord;out vec4 offsets[3];", "SMAAEdgeDetectionVS(texcoord,offsets);"),
+    schedule(smaaEdgeProgram,smaa,vertex("out vec2 texcoord;out vec4 offsets[3];", "SMAAEdgeDetectionVS(texcoord,offsets);"),
                 fragment("in vec2 texcoord;in vec4 offsets[3];uniform sampler2D source;out vec4 color;",
                          "color=vec4(SMAAColorEdgeDetectionPS(texcoord,offsets,source),0,1);"));
-    smaaWeightProgram = program(vertex("out vec2 texcoord;out vec2 pixcoord;out vec4 offsets[3];",
+    schedule(smaaWeightProgram,smaa,vertex("out vec2 texcoord;out vec2 pixcoord;out vec4 offsets[3];",
                                        "SMAABlendingWeightCalculationVS(texcoord,pixcoord,offsets);"),
                                 fragment("in vec2 texcoord;in vec2 pixcoord;in vec4 offsets[3];uniform "
                                          "sampler2D edgesTex,areaTex,searchTex;out vec4 color;",
                                          "color=SMAABlendingWeightCalculationPS(texcoord,pixcoord,offsets,"
                                          "edgesTex,areaTex,searchTex,vec4(0));"));
-    smaaBlendProgram = program(
+    schedule(smaaBlendProgram,smaa,
         vertex("out vec2 texcoord;out vec4 offsets;", "SMAANeighborhoodBlendingVS(texcoord,offsets);"),
         fragment("in vec2 texcoord;in vec4 offsets;uniform sampler2D source,blendTex;out vec4 color;",
                  "color=SMAANeighborhoodBlendingPS(texcoord,offsets,source,blendTex);"));

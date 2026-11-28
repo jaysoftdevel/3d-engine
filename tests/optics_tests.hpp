@@ -62,10 +62,22 @@ template<class Check> void opticsGraphicsTests(Check check,rf::gfx::Renderer &re
     auto apertureFrame=[&](float fNumber){camera.optics->fNumber=fNumber;renderer.resetHistory();renderer.begin(camera,env);renderer.submit(object);return capture();};
     auto open=apertureFrame(1),stopped=apertureFrame(16);
     check(open!=stopped,"GPU thin lens aperture changes defocused edge pixels");
-    settings.depthOfField=Quality::Off;settings.motionBlur=Quality::High;renderer.setSettings(settings);env.deltaSeconds=1.f/60;
+    settings.depthOfField=Quality::Off;settings.motionBlur=Quality::High;
+    // Keep both zero-exposure and blur-disabled frames on the same rendering path.
+    settings.textureQuality=TextureQuality::Low;
+    renderer.setSettings(settings);env.deltaSeconds=1.f/60;
     auto shutterFrame=[&](float seconds){camera.optics->shutterSeconds=seconds;renderer.resetHistory();std::vector<unsigned char> result;
         for(int i=0;i<4;i++){object.transform.position.x=(i-2)*.5f;renderer.begin(camera,env);renderer.submit(object);result=capture();}return result;};
     auto shortShutter=shutterFrame(1.f/1000),longShutter=shutterFrame(1.f/30);
     check(shortShutter!=longShutter,"GPU physical shutter duration changes motion blur pixels");
+    env.motionBlurScale=.18f;
+    const auto reducedMotion=shutterFrame(1.f/30);
+    env.motionBlurScale=0.f;
+    const auto pausedMotion=shutterFrame(1.f/30);
+    settings.motionBlur=Quality::Off;
+    renderer.setSettings(settings);
+    const auto noMotion=shutterFrame(1.f/30);
+    check(longShutter!=reducedMotion,"Frame shutter scale changes motion blur pixels");
+    check(pausedMotion==noMotion,"Zero frame shutter scale leaves an identical sharp image");
     renderer.destroyMesh(quad);
 }

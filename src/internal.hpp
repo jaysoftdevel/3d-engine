@@ -11,15 +11,54 @@
 #include <unordered_map>
 
 namespace rf::gfx {
+// The program is linked on the context thread when its pass is first used.
+class ShaderProgram {
+    vl::GL* gl{};
+    mutable std::function<unsigned()> link;
+    mutable unsigned handle{};
+
+public:
+    ShaderProgram() = default;
+    ShaderProgram(const ShaderProgram&) = delete;
+    ShaderProgram& operator=(const ShaderProgram&) = delete;
+    ~ShaderProgram() { if (handle) gl->DeleteProgram(handle); }
+    void prepare(vl::GL& api, std::function<unsigned()> build) { gl=&api; link=std::move(build); }
+    unsigned linked() const { return handle; }
+    void replace(unsigned next) {
+        if (handle) gl->DeleteProgram(handle);
+        link={};
+        handle=next;
+    }
+    operator unsigned() const {
+        if (link) {
+            handle=link();
+            link={};
+        }
+        return handle;
+    }
+    // Program identity checks in material setup must not link unused passes.
+    friend bool operator==(unsigned id,const ShaderProgram& program) { return id!=0 && id==program.handle; }
+};
 struct GpuMesh {
     unsigned vao = 0, vbo = 0, ibo = 0;
     int count = 0;
     unsigned uniqueVertices = 0;
     unsigned revision = 0;
-    V3 center;
-    float radius = 0;
+    V3 center, halfExtent;
+    float radius = 0, maxAbsV = 0;
     std::vector<GpuMesh> lods;
     float lodError = 0, lodPixelError = 1.5f;
+};
+struct DrawBounds {
+    V3 center, halfExtent;
+
+    float distanceSquared(V3 point) const {
+        const V3 offset=point-center;
+        const V3 excess{std::max(0.f,std::abs(offset.x)-halfExtent.x),
+                        std::max(0.f,std::abs(offset.y)-halfExtent.y),
+                        std::max(0.f,std::abs(offset.z)-halfExtent.z)};
+        return dot(excess,excess);
+    }
 };
 struct GpuTexture {
     struct Mip {
@@ -91,12 +130,11 @@ struct Renderer::Impl {
     std::map<unsigned, GpuTexture> textures;
     unsigned nextMesh = 1, nextTexture = 1;
     std::array<MeshId, 3> primitives{};
-    unsigned minimalProgram = 0;
+    ShaderProgram minimalProgram, sceneProgram, shadowProgram, tessProgram, tessShadowProgram;
     bool compactScene = false;
-    unsigned sceneProgram = 0, shadowProgram = 0, tessProgram = 0, tessShadowProgram = 0;
-    unsigned aoProgram = 0, aoBlurProgram = 0, lightingProgram = 0, dofProgram = 0, tonemapProgram = 0,
-             copyProgram = 0, fxaaProgram = 0, uiProgram = 0;
-    unsigned smaaEdgeProgram = 0, smaaWeightProgram = 0, smaaBlendProgram = 0, smaaArea = 0, smaaSearch = 0;
+    ShaderProgram aoProgram, aoBlurProgram, lightingProgram, dofProgram, tonemapProgram, fxaaProgram, uiProgram;
+    ShaderProgram smaaEdgeProgram, smaaWeightProgram, smaaBlendProgram;
+    unsigned smaaArea = 0, smaaSearch = 0;
     unsigned instanceBuffer = 0, fullscreenVao = 0, uiVao = 0, uiVbo = 0, shadowSampler = 0;
     unsigned sceneFbo = 0, sceneColor = 0, sceneNormal = 0, sceneSurface = 0, sceneAlbedo = 0, sceneDirect = 0, sceneDepth = 0, msaaFbo = 0;
     std::array<unsigned, 7> msaaBuffers{};
@@ -110,7 +148,7 @@ struct Renderer::Impl {
     Environment environment;
     Mat4 view, projection, vp, invProjection, lightVP;
     std::array<Mat4,4> shadowMatrices{};
-    std::array<float,4> shadowSplits{};
+    std::array<float,4> shadowSplits{},shadowBlendStarts{};
     int cascadeCount = 0;
     struct SunShadowCaster {
         unsigned mesh, revision, maskTexture;
@@ -142,10 +180,9 @@ struct Renderer::Impl {
     std::vector<Light> lights;
     bool physicalLighting = false;
     unsigned sceneMotion = 0, transparentFbo = 0;
-    unsigned skyProgram = 0, fogProgram = 0, motionProgram = 0, reactiveProgram = 0, taaProgram = 0,
-             bloomProgram = 0, bloomBlurProgram = 0, exposureProgram = 0, exposureAdaptProgram = 0,
-             upscaleProgram = 0;
-    unsigned iblProgram = 0, brdfProgram = 0, iblFbo = 0;
+    ShaderProgram skyProgram, fogProgram, motionProgram, reactiveProgram, taaProgram, bloomProgram,
+        bloomBlurProgram, exposureProgram, exposureAdaptProgram, upscaleProgram, iblProgram, brdfProgram;
+    unsigned iblFbo = 0;
     unsigned lightDataBuffer = 0, lightGridBuffer = 0, lightIndexBuffer = 0, lightDataTexture = 0,
              lightGridTexture = 0, lightIndexTexture = 0;
     int lightGridWidth = 0;
@@ -163,10 +200,12 @@ struct Renderer::Impl {
     std::map<unsigned, EnvMap> environments;
     unsigned nextEnvironment = 1;
     std::array<TargetBuffer, 2> temporal, exposure, directHistory;
-    unsigned directIndex=0,directDenoiseProgram=0;
+    unsigned directIndex=0;
+    ShaderProgram directDenoiseProgram;
     bool directHistoryValid=false;
     std::array<TargetBuffer, 2> focus;
-    unsigned focusProgram = 0, focusIndex = 0;
+    ShaderProgram focusProgram;
+    unsigned focusIndex = 0;
     bool focusValid = false;
     TargetBuffer luminance;
     TargetBuffer fogTarget, fogScattering, aerialTarget, motionTarget;
@@ -188,34 +227,40 @@ struct Renderer::Impl {
     struct LightingHistory { TargetBuffer raw; std::array<TargetBuffer,2> filtered; };
     LightingHistory reflectionHistory, indirectHistory;
     std::array<TargetBuffer,2> lightingGeometry;
-    unsigned lightingHistoryIndex=0, lightingGeometryProgram=0, lightingResolveProgram=0, lightingAddProgram=0;
+    unsigned lightingHistoryIndex=0;
+    ShaderProgram lightingGeometryProgram, lightingResolveProgram, lightingAddProgram;
     void initializeStableLighting();
     void releaseStableLighting();
     void allocateLightingHistory();
     void releaseLightingHistory();
     void resolveLighting();
-    unsigned particleProgram = 0, particleVao = 0, particleVbo = 0, noiseVolume = 0;
-    unsigned particleDepth = 0, particleDepthFbo = 0, imageProgram = 0;
+    ShaderProgram particleProgram, imageProgram;
+    unsigned particleVao = 0, particleVbo = 0, noiseVolume = 0;
+    unsigned particleDepth = 0, particleDepthFbo = 0;
+    unsigned imageVao = 0, imageVbo = 0;
     std::vector<ParticleSprite> particleCommands;
-    struct UiImage {
-        TextureId texture;
-        float x, y, w, h;
+    struct ImageInstance {
+        std::array<float,4> rectangle;
+        ImageRegion uv;
         Color tint;
     };
+    struct UiImage { TextureId texture; ImageInstance instance; };
     std::vector<UiImage> uiImages;
+    std::vector<ImageInstance> imageScratch;
+    std::optional<Color> uiBackground;
     void initializeCinematic();
     void releaseCinematic();
     void drawParticles();
     void drawImages();
     std::vector<Draw> commands;
-    using BatchKey = std::array<unsigned, 38>;
+    using BatchKey = std::array<unsigned, 39>;
     struct PreparedDraw {
         const Draw *source;
         const GpuMesh *mesh;
         GpuInstance instance;
         BatchKey key;
-        V3 center;
-        float radius, distanceSquared, sortDepth;
+        DrawBounds bounds;
+        float distanceSquared, sortDepth;
     };
     std::vector<PreparedDraw> prepared;
     std::vector<size_t> opaqueOrder, transparentOrder;
@@ -231,12 +276,17 @@ struct Renderer::Impl {
     std::map<TileKey, PendingTile> pending;
     std::string messages;
     std::unique_ptr<detail::ProgramCache> programCache;
+    ShaderWarmup warmup;
+    std::vector<ShaderProgram*> startupPrograms;
+    void schedule(ShaderProgram&,bool active,std::string vertex,std::string fragment,
+                  const char* control=nullptr,const char* evaluation=nullptr);
     explicit Impl(Context, GraphicsSettings, RendererStartup);
     ~Impl();
     const GraphicsSettings &settings() const { return report.effective; }
     bool minimalFrame()const{const auto&s=settings();return !customMaterialShader&&s.textureQuality==TextureQuality::Lowest&&s.antiAliasing==AntiAliasing::Off&&s.shadows==Quality::Off&&s.ambientOcclusion==Quality::Off&&s.depthOfField==Quality::Off&&s.globalIllumination==GlobalIllumination::Off&&s.reflections==Quality::Off&&s.edgeFusion==Quality::Off&&s.terrainTessellation==Quality::Off&&s.bloom==Quality::Off&&!s.autoExposure&&s.localExposure==0&&s.motionBlur==Quality::Off&&s.volumetricFog==Quality::Off;}
     unsigned surfaceProgram()const{return compactScene?minimalProgram:sceneProgram;}
-    unsigned lineProgram{},lineVao{},lineVbo{};
+    ShaderProgram lineProgram;
+    unsigned lineVao{},lineVbo{};
     std::vector<LineSegment> lineCommands,uploadedLines;
     struct GuideBounds { V3 low,high; };
     std::vector<GuideBounds> lineBounds;
@@ -304,8 +354,9 @@ struct Renderer::Impl {
     std::map<uint64_t,ProbeCache> probeCache;
     std::array<std::optional<ReflectionProbe>,2> requestedProbes;
     std::array<ProbeCache*,2> activeProbes{};
+    void releaseProbe(ProbeCache&);
     bool probeCapture=false, contactDepthValid=false;
-    unsigned probeSkyProgram=0, probeFilterProgram=0, fogCompositeProgram=0, aerialProgram=0;
+    ShaderProgram probeSkyProgram, probeFilterProgram, fogCompositeProgram, aerialProgram;
     std::vector<FogVolume> fogVolumes;
     void initializeLighting();
     void releaseLighting();
@@ -327,7 +378,7 @@ struct Renderer::Impl {
     struct ScatterCache{unsigned height=0,revision=~0u;V3 center{},extent{};std::vector<float> samples;};
     std::map<uint64_t,ScatterCache> scatterCache;
     std::vector<ProceduralScatter> scatterCommands;
-    unsigned scatterProgram=0,scatterMinimalProgram=0,scatterShadowProgram=0;
+    ShaderProgram scatterProgram, scatterMinimalProgram, scatterShadowProgram;
     void drawScatter(bool shadow,bool depthOnly=false);
     void temporalResolve(unsigned source);
     void bind(unsigned program, const char *name, unsigned texture, int unit, unsigned target);

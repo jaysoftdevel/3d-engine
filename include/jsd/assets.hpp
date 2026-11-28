@@ -10,6 +10,7 @@ struct HdrImage {
     std::vector<float> rgb;
 };
 Image loadImage(const std::filesystem::path &);
+Image decodeImage(std::span<const unsigned char>);
 HdrImage loadHdr(const std::filesystem::path &);
 struct SkinWeight {
     std::array<unsigned, 4> joints{};

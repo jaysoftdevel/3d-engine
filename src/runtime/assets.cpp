@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 namespace jsd {
 namespace {
 std::vector<unsigned char> read(const std::filesystem::path &p) {
@@ -24,10 +25,18 @@ std::vector<unsigned char> read(const std::filesystem::path &p) {
 }
 Image decode(std::span<const unsigned char> data) {
     int w = 0, h = 0, n = 0;
-    stbi_uc *p = stbi_load_from_memory(data.data(), data.size(), &w, &h, &n, 4);
+    constexpr size_t maxImageBytes = 256u * 1024u * 1024u;
+    if (data.empty() || data.size() > std::size_t(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("Invalid encoded image size");
+    const auto length = static_cast<int>(data.size());
+    if (!stbi_info_from_memory(data.data(), length, &w, &h, &n))
+        throw std::runtime_error(std::string("image header: ") + stbi_failure_reason());
+    if (size_t(w) * h * 4 > maxImageBytes)
+        throw std::runtime_error("decoded image too large");
+    stbi_uc *p = stbi_load_from_memory(data.data(), length, &w, &h, &n, 4);
     if (!p)
         throw std::runtime_error(std::string("image decode: ") + stbi_failure_reason());
-    if (size_t(w) * h * 4 > 256 * 1024 * 1024) {
+    if (size_t(w) * h * 4 > maxImageBytes) {
         stbi_image_free(p);
         throw std::runtime_error("decoded image too large");
     }
@@ -87,6 +96,9 @@ std::vector<Mat4> worldMatrices(const SceneAsset &a, std::vector<Mat4> local) {
 } // namespace
 Image loadImage(const std::filesystem::path &p) {
     return decode(read(p));
+}
+Image decodeImage(std::span<const unsigned char> bytes) {
+    return decode(bytes);
 }
 HdrImage loadHdr(const std::filesystem::path &p) {
     auto data = read(p);

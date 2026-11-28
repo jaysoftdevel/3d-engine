@@ -1,5 +1,6 @@
 #pragma once
 #include <frontier/math.hpp>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -92,6 +93,12 @@ class Menu {
 
 struct StartupCancelled {};
 
+struct StartupFrame {
+    int width{},height{};
+    unsigned index{};
+    std::span<const unsigned char> rgba;
+};
+
 // Lightweight UI for an active Platform context. Keep it alive through renderer startup.
 // Use on the window thread and destroy before destroying the Platform.
 class Window {
@@ -104,7 +111,13 @@ class Window {
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
 
-    void showStartup(std::string_view phase, std::string_view detail = {}, bool force = false);
+    // Called on the render thread. Frame pixels must remain valid until the next call.
+    void setStartupScene(std::function<StartupFrame(float seconds)>);
+    void beginStartup();
+    void showStartup(std::string_view phase, std::string_view detail = {}, bool force = false,
+                     std::optional<float> completion = {});
+    // Optionally play the remainder of the opening when loading completes early.
+    void finishStartup(float durationSeconds);
     void showShaderProgress(const rf::gfx::ShaderBuildProgress&);
     rf::gfx::RendererStartup rendererStartup(bool cacheShaders = true);
     // Standalone menu input uses SDL window coordinates and adapts to drawable DPI.

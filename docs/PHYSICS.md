@@ -75,6 +75,8 @@ Kinematic actors obey their accepted targets and have infinite effective mass. T
 
 `rayCast`, `occluded` and `sweep` return real collider hits, fractions and surface normals. Queries exclude sensors by default; `QueryFilter` can include them or ignore a body. Controlled sweeps always ignore their own body and can ignore one extra body (e.g. a cargo carrier). Contact start events include position, normal (A toward B) and sensor status; end events identify the pair, with no current manifold. Drain `contacts()` regularly. Shapes do not come from render meshes automatically.
 
+Use `sweepSphere(origin, destination, radius, filter)` to check camera clearance around thin posts and corners. The query does not insert a body into the world. Its hit fraction locates the sphere center along the segment, and the hit position is the contact on the obstacle. Pass the followed actor in `QueryFilter::ignore` when the sweep starts near its collider.
+
 ## Historical showcase integration
 
 The rover has a kinematic collision proxy. It follows its existing route when clear, stops at colliders and resumes at bounded speed. Wheel rotation and dust use accepted travel distance. Structural boxes/cylinders share the visible compound transforms, including the landing slab. Fine cables, foliage and scanned background formations remain visual detail. Terrain contact for the rover's wheels still uses the sampled terrain fit; this is not a suspension/drivetrain solver.

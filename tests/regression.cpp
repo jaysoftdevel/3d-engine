@@ -10,6 +10,7 @@
 #include "vehicle_tests.hpp"
 #include "optics_tests.hpp"
 #include <frontier/frontier.hpp>
+#include <jsd/game_shell.hpp>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -93,6 +94,59 @@ int main(int argc, char **argv) {
         cinematicTests(test);
         if (argc > 1 && std::string(argv[1]) == "--graphics") {
             Platform platform(true, 640, 360);
+            {
+                const auto dir=std::filesystem::temp_directory_path()/
+                    ("jsd-warmup-"+std::to_string(jsdTestProcessId()));
+                std::filesystem::remove_all(dir);
+                auto initial=GraphicsSettings::balanced();
+                initial.antiAliasing=AntiAliasing::TAA;
+                initial.terrainTessellation=Quality::Off;
+                ShaderBuildProgress progress;
+                RendererStartup startup{true,dir,[&](const auto& step){progress=step;},ShaderWarmup::Configured};
+                unsigned configured;
+                bool cacheSupported;
+                {
+                    Renderer active(platform,initial,startup);
+                    configured=progress.planned;
+                    const auto& cold=active.shaderCacheStatistics();
+                    cacheSupported=cold.enabled;
+                    test(configured>0 && progress.completed==configured && cold.compiled==configured &&
+                        progress.phase=="Graphics ready","configured cold start reports its exact shader plan");
+                }
+                {
+                    Renderer active(platform,initial,startup);
+                    const auto& shaders=active.shaderCacheStatistics();
+                    if (cacheSupported)
+                        test(shaders.loaded==configured && shaders.compiled==0,"configured warm start restores the same plan");
+                    auto changed=initial;
+                    changed.viewDistance=60;
+                    changed.antiAliasing=AntiAliasing::SMAA;
+                    changed.motionBlur=Quality::Low;
+                    active.setSettings(changed);
+                    const auto draw=[&] {
+                        active.begin({{0,2,-5},{0,-.16f,1},62,.08f,std::nullopt});
+                        active.primitive(Primitive::Box,{{0,1,2},{2,2,2},0});
+                        active.end();
+                        active.check();
+                    };
+                    draw();
+                    const auto afterSmaa=shaders.compiled+shaders.loaded;
+                    test(afterSmaa>=configured+3,"SMAA variants link on first use");
+                    draw();
+                    const auto linked=shaders.compiled+shaders.loaded;
+                    test(linked==afterSmaa+1,"motion blur links when the first history frame is available");
+                    draw();
+                    test(shaders.compiled+shaders.loaded==linked,"later frames reuse deferred shaders");
+                    test(progress.completed==configured,"late shader use leaves completed startup progress alone");
+                }
+                startup.cacheShaders=false;
+                startup.warmup=ShaderWarmup::All;
+                Renderer all(platform,initial,startup);
+                test(progress.completed==progress.planned && progress.planned>configured,
+                    "full shader warmup retains the SDK default and includes deferred variants");
+                std::cout<<"Shader warmup "<<configured<<" configured / "<<progress.planned<<" full\n";
+                std::filesystem::remove_all(dir);
+            }
             Renderer renderer(platform, GraphicsSettings::legacy());
             lightingGraphicsTests(renderer,test);
             antiAliasingGraphicsTests(renderer,test);

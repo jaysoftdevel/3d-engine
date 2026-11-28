@@ -125,16 +125,19 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
         Record r;r.settings=s;r.motion=motion;r.shape=shape;r.mass={mass,volume,inertia,motion==MotionType::Dynamic?1/mass:0};
         bodies.emplace(b.value,std::move(r));record(b).previous=state(b);stats.bodies=bodies.size();return b;
     }
-    std::optional<RayHit> cast(Body b,V3 delta,QueryFilter filter,float inflation=0)const{
-        auto id=this->id(b);auto &r=record(b);const auto &api=system.GetBodyInterface();
-        JPH::RShapeCast cast(r.shape,JPH::Vec3::sReplicate(1),api.GetCenterOfMassTransform(id),vec(delta));
+    std::optional<RayHit> castShape(const JPH::RShapeCast &cast,Body self,QueryFilter filter,float inflation=0)const{
         JPH::ShapeCastSettings settings;settings.mReturnDeepestPoint=true;settings.mExtraConvexRadius=inflation;
-        SweepCollector collector(vec(delta));Filter bodyFilter(b,filter);
+        SweepCollector collector(cast.mDirection);Filter bodyFilter(self,filter);
         system.GetNarrowPhaseQuery().CastShape(cast,settings,JPH::RVec3::sZero(),collector,{},{},bodyFilter);
         if(!collector.HadHit())return {};
         auto &h=collector.mHit;
         return RayHit{{h.mBodyID2.GetIndexAndSequenceNumber()},std::clamp(h.mFraction,0.f,1.f),
                       vec(h.mContactPointOn2),vec(-h.mPenetrationAxis.NormalizedOr(JPH::Vec3::sAxisY()))};
+    }
+    std::optional<RayHit> cast(Body b,V3 delta,QueryFilter filter,float inflation=0)const{
+        const auto &api=system.GetBodyInterface();
+        return castShape(JPH::RShapeCast(record(b).shape,JPH::Vec3::sReplicate(1),
+            api.GetCenterOfMassTransform(id(b)),vec(delta)),b,filter,inflation);
     }
     void tick(float h,unsigned collisionSteps){
         auto &api=system.GetBodyInterface();
@@ -207,6 +210,12 @@ void PhysicsWorld::motionType(Body b,MotionType m){
 }
 void PhysicsWorld::teleport(Body b,V3 p,Quat q,bool clear){vectorCheck(p);q=rotationCheck(q);auto &r=impl->record(b);auto &api=impl->system.GetBodyInterface();api.SetPositionAndRotation(impl->id(b),JPH::RVec3(p.x,p.y,p.z),quat(q),r.motion==MotionType::Static?JPH::EActivation::DontActivate:JPH::EActivation::Activate);r.moving=false;if(clear&&r.motion!=MotionType::Static)api.SetLinearAndAngularVelocity(impl->id(b),JPH::Vec3::sZero(),JPH::Vec3::sZero());r.previous=state(b);}
 std::optional<RayHit> PhysicsWorld::sweep(Body b,V3 d,QueryFilter f)const{vectorCheck(d);return impl->cast(b,d,f);}
+std::optional<RayHit> PhysicsWorld::sweepSphere(V3 from,V3 to,float radius,QueryFilter filter)const{
+    vectorCheck(from);vectorCheck(to);positive(radius);
+    const JPH::SphereShape sphere(radius);
+    const auto origin=JPH::RMat44::sTranslation(JPH::RVec3(from.x,from.y,from.z));
+    return impl->castShape(JPH::RShapeCast(&sphere,JPH::Vec3::sReplicate(1),origin,vec(to-from)),{},filter);
+}
 MovementResult PhysicsWorld::moveKinematic(Body b,V3 target,Quat rotation,float seconds,MoveOptions options){
     vectorCheck(target);rotation=rotationCheck(rotation);positive(seconds);
     if(!std::isfinite(options.skinMetres)||options.skinMetres<0||options.skinMetres>.1f)throw std::invalid_argument("Invalid collision skin");

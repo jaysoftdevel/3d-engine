@@ -54,7 +54,9 @@ ProgramCache::ProgramCache(vl::GL& api,RendererStartup options):gl(api),startup(
     if(const char* setting=std::getenv("JSD_SHADER_CACHE");setting&&std::strcmp(setting,"0")==0)enabled=false;
     if(enabled&&counters.supported){
         Hash driver;
-        driver.part("jsd-program-cache-2");driver.part(Version);
+        // Retain the 0.5.36 namespace for its compatible header and hash layout.
+        // Each key also contains the exact source of every stage, so edited programs relink.
+        driver.part("jsd-program-cache-2");driver.part("0.5.36");
 #ifdef _WIN32
         driver.part("windows-x64");
 #else
@@ -72,8 +74,9 @@ ProgramCache::ProgramCache(vl::GL& api,RendererStartup options):gl(api),startup(
     report("Preparing graphics");
 }
 void ProgramCache::report(std::string_view phase){
-    if(startup.progress)startup.progress({std::string(phase),counters.loaded+counters.compiled,counters.loaded,counters.compiled,counters.enabled});
+    if(startup.progress)startup.progress({std::string(phase),counters.loaded+counters.compiled,counters.loaded,counters.compiled,counters.enabled,planned});
 }
+void ProgramCache::beginWarmup(unsigned count){planned=count;report("Preparing graphics");}
 unsigned ProgramCache::get(const std::string& vs,const std::string& fs,const char* tcs,const char* tes,const std::function<unsigned()>& build){
     Hash key;key.part(identity);key.part("vertex");key.part(vs);key.part("fragment");key.part(fs);
     key.part(tcs?"tess-control-present":"tess-control-absent");if(tcs)key.part(tcs);

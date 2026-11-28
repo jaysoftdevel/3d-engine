@@ -1,11 +1,55 @@
 #pragma once
 namespace rf::gfx::advanced {
-inline const char *sky = R"GLSL(#version 330 core
-in vec2 texcoord;uniform samplerCube skyMap;uniform mat4 invProjection,invView,previousVP;uniform vec3 skyColor;uniform float farDistance;uniform int enabled;layout(location=0)out vec4 color;layout(location=1)out vec4 normal;layout(location=2)out vec4 surface;layout(location=3)out vec4 motion;
-void main(){vec4 p=invProjection*vec4(texcoord*2.-1.,1,1);vec3 d=normalize(mat3(invView)*(p.xyz/p.w));vec4 previous=previousVP*vec4(d,0);vec2 uv=previous.xy/previous.w*.5+.5;color=vec4(enabled!=0?textureLod(skyMap,d,0.).rgb:skyColor*.4,1);normal=vec4(.5,1,.5,1);surface=vec4(1,0,1,0);motion=vec4(texcoord-uv,farDistance,farDistance);})GLSL";
 inline const char *motionBlur = R"GLSL(#version 330 core
-in vec2 texcoord;out vec4 color;uniform sampler2D source,motionMap,depthMap,surfaceMap;uniform vec2 size;uniform int samples;uniform float strength;
-void main(){vec2 velocity=texture(motionMap,texcoord).xy*strength;float pixels=length(velocity*size);velocity*=min(1.,24./max(pixels,.001));if(pixels<1.5||texture(surfaceMap,texcoord).a>.5){color=texture(source,texcoord);return;}vec3 total=vec3(0);float weights=0.,depth=texture(depthMap,texcoord).r;for(int i=0;i<17;i++){if(i>=samples)break;float t=float(i)/float(samples-1)-.5;vec2 uv=texcoord+velocity*t;float w=exp(-abs(texture(depthMap,uv).r-depth)*2000.);total+=texture(source,uv).rgb*w;weights+=w;}color=vec4(total/max(weights,.001),1);})GLSL";
+in vec2 texcoord;
+out vec4 color;
+uniform sampler2D source,motionMap,surfaceMap;
+uniform vec2 size,jitterDelta;
+uniform int maxSamples;
+uniform float exposure,maxPixels;
+
+ivec2 pixelAt(vec2 uv) {
+    return clamp(ivec2(floor(uv*size)),ivec2(0),ivec2(size)-1);
+}
+vec2 shutterMotion(vec4 motion) {
+    vec2 velocity=(motion.xy-jitterDelta)*size*exposure;
+    if (motion.z<=0. || motion.w<=0. || any(isnan(velocity)) || any(isinf(velocity))) return vec2(0);
+    return velocity*min(1.,maxPixels/max(.001,length(velocity)));
+}
+void main() {
+    color=texture(source,texcoord);
+    ivec2 pixel=pixelAt(texcoord);
+    vec4 surface=texelFetch(motionMap,pixel,0);
+    float reactive=texelFetch(surfaceMap,pixel,0).a;
+    vec2 motion=shutterMotion(surface);
+    float span=length(motion);
+    if (span<.65 || reactive>.72) return;
+
+    // Use an odd number of taps so the center is always sampled. More taps resolve long, fast streaks.
+    int radius=min(maxSamples/2,max(1,int(ceil(span*.24))));
+    vec3 result=color.rgb;
+    float weightSum=1.;
+    for (int i=-12;i<=12;++i) {
+        if(abs(i)>radius || i==0) continue;
+        float offset=float(i)/float(2*radius);
+        vec2 uv=texcoord+motion*offset/size;
+        if(any(lessThan(uv,vec2(0))) || any(greaterThan(uv,vec2(1)))) continue;
+        ivec2 samplePixel=pixelAt(uv);
+        vec4 tap=texelFetch(motionMap,samplePixel,0);
+        vec2 tapMotion=shutterMotion(tap);
+        float difference=length(tapMotion-motion);
+        float agreement=1.-smoothstep(max(1.4,span*.20),max(3.6,span*.58),difference);
+        float tolerance=max(.075,surface.w*(.015+.36*abs(offset)*span/size.y));
+        float depth=1.-smoothstep(tolerance,tolerance*3.4,abs(tap.w-surface.w));
+        float weight=depth*agreement*(1.-texelFetch(surfaceMap,samplePixel,0).a)*
+            (1.-1.4*offset*offset);
+        // Near a silhouette use the validated pixel instead of bilinearly pulling in the other surface.
+        vec3 sampleColor=mix(texelFetch(source,samplePixel,0).rgb,texture(source,uv).rgb,depth*agreement);
+        result+=sampleColor*weight;
+        weightSum+=weight;
+    }
+    color.rgb=mix(color.rgb,result/weightSum,smoothstep(.65,2.5,span)*(1.-reactive));
+})GLSL";
 inline const char *taa = R"GLSL(#version 330 core
 in vec2 texcoord;out vec4 color;
 uniform sampler2D source,history,motionMap,surfaceMap;

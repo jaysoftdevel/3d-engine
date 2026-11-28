@@ -14,12 +14,15 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  ReflectionProbe probe;probe.id=340;probe.position={0,1,0};probe.halfExtent={10,7,10};probe.refreshFrames=0;probe.blendDistance=.5f;
  auto nearby=probe;
  nearby.id=341;nearby.position.x=3.f;
- auto reflected=[&](bool capture,bool overlap=false){
+ const auto sceneBox=r.createMesh(makeBox());
+ auto reflected=[&](bool capture,bool overlap=false,bool sceneryInProbe=true){
   r.begin(camera,env);if(capture)r.reflectionProbe(probe);
   if(overlap)r.reflectionProbe(nearby);
   Material mirror;mirror.albedo={.8f,.8f,.8f,1};mirror.metallic=1;mirror.roughness=.12f;
   r.primitive(Primitive::Box,{{0,1,3},{2,2,1},0},mirror);
-  Material wall;wall.emissive={3,.01f,.005f,1};r.primitive(Primitive::Box,{{0,1,-6},{16,8,.1f},0},wall);
+  Material wall;wall.emissive={3,.01f,.005f,1};
+  Draw scenery{sceneBox,{{0,1,-6},{16,8,.1f},0},wall,0,{},sceneryInProbe};
+  r.submit(scenery);
   r.end();return image();
  };
  auto noProbe=reflected(false);auto withProbe=noProbe;unsigned faces=0;bool bounded=true,delayed=false;
@@ -33,6 +36,18 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  probe.revision++;reflected(true);check(r.statistics().reflectionProbeFaces==1&&r.statistics().activeReflectionProbes==0,"probe edits start an incremental refresh without a six-face stall");
  for(int frame=0;frame<15;frame++)reflected(true);
  probe.refreshFrames=1;reflected(true);check(r.statistics().reflectionProbeFaces==1,"dynamic probe refresh amortizes one face per frame");
+ settings.reflections=Quality::Off;settings.globalIllumination=GlobalIllumination::AmbientProbe;r.setSettings(settings);
+ probe.id=342;probe.resolution=256;probe.refreshFrames=0;
+ auto highProbe=noProbe;
+ for(int frame=0;frame<30;frame++)highProbe=reflected(true);
+ check(r.statistics().activeReflectionProbes==1&&center(highProbe,0)>center(noProbe,0)+35,
+       "256-pixel probes deliver specular radiance with screen tracing disabled");
+ probe.id=343;
+ auto excludedProbe=noProbe;
+ for(int frame=0;frame<30;frame++)excludedProbe=reflected(true,false,false);
+ check(r.statistics().activeReflectionProbes==1&&center(excludedProbe,0)+35<center(highProbe,0),
+       "excluded moving meshes stay out of the local reflection capture");
+ r.destroyMesh(sceneBox);
  settings.reflections=Quality::Off;settings.globalIllumination=GlobalIllumination::Off;r.setSettings(settings);
  auto glazing=[&](float opacity, bool angled){
   const V3 target{0,1,0},eye=angled?V3{-7,1,-1.4f}:V3{0,1,-4};
@@ -48,20 +63,59 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  check(std::abs(center(straightCoat,0)-center(straightGlass,0))<1
        &&center(angledGlass,0)>center(angledCoat,0)+14,
        "grazing opacity preserves a head-on view through a pane and reduces transmission at shallow angles");
- auto dielectric=[&](float ior,bool angled){
+ auto dielectric=[&](float ior,bool angled,float coating=0.f){
   const V3 target{0,1,0},eye=angled?V3{-7,1,-1.4f}:V3{0,1,-4};
   auto sky=env;sky.ambientIntensity=1;sky.skyColor={.015f,.09f,1.5f,1};sky.groundColor={.003f,.012f,.35f,1};
   r.resetHistory();r.begin({eye,normalized(target-eye),36,.08f},sky);
   Material cabin;cabin.albedo={0,0,0,1};cabin.emissive={.18f,.015f,0,1};
   r.primitive(Primitive::Box,{{0,1,.36f},{15,7,.10f},0},cabin);
-  Material pane;pane.albedo={.02f,.025f,.03f,.06f};pane.alphaMode=AlphaMode::Blend;pane.glassIOR=ior;
+  Material pane;pane.albedo={.02f,.025f,.03f,.06f};pane.alphaMode=AlphaMode::Blend;pane.glassIOR=ior;pane.glassReflectance=coating;
   r.primitive(Primitive::Box,{{0,1,0},{10,7,.015f},0},pane);
   r.end();return image();
  };
  const auto clearPane=dielectric(0,false),facing=dielectric(1.52f,false),grazing=dielectric(1.52f,true);
+ const auto coatedPane=dielectric(1.52f,false,.24f);
+ check(center(coatedPane,2)>center(facing,2)+13&&center(coatedPane,0)+9<center(facing,0),
+       "coated glass raises normal-incidence reflection and reduces transmitted cabin light");
  std::cout<<"Thin glass reflected blue="<<center(clearPane,2)<<'/'<<center(facing,2)<<'/'<<center(grazing,2)<<'\n';
  check(center(facing,2)>center(clearPane,2)+5 && center(grazing,2)>center(facing,2)+18 &&
        center(facing,0)>center(clearPane,0)*.85,"thin glass adds off-axis reflection and retains head-on cabin transmission");
+ auto compact=GraphicsSettings::minimal();r.setSettings(compact);
+ const auto through=dielectric(1.52f,false),edge=dielectric(1.52f,true);
+ check(center(through,0)>center(edge,0)+12 && center(edge,2)>center(through,2)+16,
+       "compact renderer composites Fresnel glazing from the first frame");
+ auto additive=[&](bool overlay){
+  r.begin(camera,env);Material red;red.emissive={.26f,0,0,1};
+  r.primitive(Primitive::Box,{{0,1,1},{6,6,.1f},0},red);
+  if(overlay){Material blue;blue.albedo.a=.58f;blue.emissive={0,0,.4f,1};blue.alphaMode=AlphaMode::Additive;
+      r.primitive(Primitive::Box,{{0,1,0},{6,6,.1f},0},blue);}
+  r.end();return image();
+ };
+ const auto background=additive(false),layered=additive(true);
+ check(std::abs(center(background,0)-center(layered,0))<2 && center(layered,2)>center(background,2)+15,
+       "compact additive draw keeps the destination radiance");
+ r.begin(camera,env);r.end();const auto empty=r.statistics().triangles;
+ r.begin(camera,env);r.primitive(Primitive::Box,{{15,1,0},{.06f,28.f,.25f},0},{});r.end();
+ check(r.statistics().triangles==empty,"a tall thin mesh beyond the side plane is culled using its actual width");
+ r.beginUi({.06f,.09f,.12f,1});r.rect(512,256,256,208,{.10f,.76f,.16f,1});r.end();
+ const auto ui=image();
+ check(r.statistics().triangles==0 && r.statistics().postPasses==0 && r.statistics().drawCalls==1 && center(ui,1)>150,
+       "UI-only frames clear and draw directly without rendering a world pass");
+ std::array<unsigned char,8*4*4> atlasPixels{};
+ for (unsigned i=0;i<8u*4u;++i) {
+  atlasPixels[i*4+(i%8u>=4u?1u:0u)]=255;
+  atlasPixels[i*4+3]=255;
+ }
+ const auto uiAtlas=r.createTexture(8,4,atlasPixels,false);
+ r.beginUi({0,0,0,1});
+ r.imageRegion(uiAtlas,456,215,368,287,{.12f,.16f,.37f,.83f});
+ r.imageRegion(uiAtlas,456,215,368,287,{.63f,.16f,.88f,.83f},{1,1,1,.75f});
+ r.end();
+ const auto sprites=image();
+ check(r.statistics().drawCalls==1&&center(sprites,0)>45&&center(sprites,0)<83&&center(sprites,1)>176,
+       "atlas images use one draw and keep their subregion and blending order");
+ r.destroyTexture(uiAtlas);
+ r.setSettings(settings);
  auto lights=[&](bool sampled){settings.stochasticLighting=sampled;settings.directLightSamples=4;r.setSettings(settings);r.resetHistory();r.begin(camera,env);
   Material matte;matte.albedo={.5f,.4f,.3f,1};r.primitive(Primitive::Box,{{0,1,3},{4,4,1},0},matte);
   for(int j=0;j<40;j++){Light l;l.position={0,2,-1};l.radius=15;l.intensity=.22f;r.light(l);}r.end();return image();};
@@ -152,6 +206,43 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  check(center(image(),0)>center(clear,0)+25,"volumetric integration retains shallow volumes between coarse step centers");
  settings.volumetricFog=Quality::Off;settings.shadows=Quality::Medium;r.setSettings(settings);r.begin(camera,env);r.primitive(Primitive::Box,{{0,1,3},{2,2,1},0});r.end();r.check();
  check(r.statistics().shadowCascades==4,"sun shadows use four stabilized atlas cascades");
+ {
+  const auto previous=settings;
+  settings=GraphicsSettings::legacy();settings.viewDistance=135.f;
+  const Camera avenue{{0,3.1f,-4},{0,-.205f,1},47,.08f};
+  Environment daylight=env;daylight.sunDirection=normalized({.63f,.78f,.19f});
+  daylight.sunIntensity=2.6f;daylight.sunColor={1,1,1,1};daylight.shadowDistance=87.f;
+  daylight.sunAngularRadius=.017f;
+  for(auto quality:{Quality::High,Quality::Ultra}) {
+   settings.shadows=quality;r.setSettings(settings);
+   r.begin(avenue,daylight);
+   Material asphalt;asphalt.albedo={.46f,.46f,.46f,1};asphalt.castShadow=false;
+   r.primitive(Primitive::Box,{{0,-.125f,50},{22,.25f,118},0},asphalt);
+   r.primitive(Primitive::Box,{{1.55f,1.67f,43},{.56f,3.34f,107},0},asphalt);
+   r.end();const auto open=image();
+   r.begin(avenue,daylight);
+   r.primitive(Primitive::Box,{{0,-.125f,50},{22,.25f,118},0},asphalt);
+   asphalt.castShadow=true;
+   r.primitive(Primitive::Box,{{1.55f,1.67f,43},{.56f,3.34f,107},0},asphalt);
+   r.end();const auto shaded=image();
+   const auto view=lookAt(avenue.position,avenue.position+avenue.direction);
+   const auto vp=perspective(avenue.fovDegrees*pi/180.f,float(open.width)/open.height,avenue.nearPlane,135.f)*view;
+   const auto pixel=[&](const jsd::Image& shot,float metres,float side) {
+    const auto screen=transformPoint(vp,{side,.003f,metres});
+    const auto x=std::clamp(int((screen.x*.5f+.5f)*shot.width),0,shot.width-1);
+    const auto y=std::clamp(int((.5f-screen.y*.5f)*shot.height),0,shot.height-1);
+    return int(shot.rgba[(std::size_t(y)*shot.width+x)*4]);
+   };
+   const float depthAtZero=-transformPoint(view,{}).z;
+   for (float split:{.10f,.25f,.52f}) {
+    const float z=(87.f*split-depthAtZero)/-view.m[10];
+    const int before=pixel(shaded,z-.85f,.16f),after=pixel(shaded,z+.85f,.16f);
+    check(std::abs(before-after)<24 && before+31<pixel(open,z-.85f,.16f) && after+31<pixel(open,z+.85f,.16f),
+        "high-tier sun shadow crosses cascade boundaries without a lighter band");
+   }
+  }
+  settings=previous;
+ }
  settings.shadows=Quality::Off;r.setSettings(settings);
  {
   const auto restore=settings;
