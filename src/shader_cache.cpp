@@ -1,5 +1,6 @@
 #include "jsd/filesystem.hpp"
 #include "shader_cache.hpp"
+#include "shader_pack.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -17,7 +18,8 @@
 namespace rf::gfx::detail {
 namespace {
 constexpr std::uint64_t maxBinaryBytes=64u*1024u*1024u;
-constexpr std::array<char,8> magic{'J','S','D','G','L','B','0','2'};
+constexpr std::array<char,8> rawMagic{'J','S','D','G','L','B','0','2'};
+constexpr std::array<char,8> packedMagic{'J','S','D','G','L','B','0','3'};
 struct Hash {
     std::array<std::uint64_t,2> value{1469598103934665603ull,7809847782465536322ull};
     void bytes(const void* data,std::size_t size){
@@ -88,16 +90,38 @@ unsigned ProgramCache::get(const std::string& vs,const std::string& fs,const cha
         if(in){
             report("Restoring compiled shaders");
             const auto length=in.tellg();Header header{};in.seekg(0);in.read(reinterpret_cast<char*>(&header),sizeof(header));
-            bool valid=bool(in)&&header.tag==magic&&header.key==key.value&&header.size>0&&header.size<=maxBinaryBytes&&
-                length==std::streamoff(sizeof(header))+header.size&&std::find(formats.begin(),formats.end(),int(header.format))!=formats.end();
+            const bool packed=header.tag==packedMagic;
+            std::uint32_t stored=header.size;
+            if (packed) in.read(reinterpret_cast<char*>(&stored),sizeof(stored));
+            const auto prefix=sizeof(header)+(packed?sizeof(stored):0);
+            bool valid=bool(in)&&(packed||header.tag==rawMagic)&&header.key==key.value&&header.size>0&&
+                header.size<=maxBinaryBytes&&stored>0&&stored<=header.size&&
+                length==std::streamoff(prefix)+stored&&std::find(formats.begin(),formats.end(),int(header.format))!=formats.end();
             std::vector<unsigned char> bytes;
-            if(valid){bytes.resize(header.size);in.read(reinterpret_cast<char*>(bytes.data()),bytes.size());Hash check;check.bytes(bytes.data(),bytes.size());valid=bool(in)&&check.value[0]==header.checksum;}
+            if (valid) {
+                bytes.resize(header.size);
+                if (packed) {
+                    std::vector<unsigned char> encoded(stored);
+                    in.read(reinterpret_cast<char*>(encoded.data()),encoded.size());
+                    valid=bool(in)&&unpackShader(encoded,bytes);
+                } else {
+                    in.read(reinterpret_cast<char*>(bytes.data()),bytes.size());
+                    valid=bool(in);
+                }
+                Hash check;check.bytes(bytes.data(),bytes.size());
+                valid=valid&&check.value[0]==header.checksum;
+            }
             in.close();
             if(valid){
                 const auto program=gl.CreateProgram();gl.ProgramBinary(program,header.format,bytes.data(),static_cast<int>(bytes.size()));
                 int linked=0;gl.GetProgramiv(program,vl::GL_LINK_STATUS,&linked);
                 bool error=false;for(int i=0;i<16;++i){if(gl.GetError()==vl::GL_NO_ERROR)break;error=true;}
-                if(linked&&!error){++counters.loaded;counters.loadMilliseconds+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count();report("Restoring compiled shaders");return program;}
+                if(linked&&!error){
+                    ++counters.loaded;counters.compressedPrograms+=packed;
+                    counters.binaryBytes+=bytes.size();counters.cacheBytes+=prefix+stored;
+                    counters.loadMilliseconds+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count();
+                    report("Restoring compiled shaders");return program;
+                }
                 gl.DeleteProgram(program);
             }
             ++counters.rejected;std::error_code ec;std::filesystem::remove(file,ec);
@@ -113,7 +137,11 @@ unsigned ProgramCache::get(const std::string& vs,const std::string& fs,const cha
             gl.GetProgramBinary(program,size,&actual,&format,bytes.data());
             if(actual>0&&actual<=size&&std::find(formats.begin(),formats.end(),int(format))!=formats.end()){
                 bytes.resize(actual);Hash check;check.bytes(bytes.data(),bytes.size());
-                Header header{magic,key.value,format,static_cast<std::uint32_t>(actual),check.value[0]};
+                const auto encoded=bytes.size()>=2048?packShader(bytes):std::vector<unsigned char>{};
+                const bool packed=!encoded.empty()&&encoded.size()+4<bytes.size()*87/100;
+                const auto& payload=packed?encoded:bytes;
+                const auto stored=static_cast<std::uint32_t>(payload.size());
+                Header header{packed?packedMagic:rawMagic,key.value,format,static_cast<std::uint32_t>(actual),check.value[0]};
                 static std::atomic<std::uint64_t> serial{};
 #ifdef _WIN32
                 const auto pid=_getpid();
@@ -122,8 +150,14 @@ unsigned ProgramCache::get(const std::string& vs,const std::string& fs,const cha
 #endif
                 auto temp=file;temp+=std::string(".tmp-")+std::to_string(pid)+"-"+std::to_string(++serial);
                 std::ofstream out(temp,std::ios::binary|std::ios::trunc);
-                if(out){out.write(reinterpret_cast<const char*>(&header),sizeof(header));out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());out.close();
-                    std::error_code ec;if(out){std::filesystem::rename(temp,file,ec);if(!ec)++counters.stored;}
+                if(out){
+                    out.write(reinterpret_cast<const char*>(&header),sizeof(header));
+                    if(packed)out.write(reinterpret_cast<const char*>(&stored),sizeof(stored));
+                    out.write(reinterpret_cast<const char*>(payload.data()),payload.size());out.close();
+                    std::error_code ec;if(out){std::filesystem::rename(temp,file,ec);if(!ec){
+                        ++counters.stored;counters.compressedPrograms+=packed;
+                        counters.binaryBytes+=bytes.size();counters.cacheBytes+=sizeof(header)+payload.size()+(packed?sizeof(stored):0);
+                    }}
                 }
                 std::error_code ec;std::filesystem::remove(temp,ec);trim(file);
             }

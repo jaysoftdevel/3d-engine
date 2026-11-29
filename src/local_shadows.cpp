@@ -31,7 +31,12 @@ void Renderer::Impl::updateLocalShadows(){
       (draw.source->shadowLightId && draw.source->shadowLightId!=light.shadowId) ||
       draw.bounds.distanceSquared(light.position)>light.radius*light.radius)continue;
    add(draw.source->mesh.value);add(draw.mesh->vao);add(draw.mesh->revision);add(unsigned(m.alphaMode));
-   if(m.alphaMode==AlphaMode::Mask){add(m.albedoTexture.value);add(std::bit_cast<unsigned>(m.alphaCutoff));add(std::bit_cast<unsigned>(m.albedo.a));}
+   if(m.alphaMode==AlphaMode::Mask){
+    add(m.albedoTexture.value);add(std::bit_cast<unsigned>(m.alphaCutoff));add(std::bit_cast<unsigned>(m.albedo.a));
+    if(const auto map=textures.find(m.albedoTexture.value);map!=textures.end()){
+     add(map->second.object);add(unsigned(map->second.residentMip));
+    }
+   }
    for(float f:draw.instance.model.m)add(std::bit_cast<unsigned>(f));
    if(m.windStrength!=0)add(std::bit_cast<unsigned>(environment.atmosphere.time));
   }

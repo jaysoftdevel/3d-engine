@@ -181,6 +181,11 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
     number(s.minExposureEV,-12,12,-4);number(s.maxExposureEV,-12,12,4);
     if(s.minExposureEV>s.maxExposureEV){std::swap(s.minExposureEV,s.maxExposureEV);note("Exposure range endpoints swapped");}
     number(s.localExposure,0,1,0);
+    s.gpuTargetHz=s.gpuTargetHz<=0?0:std::clamp(s.gpuTargetHz,20,240);
+    if (s.worldRayReflections && s.reflections==Quality::Off) {
+        s.worldRayReflections=false;
+        note("World rays use the reflection pass and require reflections to be enabled");
+    }
     number(s.contrast, .1f, 3, 1);
     number(s.saturation, 0, 3, 1);
     number(s.temperature, -1, 1, 0);
@@ -239,6 +244,7 @@ void writeSettings(std::ostream &o, const GraphicsSettings &s) {
       << "\ncontrast=" << s.contrast << "\nsaturation=" << s.saturation
       << "\ntemperature=" << s.temperature << "\nvignette=" << s.vignette
       << "\ngpu_profiling=" << s.gpuProfiling << '\n';
+    o << "gpu_target_hz=" << s.gpuTargetHz << "\nworld_ray_reflections=" << s.worldRayReflections << '\n';
     o << "motion_blur=" << name(s.motionBlur) << "\nmotion_blur_strength=" << s.motionBlurStrength
       << "\nvolumetric_fog=" << name(s.volumetricFog) << "\nfog_density=" << s.fogDensity
       << "\nfog_height_falloff=" << s.fogHeightFalloff << '\n';
@@ -353,6 +359,13 @@ bool readSettings(std::istream &in, GraphicsSettings &result, std::string &error
                 { int b=integer(v); if(b!=0&&b!=1)throw std::runtime_error("Invalid lighting boolean"); s.stochasticLighting=b!=0; }
             else if (key == "direct_light_samples")
                 s.directLightSamples = integer(v);
+            else if (key == "gpu_target_hz")
+                s.gpuTargetHz = integer(v);
+            else if (key == "world_ray_reflections") {
+                const int b=integer(v);
+                if (b!=0 && b!=1) throw std::runtime_error("Invalid world reflection boolean");
+                s.worldRayReflections=b!=0;
+            }
             else if (key == "reflections")
                 parseEnum(v, s.reflections, 4);
             else if (key == "edge_fusion")

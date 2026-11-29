@@ -70,16 +70,13 @@ vec3 indirectLighting(vec3 base,vec3 n,vec3 v,float r,float metal,vec3 p,float o
                       float coat,float coatRoughness,bool blend){
  if(giMode==0)return base*(physicalLighting!=0?0.:.055);
  vec3 hemisphere=mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity;
- vec3 value=base*hemisphere*(1.-metal*.55);
  vec2 pw=probeWeights(p,blend);
  float nv=clamp(dot(n,v),.001,1.);vec3 f0=mix(vec3(.04),base,metal);
  float coatF=.04+.96*pow(1.-nv,5.);
- if(iblEnabled!=0||pw.x+pw.y>0.){
-  vec3 fresnel=f0+(max(vec3(1.-r),f0)-f0)*pow(1.-nv,5.);
-  vec3 diffuse=iblEnabled!=0?texture(irradianceMap,environmentDirection(n)).rgb*ambientIntensity*iblWeight:vec3(0);
-  value=probeDiffuse(diffuse,n,pw)*base*(1.-metal)*(1.-fresnel);
-  value+=base*hemisphere*(1.-metal*.55)*(1.-pw.x-pw.y)*(1.-iblWeight);
- }
+ vec3 fresnel=f0+(max(vec3(1.-r),f0)-f0)*pow(1.-nv,5.);
+ vec3 diffuse=hemisphere;
+ if(iblEnabled!=0)diffuse=mix(hemisphere,texture(irradianceMap,environmentDirection(n)).rgb*ambientIntensity,iblWeight);
+ vec3 value=probeDiffuse(diffuse,n,pw)*base*(1.-metal)*(1.-fresnel)*(1.-coat*coatF);
  if(hybridReflection==0){
   vec3 ray=reflect(-v,n);
   vec3 radiance=backgroundSpecular(ray,r);
@@ -262,10 +259,11 @@ vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
  if(receiveShadow!=0 && shadowQuality!=0){
   bool mapped;
   visibility=mappedLocalVisibility(index,P,geometricNormal,mapped);
-  // The map owns the projected shadow. Contact tracing only fills the immediate gap.
-  float reach=min(texelFetch(lightData,record+4).w,mapped?.36:5.);
-  if(reach>=.08 && visibility>.08 && dot(geometricNormal,delta)>0.)
-   visibility=min(visibility,contactVisibility(geometricNormal,delta/dist,min(dist,reach),shadowQuality>=3?12:7));
+  // Trace contact only where the light has no valid mapped receiver.
+  if(!mapped&&dot(geometricNormal,delta)>0.){
+   float reach=texelFetch(lightData,record+4).w;
+   if(reach>=.08)visibility=contactVisibility(geometricNormal,delta/dist,min(dist,reach),shadowQuality>=3?12:7);
+  }
  }
  return layeredBrdf(base,n,v,delta/dist,r,metal)*b.rgb*b.w*attenuation*visibility;
 }

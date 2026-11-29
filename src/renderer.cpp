@@ -117,6 +117,7 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     startupPrograms.clear();
 }
 Renderer::Impl::~Impl() {
+    releaseReflectionGeometry();
     releaseLines();
     releaseCinematic();
     releaseLighting();
@@ -380,6 +381,7 @@ SettingsReport Renderer::setSettings(GraphicsSettings s) {
     auto old = impl->report.effective;
     auto next = resolveSettings(s, impl->caps);
     impl->report = next;
+    if (old.gpuTargetHz!=next.effective.gpuTargetHz) impl->gpuBudget={};
     if (old != next.effective) {
         // Uniform/texture-only edits retain all existing framebuffer storage.
         impl->buffersDirty |= old.renderScale != next.effective.renderScale ||

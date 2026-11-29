@@ -165,3 +165,17 @@ Projects preserve material layers under `Surface.engine`. Optional `environment.
 CSV profiles include capture faces, direct sample budget, shadow cascades, procedural candidates, LOD draws/triangle savings and fog-volume count. Version 0.5.9 appends `probe_filters`, recording additional filtering jobs. These support tuning on actual Windows/Linux hardware. Main/shadow draw and triangle counters exclude offscreen probe captures; capture-face and filter counts record that additional work separately.
 
 Rebuild the engine, showcase and every native application/editor linked against it after applying. `Material`, `GraphicsSettings` and `Statistics` gained fields, so their binary layouts changed.
+
+## GPU rendering in 0.5.42
+
+Opaque PBR shading writes direct light and emission plus the material data needed for ambient lighting. The full-resolution ambient resolve adds indirect energy once and applies ambient occlusion to that contribution. Reflection and screen-space bounce rays sample the resolved HDR color. Base specular and clear coat share one screen intersection and select their radiance mip independently. Mapped spot shadows take precedence where a receiver lies inside the depth map. Contact rays fill the uncovered area.
+
+Supply static yaw-oriented ReflectionBox inputs through Renderer::setReflectionGeometry and set Environment::useReflectionGeometry for views that use them. The engine uploads a depth-first bounding-volume hierarchy as RGBA32F records in a texture buffer. GraphicsSettings::worldRayReflections enables traversal on nearby glossy, upward-facing receivers where the screen hit has low confidence. The traced proxy radiance blends with the existing fallback. Screen hits retain priority and diffuse lighting uses the usual sky, probes and screen bounce. An empty geometry span releases the buffer.
+
+GraphicsSettings::gpuTargetHz uses asynchronous GPU completion times to adjust effect samples after sustained frame-time pressure or headroom. The policy retains render resolution, mesh selection, texture quality and shadow map resolution. Zero fixes samples at their requested levels. GPU profiling adds geometry, shadow, base-lighting and post timings to the reflection, indirect and probe timers. Geometry includes the opaque depth pass and sky. Timings become available in later frames.
+
+Large RGBA and BC1 mip uploads are divided into rows or block rows. The previous mip stays visible until the new mip is complete. Alpha-mask mip publication invalidates the relevant shadow cache keys. Color and normal mip changes can reuse valid shadow depth.
+
+The shader cache keeps binary format and shader-source keys scoped to the driver. It uses lossless compression for binaries with substantial savings. Version 2 raw files still load. Version 3 files verify the exact length, decoded size and decoded checksum before asking the driver to load them.
+
+[OpenGL 3.3 core specification](https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf)

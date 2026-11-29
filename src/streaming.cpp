@@ -185,12 +185,46 @@ void Renderer::Impl::uploadMip(GpuTexture& t,int level) {
     else
         gl.TexImage2D(GL_TEXTURE_2D,level,t.srgb?0x8C43:GL_RGBA8,mip.width,mip.height,0,
             GL_RGBA,GL_UNSIGNED_BYTE,mip.bytes.data());
+    stats.mipUploadBytes+=mip.bytes.size();
+    publishMip(t,level);
+}
+void Renderer::Impl::publishMip(GpuTexture& t,int level) {
+    const auto& mip=t.mips[level];
     gl.TexParameteri(GL_TEXTURE_2D,0x813C,level);
     t.residentMip=level;
     t.uploadedWidth=mip.width;
     t.uploadedHeight=mip.height;
     t.residentBytes+=mip.bytes.size();
-    stats.mipUploadBytes+=mip.bytes.size();
+    t.pendingMip=-1;t.uploadedRows=0;
+}
+bool Renderer::Impl::uploadMipPart(GpuTexture& t,int level,std::size_t budget) {
+    const auto& mip=t.mips[level];
+    const int rowHeight=t.compression?4:1,totalRows=(mip.height+rowHeight-1)/rowHeight;
+    const auto rowBytes=mip.bytes.size()/std::size_t(totalRows);
+    const int rows=std::min(totalRows-t.uploadedRows,int(budget/rowBytes));
+    if (rows<=0) return false;
+    gl.BindTexture(GL_TEXTURE_2D,t.object);
+    if (t.pendingMip!=level) {
+        if (t.compression)
+            gl.CompressedTexImage2D(GL_TEXTURE_2D,level,t.compression,mip.width,mip.height,0,
+                int(mip.bytes.size()),nullptr);
+        else
+            gl.TexImage2D(GL_TEXTURE_2D,level,t.srgb?0x8C43:GL_RGBA8,mip.width,mip.height,0,
+                GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+        t.pendingMip=level;
+    }
+    const int y=t.uploadedRows*rowHeight,height=std::min(rows*rowHeight,mip.height-y);
+    const auto* bytes=mip.bytes.data()+std::size_t(t.uploadedRows)*rowBytes;
+    if (t.compression)
+        gl.CompressedTexSubImage2D(GL_TEXTURE_2D,level,0,y,mip.width,height,t.compression,
+            int(std::size_t(rows)*rowBytes),bytes);
+    else
+        gl.TexSubImage2D(GL_TEXTURE_2D,level,0,y,mip.width,height,GL_RGBA,GL_UNSIGNED_BYTE,bytes);
+    t.uploadedRows+=rows;
+    stats.mipUploadBytes+=std::size_t(rows)*rowBytes;
+    if (t.uploadedRows<totalRows) return false;
+    publishMip(t,level);
+    return true;
 }
 
 void Renderer::Impl::refreshStreamTexture(GpuTexture& t) {
@@ -201,6 +235,7 @@ void Renderer::Impl::refreshStreamTexture(GpuTexture& t) {
         gl.GenTextures(1,&t.object);
         t.residentBytes=0;
         t.residentMip=static_cast<int>(t.mips.size());
+        t.pendingMip=-1;t.uploadedRows=0;
         gl.BindTexture(GL_TEXTURE_2D,t.object);
         gl.TexParameteri(GL_TEXTURE_2D,0x813D,t.residentMip-1);
     }
@@ -252,14 +287,15 @@ void Renderer::Impl::streamResources() {
         auto& t=textures.at(id);
         const int desired=std::max(t.requestedMip,textureMip(t,caps.maxTextureSize));
         for (int level=t.residentMip-1;level>=desired;--level) {
-            if (stats.mipUploadBytes && stats.mipUploadBytes+t.mips[level].bytes.size()>mipBudget) break;
-            uploadMip(t,level);
-            sunShadowsValid=false;
+            const auto budget=mipBudget-std::min(mipBudget,stats.mipUploadBytes);
+            if (t.pendingMip<0 && t.mips[level].bytes.size()<=budget) uploadMip(t,level);
+            else if (!uploadMipPart(t,level,budget)) break;
         }
     }
     if (frameIndex%32u==0) for (auto& [id,t]:textures) {
         (void)id;
-        if (t.mips.empty() || frameIndex-t.lastRequested<=retainFrames || t.residentMip>=textureMip(t,t.coarseEdge)) continue;
+        if (t.mips.empty() || frameIndex-t.lastRequested<=retainFrames ||
+            (t.pendingMip<0 && t.residentMip>=textureMip(t,t.coarseEdge))) continue;
         gl.DeleteTextures(1,&t.object);
         t.object=0;
         refreshStreamTexture(t);

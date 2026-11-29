@@ -11,13 +11,18 @@ uniform samplerCube environmentMap,irradianceMap;
 uniform mat4 view,invView;uniform vec4 projectionXY;uniform vec2 depthTerms;
 uniform int aoEnabled,giSamples,reflectionSteps,iblEnabled,giMode,lightingPass;
 uniform vec3 skyColor,groundColor;uniform float environmentRotation,ambientIntensity;
+uniform float fogDensity,viewDistance,storm;
+uniform samplerBuffer rayGeometry;
+uniform int rayGeometryWords,worldRayVisits;
+uniform vec3 worldSun,worldSunColor;
+uniform float worldSunIntensity;
 float viewZ(float d){return -depthTerms.y/(d*2.-1.+depthTerms.x);}
 vec3 position(vec2 uv,float d){float z=viewZ(d);vec2 n=uv*2.-1.;return vec3(-z*(n.x+projectionXY.z)/projectionXY.x,-z*(n.y+projectionXY.w)/projectionXY.y,z);}
 vec2 screenUV(vec3 q){return vec2(q.x*projectionXY.x+q.z*projectionXY.z,q.y*projectionXY.y+q.z*projectionXY.w)/-q.z*.5+.5;}
 vec3 environmentDirection(vec3 d){float c=cos(-environmentRotation),s=sin(-environmentRotation);return vec3(c*d.x+s*d.z,d.y,-s*d.x+c*d.z);}
 )GLSL")+lighting::probes+lighting::ambient+R"GLSL(
 vec3 radianceAt(vec2 uv,float lod){vec3 value=textureLod(source,uv,lod).rgb;if(denoiseDirect!=0)value+=textureLod(directFiltered,uv,lod).rgb-textureLod(directRaw,uv,lod).rgb;return max(value,vec3(0));}
-vec4 traceReflection(vec3 origin,vec3 ray,float rough){
+vec4 traceReflection(vec3 origin,vec3 ray){
  vec3 q=origin;float previous=1.,travel=0.;
  for(int i=0;i<96;i++){if(i>=reflectionSteps)break;
   float stepLength=max(.048,-origin.z*.0023)*(1.+float(i)*.12);q+=ray*stepLength;travel+=stepLength;
@@ -35,9 +40,8 @@ vec4 traceReflection(vec3 origin,vec3 ray,float rough){
    float confidence=edge*(1.-smoothstep(thickness,thickness*1.9,abs(gap)))*
                     smoothstep(-.05,.19,dot(hn,-ray))*smoothstep(.16,.55,travel);
    if(confidence>.01){
-    float footprint=rough*rough*travel*float(textureSize(source,0).y)*.16/max(-hi.z,.8);
-    float lod=clamp(log2(1.+footprint),0.,7.);
-    return vec4(radianceAt(uv,lod),confidence);
+    float footprint=travel*float(textureSize(source,0).y)*.16/max(-hi.z,.8);
+    return vec4(uv,footprint,confidence);
    }
   }previous=delta;
  }return vec4(0);
@@ -46,21 +50,75 @@ vec3 reflectionFallback(vec3 world,vec3 ray,float rough,vec2 weights){
  vec3 radiance=backgroundSpecular(ray,rough);
  return probeSpecular(radiance,world,ray,rough,weights);
 }
+vec3 reciprocalRay(vec3 ray){
+ vec3 signRay=mix(vec3(-1.),vec3(1.),greaterThanEqual(ray,vec3(0.)));
+ return signRay/max(abs(ray),vec3(1.e-6));
+}
+vec2 rayInterval(vec3 origin,vec3 inverseRay,vec3 low,vec3 high){
+ vec3 a=(low-origin)*inverseRay,b=(high-origin)*inverseRay;
+ vec3 nearPlane=min(a,b),farPlane=max(a,b);
+ return vec2(max(nearPlane.x,max(nearPlane.y,nearPlane.z)),min(farPlane.x,min(farPlane.y,farPlane.z)));
+}
+vec3 yawRay(vec3 direction,float cosine,float sine){
+ return vec3(cosine*direction.x+sine*direction.z,direction.y,-sine*direction.x+cosine*direction.z);
+}
+vec4 traceWorld(vec3 origin,vec3 ray){
+ vec3 inverseRay=reciprocalRay(ray);
+ float closest=96.;
+ vec3 selectedNormal=vec3(0),color=vec3(0);float windows=0.;
+ int node=0;
+ for(int visits=0;visits<64;++visits){
+  if(visits>=worldRayVisits||node>=rayGeometryWords)break;
+  vec4 low=texelFetch(rayGeometry,node),high=texelFetch(rayGeometry,node+1);
+  vec2 span=rayInterval(origin,inverseRay,low.xyz,high.xyz);
+  int next=int(high.w);
+  if(span.y<max(.045,span.x)||span.x>=closest){node=next;continue;}
+  if(low.w<.5){node+=2;continue;}
+  vec4 center=texelFetch(rayGeometry,node+2),extent=texelFetch(rayGeometry,node+3);
+  vec3 localPosition=yawRay(origin-center.xyz,center.w,-extent.w);
+  vec3 localRay=yawRay(ray,center.w,-extent.w);
+  vec2 hit=rayInterval(localPosition,reciprocalRay(localRay),-extent.xyz,extent.xyz);
+  if(hit.x>.045&&hit.y>=hit.x&&hit.x<closest){
+   closest=hit.x;
+   vec3 location=(localPosition+localRay*hit.x)/extent.xyz,side=abs(location);
+   selectedNormal=yawRay(side.x>=max(side.y,side.z)?vec3(sign(location.x),0,0):
+        side.y>=side.z?vec3(0,sign(location.y),0):vec3(0,0,sign(location.z)),center.w,extent.w);
+   vec4 material=texelFetch(rayGeometry,node+4);
+   color=material.rgb;windows=material.w*(1.-abs(selectedNormal.y));
+  }
+  node=next;
+ }
+ if(closest>=96.)return vec4(0);
+ vec3 irradiance=mix(groundColor,skyColor,selectedNormal.y*.5+.5)*ambientIntensity;
+ irradiance+=worldSunColor*(.32*worldSunIntensity*max(0.,dot(selectedNormal,worldSun)));
+ float dusk=1.-smoothstep(-.09,.28,worldSun.y);
+ vec3 radiance=color*irradiance+windows*dusk*vec3(.39,.29,.20);
+ return vec4(radiance,.70*(1.-smoothstep(50.,96.,closest)));
+}
+vec3 resolveLobe(vec3 world,vec3 ray,float rough,vec2 weights,vec4 hit,vec4 worldHit,float start,float end){
+ vec3 fallback=reflectionFallback(world,ray,rough,weights);
+ fallback=mix(fallback,worldHit.rgb,worldHit.a*(1.-smoothstep(.16,.39,rough)));
+ float confidence=hit.a*(1.-smoothstep(start,end,rough));
+ if(confidence<=0.)return fallback;
+ float lod=clamp(log2(1.+rough*rough*hit.z),0.,7.);
+ return mix(fallback,radianceAt(hit.xy,lod),confidence);
+}
+float specularOcclusion(float nv,float ao,float rough){return clamp(pow(nv+ao,exp2(-16.*rough-1.))-1.+ao,0.,1.);}
 void main(){
- vec3 base=radianceAt(texcoord,0.);
  ivec2 pixel=min(ivec2(texcoord*vec2(textureSize(depthMap,0))),textureSize(depthMap,0)-1);
  float depth=texelFetch(depthMap,pixel,0).r;
- if(depth>=.999999){outputColor=lightingPass==0?vec4(base,1):vec4(0);return;}
+ if(depth>=.999999){outputColor=lightingPass==0?vec4(radianceAt(texcoord,0.),1):vec4(0);return;}
  vec4 normalSample=texelFetch(normalMap,pixel,0);
  vec3 p=position(texcoord,depth),nw=normalize(normalSample.xyz*2.-1.),n=normalize(mat3(view)*nw),v=normalize(-p);
  vec3 world=(invView*vec4(p,1)).xyz;vec4 surface=texelFetch(surfaceMap,pixel,0),albedo=texelFetch(albedoMap,pixel,0);
  float rough=surface.x,metal=surface.y,ao=aoEnabled!=0?texture(aoMap,texcoord).r:1.;
  float coat=albedo.a,coatRough=clamp(normalSample.a,.06,1.);
  if(lightingPass==0){
+  vec3 base=radianceAt(texcoord,0.);
   vec3 vw=normalize(mat3(invView)*v);
-  vec3 primary=indirectLighting(albedo.rgb,nw,vw,rough,metal,world,surface.z,coat,coatRough,false);
-  vec3 ambient=indirectLighting(albedo.rgb,nw,vw,rough,metal,world,surface.z,coat,coatRough,true);
-  vec3 result=customLighting!=0?base*(.4+.6*ao):max(base-primary,vec3(0))+ambient*ao;
+  float transmission=1.-clamp(smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(p))*fogDensity,0.,1.);
+  vec3 result=customLighting!=0?base*(.4+.6*ao):base+
+   indirectLighting(albedo.rgb,nw,vw,rough,metal,world,surface.z,coat,coatRough,true)*ao*transmission;
   outputColor=vec4(clamp(result,vec3(0),vec3(60000)),1);return;
  }
  if(lightingPass==1){vec3 bounce=vec3(0);float total=0.;
@@ -80,25 +138,26 @@ void main(){
  float response=mix(rough,min(rough,coatRough),coat);
  if(reflectionSteps>0){
   float nv=clamp(dot(n,v),.001,1.);
-  float specAO=clamp(pow(nv+ao,exp2(-16.*rough-1.))-1.+ao,0.,1.);
-  // Both screen-space and probe contributions are multiplied by specAO.
-  if(specAO==0.){outputColor=vec4(0,0,0,response);return;}
+  float specAO=specularOcclusion(nv,ao,rough),coatAO=coat>.012?specularOcclusion(nv,ao,coatRough):0.;
+  if(max(specAO,coatAO)==0.){outputColor=vec4(0,0,0,response);return;}
   vec3 reflected=normalize(reflect(-v,n)),worldRay=normalize(mat3(invView)*reflected);
   vec2 pw=probeWeights(world,true);
   vec3 origin=p+n*clamp(-p.z*.0025,.028,.095);
-  vec3 radiance=reflectionFallback(world,worldRay,rough,pw);
-  vec4 mainHit=rough<.80?traceReflection(origin,reflected,rough):vec4(0);
-  radiance=mix(radiance,mainHit.rgb,mainHit.a*(1.-smoothstep(.49,.80,rough)));
+  // One intersection serves both GGX lobes. Roughness changes only the radiance mip.
+  vec4 hit=rough<.80||(coatAO>0.&&coatRough<.76)?traceReflection(origin,reflected):vec4(0);
+  vec4 worldHit=vec4(0);
+  if(rayGeometryWords>0&&hit.a<.68&&coat>.36&&coatRough<.32&&nw.y>.60&&-p.z<68.&&worldRay.y<.64){
+   worldHit=traceWorld(world+nw*.052,worldRay);
+   worldHit.a*=1.-smoothstep(42.,68.,-p.z);
+  }
+  vec3 radiance=resolveLobe(world,worldRay,rough,pw,hit,worldHit,.49,.80);
   vec3 f0=mix(vec3(.04),albedo.rgb,metal);vec2 lut=iblEnabled!=0?mix(vec2(1,0),texture(brdfMap,vec2(nv,rough)).rg,iblWeight):vec2(1,0);
   float coatF=.04+.96*pow(1.-nv,5.);
   f0=mix(f0,max(vec3(1.-rough),f0),pow(1.-nv,5.)*(1.-iblWeight));
   result+=radiance*(f0*lut.x+lut.y)*specAO*(1.-coat*coatF);
-  if(coat>.012){
-   vec3 coatRadiance=reflectionFallback(world,worldRay,coatRough,pw);
-   vec4 hit=mainHit;
-   if(abs(coatRough-rough)>.085 && coatRough<.72)hit=traceReflection(origin,reflected,coatRough);
-   coatRadiance=mix(coatRadiance,hit.rgb,hit.a*(1.-smoothstep(.42,.76,coatRough)));
-   result+=coatRadiance*coatF*coat*specAO;
+  if(coatAO>0.){
+   vec3 coatRadiance=resolveLobe(world,worldRay,coatRough,pw,hit,worldHit,.42,.76);
+   result+=coatRadiance*coatF*coat*coatAO;
   }
  }
  outputColor=vec4(clamp(result,vec3(0),vec3(60000)),response);

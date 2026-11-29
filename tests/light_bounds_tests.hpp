@@ -20,4 +20,16 @@ template<class Check> void lightBoundsTests(Check check){
   }
  }
  check(conservative,"off-axis sphere samples remain inside light tile bounds");
+ bool coversCone=true;
+ for (float angle:{.21f,.55f,.82f,1.15f}) {
+  const V3 origin{3,-1,-6},direction{0,0,-1};
+  const auto [center,radius]=spotInfluence(origin,direction,20.f,angle);
+  for (int step=0;step<=16;++step)
+   for (int rotation=0;rotation<32;++rotation) {
+    const float a=angle*float(step)/16.f,yaw=2*pi*float(rotation)/32.f;
+    auto end=origin+V3{std::sin(a)*std::cos(yaw),std::sin(a)*std::sin(yaw),-std::cos(a)}*20.f;
+    coversCone&=distance(center,end)<=radius && distance(center,origin)<=radius && radius<20.f;
+   }
+ }
+ check(coversCone,"spotlight tile bounds contain the complete spherical sector at narrow and wide angles");
 }

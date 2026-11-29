@@ -111,7 +111,8 @@ void Renderer::Impl::releaseStableLighting() {
 }
 void Renderer::Impl::collectProfiles() {
     auto& slot=passTimings[queryIndex%passTimings.size()];
-    const std::array values{&stats.reflectionMilliseconds,&stats.indirectMilliseconds,&stats.probeMilliseconds};
+    const std::array values{&stats.reflectionMilliseconds,&stats.indirectMilliseconds,&stats.probeMilliseconds,
+        &stats.geometryMilliseconds,&stats.shadowMilliseconds,&stats.baseLightingMilliseconds,&stats.postMilliseconds};
     for (unsigned i=0;i<slot.size();++i) {
         auto& stage=slot[i];
         if (!stage.pending) continue;
@@ -178,7 +179,7 @@ void Renderer::Impl::resolveLighting() {
         gl.UseProgram(lightingProgram);
         integer(lightingProgram,"lightingPass",pass);
         // The resolve draws bind different inputs to these texture units.
-        sampler(lightingProgram,"source",sceneColor,0);
+        sampler(lightingProgram,"source",lit.texture,0);
         sampler(lightingProgram,"depthMap",sceneDepth,1);
         sampler(lightingProgram,"normalMap",sceneNormal,2);
         sampler(lightingProgram,"surfaceMap",sceneSurface,3);

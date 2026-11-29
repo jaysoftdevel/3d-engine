@@ -63,7 +63,7 @@ uniform vec3 eye,sun,sunColor,skyColor,groundColor,emissive,constantOrm;uniform 
 uniform sampler2D albedoMap,normalMap,ormMap,emissiveMap,brdfMap;uniform sampler2DShadow shadowPcf;uniform sampler3D materialNoise;uniform int textureProjection,lowestTextures;uniform float textureScale,macroVariation,clearcoat,clearcoatRoughness,environmentRotation,occlusionStrength;uniform samplerCube irradianceMap,environmentMap;
 uniform float detailCellsPerMetre;uniform vec3 detailStrength;
 uniform samplerBuffer lightData;uniform usamplerBuffer lightGrid,lightIndices;
-uniform int physicalLighting;
+uniform int physicalLighting,deferIndirect;
 uniform int textured,hasNormal,hasOrm,hasEmissive,alphaMode,doubleSided,shadowQuality,receiveShadow,giMode,iblEnabled,localLightCount,lightGridWidth,reactive;
 uniform mat4 lightVP,view;
 layout(location=0)out vec4 color;layout(location=1)out vec4 normal;layout(location=2)out vec4 surface;layout(location=3)out vec4 motion;layout(location=4)out vec4 albedo;layout(location=5)out vec4 direct;
@@ -146,7 +146,7 @@ vec3 v=safeNormal(eye-P,n);
 if(abs(anisotropy)>.001)layerFrame(n);
 bool glass=thinGlass(alphaMode);
 vec3 lit=glass?base*mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.38:
- indirectLighting(base,n,v,r,metal,P,orm.r,coatAmount,coatRoughness,false);
+ deferIndirect!=0?vec3(0):indirectLighting(base,n,v,r,metal,P,orm.r,coatAmount,coatRoughness,false);
 if(sunIntensity!=0.){
  vec3 l=normalize(sun);
  if(dot(n,l)>0.){

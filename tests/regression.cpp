@@ -9,6 +9,8 @@
 #include "processing_tests.hpp"
 #include "vehicle_tests.hpp"
 #include "optics_tests.hpp"
+#include "../src/shader_pack.hpp"
+#include <frontier/detail/sample_budget.hpp>
 #include <frontier/frontier.hpp>
 #include <jsd/game_shell.hpp>
 #include <fstream>
@@ -31,6 +33,21 @@ int main(int argc, char **argv) {
         strandTests(test);
         opticsTests(test);
         lightBoundsTests(test);
+        detail::SampleBudget gpu;
+        for (int i=0;i<38;++i) gpu.observe(29.,60);
+        test(gpu.level()==3 && gpu.samples(32,8)==17 && gpu.samples(0,8)==0,
+             "GPU sampling budget responds to sustained pressure while preserving disabled passes");
+        for (int i=0;i<20;++i) gpu.observe(8.,60);
+        test(gpu.level()==3,"brief GPU headroom does not cause a rapid budget oscillation");
+        for (int i=0;i<280;++i) gpu.observe(8.,60);
+        test(gpu.level()==0 && gpu.samples(32,8)==32,"GPU budget restores full samples in sustained headroom");
+        std::vector<unsigned char> binary(64000),decoded(binary.size());
+        for (std::size_t i=0;i<binary.size();++i) binary[i]=static_cast<unsigned char>(i%151);
+        auto packed=detail::packShader(binary);
+        test(packed.size()<binary.size()/3 && detail::unpackShader(packed,decoded) && decoded==binary,
+             "shader binary compression preserves overlapping matches and literal bytes");
+        packed.pop_back();
+        test(!detail::unpackShader(packed,decoded),"truncated compressed shader data is rejected");
         auto round=makeCylinder(40);bool radial=true,capsHard=true;
         for(size_t i=0;i<round.size();i++){
             const auto&v=round[i];
@@ -65,6 +82,7 @@ int main(int argc, char **argv) {
                     ("frontier-settings-" + std::to_string(jsdTestProcessId()) + ".ini");
         std::string error;
         s = GraphicsSettings::ultra();s.minExposureEV=-2;s.maxExposureEV=3;s.localExposure=.3f;
+        s.gpuTargetHz=90;s.worldRayReflections=true;
         test(saveSettings(path, s, error), "settings save");
         auto restored = GraphicsSettings::legacy();
         test(loadSettings(path, restored, error) && restored == s, "all graphics settings roundtrip");

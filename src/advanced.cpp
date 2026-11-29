@@ -192,7 +192,7 @@ unsigned Renderer::Impl::postAdvanced(unsigned source) {
         scalar(fogProgram,"falloff",hasAerial?1.f/aerial.scaleHeightMetres:settings().fogHeightFalloff);
         scalar(fogProgram,"fogReferenceHeight",hasAerial?aerial.referenceHeightMetres:0.f);
         scalar(fogProgram,"intensity",environment.sunIntensity);scalar(fogProgram,"time",environment.atmosphere.time);
-        integer(fogProgram,"steps",std::array{0,16,24,40,64}[int(settings().volumetricFog)]);
+        integer(fogProgram,"steps",effectSamples(std::array{0,16,24,40,64}[int(settings().volumetricFog)],12));
         integer(fogProgram,"shadows",shadowDepth!=0);integer(fogProgram,"volumeCount",int(fogVolumes.size()));stats.fogVolumes=fogVolumes.size();
         auto vec4=[&](const char*name,int j,float x,float y,float z,float w){auto key=std::string(name)+"["+std::to_string(j)+"]";gl.Uniform4f(uniform(fogProgram,key.c_str()),x,y,z,w);};
         for(size_t j=0;j<fogVolumes.size();j++){auto&v=fogVolumes[j];

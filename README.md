@@ -1,8 +1,10 @@
-# JSD Game Engine 0.5.41
+# JSD Game Engine 0.5.42
 
 An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
 
 **No compiled executables, libraries, object files, Gradle wrapper JARs or build caches are distributed.** All engine, SDL2 and Jolt code is built locally; cgltf/stb/SMAA source is compiled as part of the engine. Images, meshes and audio are runtime input data.
+
+Version 0.5.42 separates opaque direct lighting from the ambient resolve. The renderer evaluates diffuse lighting once, traces one screen-space reflection intersection for both material lobes, and uses mapped or contact shadows according to each receiver. The optional world-space reflection fallback traces static oriented boxes on the GPU. Texture streaming uploads large mips in bounded slices and publishes complete mips. Driver-specific shader binaries are compressed when the saved size warrants it.
 
 Version 0.5.41 adds `PhysicsWorld::staticTriangleMesh` for fixed collision geometry. It accepts world-space vertex triples with winding toward the colliding side. Dynamic bodies, ray casts, and sphere sweeps can use the resulting surface.
 
@@ -116,7 +118,7 @@ Use JSD::GameEngineStatic for the static engine archive. It still links the sour
 - Jolt physics, ECS/hierarchy, fixed-step simulation, input, jobs/task graph, glTF animation/CPU skinning, image/HDR/WAV loaders and stereo positional audio.
 - Indexed static geometry, streaming mesh updates, shared per-frame preparation, cached uniforms and optimized post-processing from 0.4.1.
 
-[Feature algorithms and limits](docs/FEATURES.md), [particle API](docs/PARTICLES.md), [performance](docs/PERFORMANCE.md). Hardware ray tracing, Vulkan and vendor ML upscalers remain unimplemented; this source-build change adds no new rendering backend.
+[Feature algorithms and limits](docs/FEATURES.md), [particle API](docs/PARTICLES.md), [performance](docs/PERFORMANCE.md). World reflection rays use the OpenGL fragment pipeline and a GPU buffer texture. [Lighting details](docs/MODERN-LIGHTING.md)
 
 ## Compatibility and requirements
 

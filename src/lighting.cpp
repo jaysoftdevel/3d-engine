@@ -125,8 +125,10 @@ void Renderer::Impl::drawShadows(){
          const bool masked = material.alphaMode == AlphaMode::Mask;
          const unsigned maskTexture = masked && material.surface == SurfaceKind::Textured
              ? material.albedoTexture.value : 0u;
+         const auto texture=textures.find(maskTexture);
          animated |= material.windStrength != 0;
          sunShadowCasters.push_back({draw.source->mesh.value, draw.mesh->revision, maskTexture,
+             texture==textures.end()?0u:texture->second.object,texture==textures.end()?-1:texture->second.residentMip,
              material.alphaMode, masked ? material.alphaCutoff : 0.f,
              masked ? material.albedo.a : 0.f, material.windStrength, draw.instance.model.m});
      }
@@ -256,7 +258,7 @@ void Renderer::Impl::updateProbe(){
   }
  }
  camera=savedCamera;view=savedView;projection=savedProjection;vp=savedVP;invProjection=savedInv;previousVP=savedPreviousVP;previousView=savedPreviousView;
- width=savedWidth;height=savedHeight;countDraws=savedCount;probeCapture=false;uploadLights();
+ width=savedWidth;height=savedHeight;countDraws=savedCount;probeCapture=false;
  gl.Viewport(0,0,width,height);
 }
 }

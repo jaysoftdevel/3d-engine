@@ -48,6 +48,33 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  check(r.statistics().activeReflectionProbes==1&&center(excludedProbe,0)+35<center(highProbe,0),
        "excluded moving meshes stay out of the local reflection capture");
  r.destroyMesh(sceneBox);
+ {
+  auto raySettings=settings;
+  raySettings.reflections=Quality::Medium;
+  raySettings.worldRayReflections=true;
+  r.setSettings(raySettings);
+  const std::array proxy{ReflectionBox{{0,2.5f,10.f},{4.f,2.4f,1.f},.18f,{7.f,.015f,.015f,1},1.f}};
+  r.setReflectionGeometry(proxy);
+  auto reflectionWorld=env;
+  reflectionWorld.ambientIntensity=1.f;
+  reflectionWorld.skyColor={.24f,.23f,.22f,1.f};
+  reflectionWorld.groundColor={.17f,.16f,.15f,1.f};
+  reflectionWorld.sunDirection={0,-1,0};
+  const auto rayFrame=[&](bool enabled){
+   reflectionWorld.useReflectionGeometry=enabled;
+   r.resetHistory();
+   r.begin({{0,1.3f,-8.f},normalized(V3{0,-1.3f,8.f}),49.f,.06f},reflectionWorld);
+   Material surface;surface.albedo={.17f,.17f,.17f,1};surface.roughness=.22f;
+   surface.clearcoat=.92f;surface.clearcoatRoughness=.09f;
+   r.primitive(Primitive::Box,{{0,-.13f,6.f},{27.f,.26f,39.f},0},surface);
+   r.end();
+   return image();
+  };
+  const auto skyOnly=rayFrame(false),trace=rayFrame(true);
+  check(r.statistics().worldReflectionTracing && center(trace,0)>center(skyOnly,0)+9 &&
+        center(trace,0)>center(trace,2)+9,"world reflection rays recover an offscreen proxy on a glossy surface");
+  r.setReflectionGeometry({});
+ }
  settings.reflections=Quality::Off;settings.globalIllumination=GlobalIllumination::Off;r.setSettings(settings);
  auto glazing=[&](float opacity, bool angled){
   const V3 target{0,1,0},eye=angled?V3{-7,1,-1.4f}:V3{0,1,-4};
@@ -349,6 +376,19 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  check(detailed.rgba!=finestDry.rgba,"metre-scale detail affects material roughness over the authored map");
  std::filesystem::remove_all(maps);
  r.destroyTexture(retention);
+ {
+  const std::vector<unsigned char> large(512u*512u*4u,255);
+  auto fine=r.stageTexture(512,512,large,false,false);
+  bool bounded=true,partial=false;
+  for (int frame=0;frame<5;++frame) {
+   r.begin(camera,env);r.requestTexture(fine,512);r.end();r.check();
+   bounded&=r.statistics().mipUploadBytes<=512u*1024u;
+   partial|=r.textureDimensions(fine).first<512;
+  }
+  check(bounded && partial && r.textureDimensions(fine)==std::pair{512,512},
+        "large uncompressed mips stay hidden until completely uploaded within the per-frame budget");
+  r.destroyTexture(fine);
+ }
  r.destroyTexture(atlas);
  r.destroyMesh(streamed);
  r.destroyTexture(mip);

@@ -2,6 +2,7 @@
 #include "frontier/detail/light_bounds.hpp"
 namespace rf::gfx {
 void Renderer::Impl::uploadLights() {
+    stats.lightTileReferences=0;
     lightGridWidth = (width + 15) / 16;
     int rows = (height + 15) / 16;
     lightRanges.assign(lightGridWidth * rows, {0, 0});
@@ -19,13 +20,15 @@ void Renderer::Impl::uploadLights() {
         const unsigned flags=unsigned(l.type==LightType::Spot)+2u*unsigned(dot(l.sourceSpan,l.sourceSpan)>1e-8f);
         data.push_back({std::cos(l.innerCone),float(flags),float(l.falloff==LightFalloff::InverseSquare),l.sourceRadiusMetres});
         data.push_back({l.sourceSpan.x,l.sourceSpan.y,l.sourceSpan.z,l.contactShadowReach});
-        auto p = transformPoint(view, l.position);
+        const auto [center,radius]=l.type==LightType::Spot?
+            detail::spotInfluence(l.position,d,l.radius,l.outerCone):std::pair{l.position,l.radius};
+        auto p = transformPoint(view, center);
         float z = -p.z;
-        if (z + l.radius < camera.nearPlane || z - l.radius > settings().viewDistance)
+        if (z + radius < camera.nearPlane || z - radius > settings().viewDistance)
             continue;
         int x0 = 0, y0 = 0, x1 = lightGridWidth - 1, y1 = rows - 1;
         std::array<float,4> bounds;
-        if(!detail::lightBounds(p,l.radius,camera.nearPlane,projection.m[0],projection.m[5],bounds))continue;
+        if(!detail::lightBounds(p,radius,camera.nearPlane,projection.m[0],projection.m[5],bounds,-projection.m[8],-projection.m[9]))continue;
         x0=std::clamp(int((bounds[0]+1)*.5f*width/16),0,x1);
         x1=std::clamp(int((bounds[2]+1)*.5f*width/16),0,x1);
         y0=std::clamp(int((bounds[1]+1)*.5f*height/16),0,y1);
@@ -46,6 +49,7 @@ void Renderer::Impl::uploadLights() {
         count += range[1];
         range[1] = 0;
     }
+    stats.lightTileReferences=count;
     lightIndices.resize(std::max(1u, count));
     for (const auto &rect : lightRects)
         for (int y = rect.y0; y <= rect.y1; y++)

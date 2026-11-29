@@ -87,7 +87,10 @@ void Renderer::Impl::allocate() {
     sceneColor = texture(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT);
     if(!compactScene){sceneNormal = texture(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT);
     sceneMotion = texture(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT);
-    sceneSurface = texture(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);sceneAlbedo=texture(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE);sceneDirect=texture(w,h,GL_RGBA16F,GL_RGBA,GL_FLOAT);}
+    sceneSurface = texture(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+    sceneAlbedo=texture(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE);
+    if (settings().stochasticLighting) sceneDirect=texture(w,h,GL_RGBA16F,GL_RGBA,GL_FLOAT);
+    }
     sceneDepth = texture(w, h, 0x81A6, 0x1902, GL_FLOAT);
     gl.BindTexture(GL_TEXTURE_2D, sceneDepth);
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, 0x2600);
@@ -97,10 +100,11 @@ void Renderer::Impl::allocate() {
     unsigned colorTextures[] = {sceneColor, sceneNormal, sceneSurface, sceneMotion, sceneAlbedo, sceneDirect};
     unsigned attachments[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2,
                               GL_COLOR_ATTACHMENT0 + 3,GL_COLOR_ATTACHMENT0 + 4,GL_COLOR_ATTACHMENT0 + 5};
-    for (int n = 0; n < (compactScene?1:6); n++)
+    const int colorCount=compactScene?1:sceneDirect?6:5;
+    for (int n = 0; n < colorCount; n++)
         gl.FramebufferTexture2D(GL_FRAMEBUFFER, attachments[n], GL_TEXTURE_2D, colorTextures[n], 0);
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00, GL_TEXTURE_2D, sceneDepth, 0);
-    gl.DrawBuffers(compactScene?1:6, attachments);
+    gl.DrawBuffers(colorCount, attachments);
     if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         throw std::runtime_error("Incomplete scene framebuffer");
     if (samples > 1) {
@@ -109,12 +113,13 @@ void Renderer::Impl::allocate() {
         gl.GenRenderbuffers(7, msaaBuffers.data());
         unsigned formats[] = {GL_RGBA16F, GL_RGBA16F, GL_RGBA8, GL_RGBA16F, GL_RGBA8, GL_RGBA16F, 0x81A6};
         for (int n = 0; n < 7; n++) {
+            if (n==5 && !sceneDirect) continue;
             gl.BindRenderbuffer(0x8D41, msaaBuffers[n]);
             gl.RenderbufferStorageMultisample(0x8D41, samples, formats[n], w, h);
             gl.FramebufferRenderbuffer(GL_FRAMEBUFFER, n == 6 ? 0x8D00 : attachments[n], 0x8D41,
                                        msaaBuffers[n]);
         }
-        gl.DrawBuffers(6, attachments);
+        gl.DrawBuffers(colorCount, attachments);
         if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
             throw std::runtime_error("Driver could not allocate requested MSAA framebuffer");
     }
@@ -262,6 +267,7 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     gl.Uniform4f(uniform(p,"shadowBlendStarts"),shadowBlendStarts[0],shadowBlendStarts[1],shadowBlendStarts[2],shadowBlendStarts[3]);
     integer(p,"cascadeCount",cascadeCount);
     bindLocalShadows(p);
+    integer(p,"deferIndirect",!compactScene && !probeCapture && !customMaterialShader);
     integer(p,"hybridReflection",!probeCapture&&settings().reflections!=Quality::Off);
     sampler(p,"contactDepth",contactDepthValid&&!probeCapture?particleDepth:0,15);
     matrix(p,"contactVP",vp);matrix(p,"contactInvVP",inverse(vp));
@@ -503,7 +509,10 @@ void Renderer::Impl::prepareCommands() {
 void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, bool transparent,
                                   bool depthOnly) {
     common(p, matrix);
-    if (transparent) integer(p,"hybridReflection",0);
+    if (transparent) {
+        integer(p,"deferIndirect",0);
+        integer(p,"hybridReflection",0);
+    }
     std::array<std::array<float, 4>, 6> planes;
     int count = 0;
     for (int row = 0; row < 3; row++)
@@ -663,8 +672,8 @@ void Renderer::Impl::pipeline() {
     }
     bool query = false;
     unsigned qi = queryIndex % 3;
-    if (settings().gpuProfiling) {
-        collectProfiles();
+    if (settings().gpuProfiling) collectProfiles();
+    if (settings().gpuProfiling || settings().gpuTargetHz>0) {
         int ready = 0;
         if (queryActive[qi])
             gl.GetQueryObjectiv(gpuQueries[qi], 0x8867, &ready);
@@ -672,6 +681,7 @@ void Renderer::Impl::pipeline() {
             unsigned long long ns;
             gl.GetQueryObjectui64v(gpuQueries[qi], 0x8866, &ns);
             stats.gpuMilliseconds = lastGpuMilliseconds = ns / 1000000.;
+            gpuBudget.observe(stats.gpuMilliseconds,settings().gpuTargetHz);
             queryActive[qi] = false;
         }
         if (!queryActive[qi]) {
@@ -679,6 +689,7 @@ void Renderer::Impl::pipeline() {
             query = true;
         }
     }
+    stats.gpuBudgetLevel=gpuBudget.level();
     view = lookAt(camera.position, camera.position + camera.direction);
     const float farDistance=camera.farPlane>0?camera.farPlane:settings().viewDistance;
     projection = perspective(camera.fovDegrees * pi / 180, float(outputWidth) / outputHeight,
@@ -704,9 +715,10 @@ void Renderer::Impl::pipeline() {
         previousView = view;
         previousJitter=jitter;
     }
-    stats.lightweightRendering=compactScene;stats.sceneColorAttachments=compactScene?1:6;
+    stats.lightweightRendering=compactScene;
+    const int colorCount=compactScene?1:sceneDirect?6:5;
+    stats.sceneColorAttachments=unsigned(colorCount);
     prepareCommands();
-    uploadLights();
     invProjection = inverse(projection);
     stats.msaaSamples = allocatedSamples;
     stats.shadowResolution = shadowSize;
@@ -720,18 +732,22 @@ void Renderer::Impl::pipeline() {
     if (terrainRequested)
         streamTerrain();
     gl.Disable(GL_BLEND);gl.Enable(0x0B71);gl.PolygonMode(0x0408,0x1B02);
+    const bool timeShadows=shadowFbo && beginProfile(ProfilePass::Shadow);
     drawShadows();
     updateLocalShadows();
+    finishProfile(ProfilePass::Shadow,timeShadows);
     const bool timeProbes=requestedProbes[0] && beginProfile(ProfilePass::Probe);
     updateProbe();
     finishProfile(ProfilePass::Probe,timeProbes);
+    uploadLights();
+    const bool timeGeometry=beginProfile(ProfilePass::Geometry);
     gl.Disable(GL_BLEND);gl.Enable(0x0B71);gl.DepthFunc(0x0201);gl.DepthMask(1);
     gl.PolygonMode(0x0408,settings().wireframe?0x1B01:0x1B02);
     gl.BindFramebuffer(GL_FRAMEBUFFER, msaaFbo ? msaaFbo : sceneFbo);
     gl.Viewport(0, 0, width, height);
     unsigned outputs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2,
                           GL_COLOR_ATTACHMENT0 + 3,GL_COLOR_ATTACHMENT0 + 4,GL_COLOR_ATTACHMENT0 + 5};
-    gl.DrawBuffers(compactScene?1:6, outputs);
+    gl.DrawBuffers(colorCount, outputs);
     gl.ClearColor(environment.skyColor.r * .4f, environment.skyColor.g * .4f, environment.skyColor.b * .4f,
                   1);
     gl.Clear(GL_COLOR_BUFFER_BIT | 0x100);
@@ -748,7 +764,7 @@ void Renderer::Impl::pipeline() {
             drawTerrain(false, true);
         drawScatter(false,true);
         countDraws = true;
-        gl.DrawBuffers(compactScene?1:6, outputs);
+        gl.DrawBuffers(colorCount, outputs);
         // Copy the completed opaque prepass to a separate read-only texture.
         // Sampling the attached depth texture during scene drawing would be a GL feedback loop.
         gl.BindFramebuffer(0x8CA8,msaaFbo?msaaFbo:sceneFbo);gl.BindFramebuffer(0x8CA9,particleDepthFbo);
@@ -776,7 +792,7 @@ void Renderer::Impl::pipeline() {
     integer(skyProgram,"starSeed",int(environment.stars.seed&0x7fffffffu));
     integer(skyProgram,"airlessSky",environment.stars.enabled&&!environment.atmosphere.enabled);
     bindSky(skyProgram);
-    integer(skyProgram, "cloudSteps", compactScene?0:std::array{0, 8, 12, 20, 32}[int(environment.atmosphere.clouds)]);
+    integer(skyProgram, "cloudSteps", compactScene?0:effectSamples(std::array{0,8,12,20,32}[int(environment.atmosphere.clouds)],8));
     vector(skyProgram, "eye", camera.position);
     vector(skyProgram, "wind", environment.atmosphere.wind);
     scalar(skyProgram, "skyTime", environment.atmosphere.time);
@@ -793,19 +809,21 @@ void Renderer::Impl::pipeline() {
     if (msaaFbo) {
         gl.BindFramebuffer(0x8CA8, msaaFbo);
         gl.BindFramebuffer(0x8CA9, sceneFbo);
-        for (int n = 0; n < 6; n++) {
+        for (int n = 0; n < colorCount; n++) {
             gl.ReadBuffer(outputs[n]);
             gl.DrawBuffer(outputs[n]);
             gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, 0x2600);
         }
         gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, 0x100, 0x2600);
     }
+    finishProfile(ProfilePass::Geometry,timeGeometry);
+    const bool timeBase=beginProfile(ProfilePass::BaseLighting);
     if (aoRaw.fbo) {
         gl.UseProgram(aoProgram);
         sampler(aoProgram, "depthMap", sceneDepth, 0);
         sampler(aoProgram, "normalMap", sceneNormal, 1);
         projectionTerms(aoProgram);
-        const int aoSamples = std::array{0, 8, 16, 32, 48}[int(settings().ambientOcclusion)];
+        const int aoSamples=effectSamples(std::array{0,8,16,32,48}[int(settings().ambientOcclusion)],8);
         std::array<float, 48 * 4> aoTable{};
         for (int i = 0; i < aoSamples; i++) {
             float f = (i + .5f) / aoSamples, z = .2f + .8f * f;
@@ -837,14 +855,6 @@ void Renderer::Impl::pipeline() {
         integer(directDenoiseProgram,"valid",historyValid&&directHistoryValid);fullscreen(directDenoiseProgram,directHistory[next].fbo);
         directIndex=next;directHistoryValid=true;
     }
-    if (reflectionHistory.raw.fbo || indirectHistory.raw.fbo) {
-        gl.ActiveTexture(GL_TEXTURE0);
-        const bool denoiseDirect = settings().stochasticLighting && directHistoryValid && !customMaterialShader;
-        for(unsigned tex:{sceneColor,denoiseDirect?sceneDirect:0u,
-                          denoiseDirect?directHistory[directIndex].texture:0u})if(tex){
-            gl.BindTexture(GL_TEXTURE_2D,tex);gl.GenerateMipmap(GL_TEXTURE_2D);gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,0x2703);
-        }
-    }
     if(compactScene){gl.BindFramebuffer(0x8CA8,sceneFbo);gl.ReadBuffer(GL_COLOR_ATTACHMENT0);gl.BindFramebuffer(0x8CA9,lit.fbo);gl.DrawBuffer(GL_COLOR_ATTACHMENT0);gl.BlitFramebuffer(0,0,width,height,0,0,width,height,GL_COLOR_BUFFER_BIT,0x2600);}else{
     gl.UseProgram(lightingProgram);
     sampler(lightingProgram, "source", sceneColor, 0);
@@ -860,21 +870,41 @@ void Renderer::Impl::pipeline() {
     sampler(lightingProgram,"albedoMap",sceneAlbedo,6);
     bindAdvanced(lightingProgram);bindProbe(lightingProgram);
     scalar(lightingProgram,"ambientIntensity",environment.ambientIntensity);
+    scalar(lightingProgram,"fogDensity",environment.aerial.extinctionPerMetre>0?0.f:environment.fogDensity);
+    scalar(lightingProgram,"viewDistance",settings().viewDistance);
+    scalar(lightingProgram,"storm",environment.storm);
     integer(lightingProgram,"hybridReflection",settings().reflections!=Quality::Off);integer(lightingProgram,"physicalLighting",physicalLighting);integer(lightingProgram,"customLighting",customMaterialShader);
     vector(lightingProgram,"groundColor",{environment.groundColor.r,environment.groundColor.g,environment.groundColor.b});
     integer(lightingProgram,"giMode",int(settings().globalIllumination));
     integer(lightingProgram, "aoEnabled", aoB.fbo != 0);
     integer(lightingProgram, "giSamples",
             (settings().globalIllumination == GlobalIllumination::ScreenSpace||settings().globalIllumination==GlobalIllumination::Hybrid)
-                ? std::array{0, 8, 12, 24, 32}[int(settings().illuminationQuality)]
+                ? effectSamples(std::array{0,8,12,24,32}[int(settings().illuminationQuality)],7)
                 : 0);
-    integer(lightingProgram, "reflectionSteps", std::array{0, 16, 32, 64, 96}[int(settings().reflections)]);
+    integer(lightingProgram, "reflectionSteps",effectSamples(std::array{0,16,32,64,96}[int(settings().reflections)],12));
+    stats.worldReflectionTracing=environment.useReflectionGeometry && settings().worldRayReflections && rayGeometryNodes>0;
+    integer(lightingProgram,"rayGeometryWords",stats.worldReflectionTracing?int(rayGeometryNodes):0);
+    integer(lightingProgram,"worldRayVisits",effectSamples(64,34));
+    bind(lightingProgram,"rayGeometry",stats.worldReflectionTracing?rayGeometryTexture:0,13,0x8C2A);
+    vector(lightingProgram,"worldSun",normalized(environment.sunDirection));
+    vector(lightingProgram,"worldSunColor",{environment.sunColor.r,environment.sunColor.g,environment.sunColor.b});
+    scalar(lightingProgram,"worldSunIntensity",environment.sunIntensity);
     vector(lightingProgram, "skyColor",
            {environment.skyColor.r, environment.skyColor.g, environment.skyColor.b});
     integer(lightingProgram,"lightingPass",0);
     fullscreen(lightingProgram, lit.fbo);
-    resolveLighting();
+    if (reflectionHistory.raw.fbo || indirectHistory.raw.fbo) {
+        gl.ActiveTexture(GL_TEXTURE0);
+        gl.BindTexture(GL_TEXTURE_2D,lit.texture);
+        gl.GenerateMipmap(GL_TEXTURE_2D);
+        gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,0x2703);
+        integer(lightingProgram,"denoiseDirect",0);
     }
+    }
+    finishProfile(ProfilePass::BaseLighting,timeBase);
+    const bool hasLighting=reflectionHistory.raw.fbo || indirectHistory.raw.fbo;
+    if (hasLighting) resolveLighting();
+    const bool timePost=beginProfile(ProfilePass::Post);
     if (!transparentOrder.empty()) {
         gl.BindFramebuffer(GL_FRAMEBUFFER, transparentFbo);
         gl.DrawBuffer(GL_COLOR_ATTACHMENT0);
@@ -964,6 +994,7 @@ void Renderer::Impl::pipeline() {
     fullscreen(tonemapProgram, display.fbo);
     antialias(display.texture);
     drawLines();
+    finishProfile(ProfilePass::Post,timePost);
     gl.BindSampler(13, 0);
     gl.BindFramebuffer(GL_FRAMEBUFFER, outputFramebuffer());
     gl.Viewport(0, 0, outputWidth, outputHeight);

@@ -3,6 +3,7 @@
 #include "frontier/renderer.hpp"
 #include "gl.hpp"
 #include "shader_cache.hpp"
+#include "frontier/detail/sample_budget.hpp"
 #include <future>
 #include <limits>
 #include <map>
@@ -73,6 +74,7 @@ struct GpuTexture {
     std::vector<Mip> mips;
     unsigned compression=0, lastRequested=0;
     int residentMip=-1, requestedMip=-1, coarseEdge=32;
+    int pendingMip=-1, uploadedRows=0;
     float requestDistance=0;
     std::size_t residentBytes=0;
 };
@@ -151,7 +153,8 @@ struct Renderer::Impl {
     std::array<float,4> shadowSplits{},shadowBlendStarts{};
     int cascadeCount = 0;
     struct SunShadowCaster {
-        unsigned mesh, revision, maskTexture;
+        unsigned mesh, revision, maskTexture, maskObject;
+        int maskMip;
         AlphaMode alphaMode;
         float alphaCutoff, alpha, windStrength;
         std::array<float,16> model;
@@ -218,9 +221,11 @@ struct Renderer::Impl {
     std::array<bool, 3> queryActive{};
     unsigned queryIndex = 0;
     double lastGpuMilliseconds = 0;
-    enum class ProfilePass { Reflection, Indirect, Probe };
+    enum class ProfilePass { Reflection, Indirect, Probe, Geometry, Shadow, BaseLighting, Post, Count };
     struct PassTiming { std::array<unsigned,2> query{}; bool pending=false; };
-    std::array<std::array<PassTiming,3>,3> passTimings;
+    std::array<std::array<PassTiming,unsigned(ProfilePass::Count)>,3> passTimings;
+    detail::SampleBudget gpuBudget;
+    int effectSamples(int count,int minimum) const { return gpuBudget.samples(count,minimum); }
     bool beginProfile(ProfilePass);
     void finishProfile(ProfilePass,bool started);
     void collectProfiles();
@@ -234,6 +239,9 @@ struct Renderer::Impl {
     void allocateLightingHistory();
     void releaseLightingHistory();
     void resolveLighting();
+    unsigned rayGeometryBuffer=0, rayGeometryTexture=0;
+    unsigned rayGeometryNodes=0;
+    void releaseReflectionGeometry();
     ShaderProgram particleProgram, imageProgram;
     unsigned particleVao = 0, particleVbo = 0, noiseVolume = 0;
     unsigned particleDepth = 0, particleDepthFbo = 0;
@@ -319,6 +327,8 @@ struct Renderer::Impl {
     void streamResources();
     void refreshStreamTexture(GpuTexture&);
     void uploadMip(GpuTexture&,int level);
+    void publishMip(GpuTexture&,int level);
+    bool uploadMipPart(GpuTexture&,int level,std::size_t budget);
     int textureMip(const GpuTexture&,int edge) const;
     void allocate();
     void releaseTargets();

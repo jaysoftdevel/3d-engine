@@ -48,6 +48,9 @@ struct GraphicsSettings {
     float minExposureEV = -4, maxExposureEV = 4;
     // Strength of edge-aware exposure compensation; zero leaves local contrast untouched.
     float localExposure = 0;
+    // Zero keeps the selected sampling rates. A target tunes GPU effect samples only.
+    int gpuTargetHz = 0;
+    bool worldRayReflections = false;
     bool operator==(const GraphicsSettings &) const = default;
     static GraphicsSettings legacy();
     static GraphicsSettings low();

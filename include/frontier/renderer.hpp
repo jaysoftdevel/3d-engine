@@ -11,7 +11,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.41";
+inline constexpr const char *Version = "0.5.42";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -135,6 +135,14 @@ struct Environment {
     AerialPerspective aerial{};
     // Multiplies the camera shutter exposure used for motion blur in this frame.
     float motionBlurScale = 1;
+    bool useReflectionGeometry = false;
+};
+// A static, yaw-oriented proxy for off-screen reflection rays. Colors are linear.
+struct ReflectionBox {
+    V3 center{}, halfExtent{};
+    float yaw{};
+    Color color{};
+    float litWindows{};
 };
 // Scene-rasterized radiance, box projected inside a bounded region.
 struct ReflectionProbe {
@@ -206,6 +214,8 @@ struct ShaderCacheStatistics {
     bool supported{},enabled{};
     unsigned loaded{},compiled{},stored{},rejected{};
     double loadMilliseconds{},compileMilliseconds{};
+    unsigned compressedPrograms{};
+    std::size_t binaryBytes{},cacheBytes{};
 };
 struct Context {
     std::function<void *(const char *)> resolve;
@@ -240,7 +250,7 @@ struct Statistics {
     unsigned shadowResolution = 0, msaaSamples = 1, terrainSubdivisions = 1;
     bool hardwareTessellation = false;
     unsigned renderWidth = 0, renderHeight = 0, outputWidth = 0, outputHeight = 0, localLights = 0,
-             lightTileOverflows = 0;
+             lightTileOverflows = 0, lightTileReferences = 0;
     double cpuMilliseconds = 0, gpuMilliseconds = 0;
     bool temporalHistoryValid = false;
     unsigned particleSprites = 0, particleDrawCalls = 0;
@@ -257,6 +267,9 @@ struct Statistics {
     std::size_t streamedMeshBytes = 0, meshUploadBytes = 0, mipUploadBytes = 0, compressedTextureBytes = 0;
     unsigned streamedMeshes = 0, pendingStreamedMeshes = 0;
     double reflectionMilliseconds = 0, indirectMilliseconds = 0, probeMilliseconds = 0;
+    double geometryMilliseconds = 0, shadowMilliseconds = 0, baseLightingMilliseconds = 0, postMilliseconds = 0;
+    unsigned gpuBudgetLevel = 0;
+    bool worldReflectionTracing = false;
 };
 
 struct SceneObserver {
@@ -304,6 +317,7 @@ class Renderer {
     void destroyEnvironment(EnvironmentId);
     void light(const Light &);
     void reflectionProbe(const ReflectionProbe &);
+    void setReflectionGeometry(std::span<const ReflectionBox>);
     void fogVolume(const FogVolume &);
     // Candidate placement, slope checks and wind run in the vertex shader.
     void scatter(const ProceduralScatter &);
