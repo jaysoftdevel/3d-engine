@@ -83,19 +83,22 @@ void Renderer::Impl::bindProbe(unsigned p){
      shade(activeProbes[1],"secondPosition","secondExtent","secondBlend","secondReady","secondMaxLod","secondProbe","secondIrradiance",12,15);
 }
 void Renderer::Impl::drawShadows(){
+ const int previousCount=cascadeCount;
  cascadeCount=0;if(!shadowFbo)return;
- cascadeCount=4;stats.shadowCascades=4;
+ const bool low=settings().shadows==Quality::Low;
+ cascadeCount=low?2:4;stats.shadowCascades=unsigned(cascadeCount);
  float far=environment.shadowDistance>0?std::clamp(environment.shadowDistance,16.f,250.f):std::min(settings().viewDistance*.7f,180.f);
  const float fractions[]={.10f,.25f,.52f,1.f};
+ const float lowFractions[]={.32f,1.f};
  const float casterReach=std::max(156.f,far*1.52f);
  float begin=camera.nearPlane, previousEnd=begin;
  V3 f=normalized(camera.direction),sun=normalized(environment.sunDirection);if(length(sun)<.1f)sun={.3f,.8f,.2f};
  const auto previousMatrices = shadowMatrices;
  const bool sunLit = environment.sunIntensity > 0;
- for(int c=0;c<4;c++){
-  const float end=far*fractions[c];
+ for(int c=0;c<cascadeCount;c++){
+  const float end=far*(low?lowFractions[c]:fractions[c]);
   shadowSplits[c]=end;
-  shadowBlendStarts[c]=end-(end-previousEnd)*(c==3?.26f:.28f);
+  shadowBlendStarts[c]=end-(end-previousEnd)*(c==cascadeCount-1?.26f:.28f);
   V3 center=camera.position+f*((begin+end)*.5f);
   float h=end*std::tan(camera.fovDegrees*pi/360),w=h*float(outputWidth)/outputHeight;
   const float extent=std::ceil((std::sqrt(h*h+w*w+std::pow((end-begin)*.5f,2.f))+2.15f)*16.f)/16.f;
@@ -106,7 +109,7 @@ void Renderer::Impl::drawShadows(){
   begin=std::max(camera.nearPlane,shadowBlendStarts[c]-1.20f);
   previousEnd=end;
  }
- lightVP=shadowMatrices.back();
+ lightVP=shadowMatrices[cascadeCount-1];
 
  // The upper atlas belongs to the sun. Reuse it only when the exact projection
  // and every input to the mesh depth pass match. Streaming terrain and GPU
@@ -133,7 +136,7 @@ void Renderer::Impl::drawShadows(){
      animated ? environment.atmosphere.time : 0.f};
  const bool sameMatrices = std::equal(shadowMatrices.begin(), shadowMatrices.end(),
      previousMatrices.begin(), [](const Mat4 &a, const Mat4 &b){return a.m == b.m;});
- if(cacheable && sunShadowsValid && sameMatrices && shadowView == previousSunShadowView &&
+ if(cacheable && sunShadowsValid && previousCount==cascadeCount && sameMatrices && shadowView == previousSunShadowView &&
     sunShadowCasters == previousSunShadowCasters)return;
 
  sunShadowsValid = false;
@@ -141,7 +144,7 @@ void Renderer::Impl::drawShadows(){
  gl.Enable(0x0C11);gl.Scissor(0,0,shadowSize,shadowSize);gl.Clear(0x100);gl.Disable(0x0C11);
  if(sunLit){
      gl.Enable(0x8037);gl.PolygonOffset(.92f,1.75f);
-     for(int c=0;c<4;c++){
+     for(int c=0;c<cascadeCount;c++){
          lightVP=shadowMatrices[c];
          gl.Viewport((c%2)*shadowSize/2,(c/2)*shadowSize/2,shadowSize/2,shadowSize/2);
          drawCommands(shadowProgram,lightVP,true);
@@ -150,7 +153,7 @@ void Renderer::Impl::drawShadows(){
      }
      gl.Disable(0x8037);
  }
- lightVP=shadowMatrices.back();
+ lightVP=shadowMatrices[cascadeCount-1];
  if(cacheable){
      previousSunShadowView = shadowView;
      previousSunShadowCasters.swap(sunShadowCasters);

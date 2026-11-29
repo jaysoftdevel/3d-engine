@@ -10,7 +10,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.38";
+inline constexpr const char *Version = "0.5.39";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -326,6 +326,8 @@ class Renderer {
     void convexPolygon(std::span<const std::array<float,2>> points, Color color);
     void roundedRect(float x,float y,float width,float height,float radius,Color color);
     void line(float x1, float y1, float x2, float y2, Color color, float thickness = 1);
+    // Clockwise screen-space arc. Angles are in radians, measured from the right.
+    void arc(float x,float y,float radius,float first,float last,float thickness,Color from,Color to);
     void text(float x, float y, std::string_view, float scale = 2, Color color = {.86f, .91f, .93f, 1});
     // UI uses a stable 1280x720 logical canvas and is drawn after all effects.
     void end();

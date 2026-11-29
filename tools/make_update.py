@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import sys
-from project_guard import GuardError, digest, require, source, version
+from project_guard import GuardError, digest, require, source, version, version_marker
 from apply_update import manifest
 
 
@@ -28,12 +28,17 @@ def component(base, target, pid, destination):
     before, after = source_files(base), source_files(target)
     require(not (set(before) - set(after)), 'Source deletions require a new manifest schema; refusing incomplete update')
     files = []
+    anchors = ['CMakeLists.txt', version_marker(pid)]
+    if pid == 'jsd.engine':
+        anchors += ['include/jsd/engine.hpp', 'include/frontier/renderer.hpp', 'src/runtime/runtime.cpp']
+    if pid == 'apex.relay':
+        anchors += ['src/main.cpp']
     for rel, path in sorted(after.items()):
         sha = digest(path)
         previous = digest(before[rel]) if rel in before else None
         mode = 0o755 if path.suffix == ".sh" and not rel.startswith("third_party/") else path.stat().st_mode & 0o777
         previous_mode = before[rel].stat().st_mode & 0o777 if rel in before else None
-        if sha == previous and mode == previous_mode:
+        if sha == previous and mode == previous_mode and not (pid == 'apex.relay' and rel == 'CMakeLists.txt'):
             continue
         require(path.stat().st_mode & 0o777 in (0o644, 0o755), f'Unsupported file mode: {path}')
         output = destination / 'files' / pid / rel
@@ -41,15 +46,13 @@ def component(base, target, pid, destination):
         shutil.copy2(path, output)
         output.chmod(mode)
         files.append({'path': rel, 'before_sha256': previous, 'sha256': sha, 'mode': mode})
-    anchors = ['CMakeLists.txt', 'JSD_PROJECT.json']
-    if pid == 'jsd.engine':
-        anchors += ['include/jsd/engine.hpp', 'include/frontier/renderer.hpp', 'src/runtime/runtime.cpp']
     return {'project_id': pid, 'from_versions': [old['version']], 'legacy_versions': [], 'target_version': new['version'], 'base_fingerprints': {rel: digest(base / rel) for rel in anchors}, 'files': files}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('engine', 'editor'):
+    projects = {'engine': 'jsd.engine', 'editor': 'jsd.editor', 'game': 'apex.relay'}
+    for name in projects:
         parser.add_argument('--' + name + '-base', type=Path)
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--output', required=True, type=Path)
@@ -57,15 +60,15 @@ def main():
     args = parser.parse_args()
     require(not args.output.exists(), 'Output must be a new directory')
     pairs = []
-    for name in ('engine', 'editor'):
+    for name, project in projects.items():
         base, target = getattr(args, name + '_base'), getattr(args, name)
         require(bool(base) == bool(target), f'Both --{name}-base and --{name} are required')
         if base:
             base, target = base.resolve(), target.resolve()
             require(base != target and base not in target.parents and target not in base.parents, 'Baseline and target must be separate source trees')
             require(args.output.resolve() != target and target not in args.output.resolve().parents and base not in args.output.resolve().parents, 'Output must be outside source trees')
-            source(base, 'jsd.' + name);source(target, 'jsd.' + name)
-            pairs.append((base, target, 'jsd.' + name))
+            source(base, project);source(target, project)
+            pairs.append((base, target, project))
     require(pairs, 'Choose at least one explicit component pair')
     args.output.mkdir(parents=True)
     try:

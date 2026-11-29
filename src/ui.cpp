@@ -53,6 +53,30 @@ void Renderer::line(float x1, float y1, float x2, float y2, Color c, float thick
                                      {x2 - nx, y2 - ny, c},
                                      {x1 - nx, y1 - ny, c}});
 }
+void Renderer::arc(float x,float y,float radius,float first,float last,float thickness,Color from,Color to) {
+    if (!std::isfinite(radius) || !std::isfinite(thickness) || !std::isfinite(first) || !std::isfinite(last) ||
+        radius<=0.f || thickness<=0.f || last<=first) return;
+    const float sweep=std::min(last-first,2.f*pi);
+    const float inner=std::max(0.f,radius-thickness*.5f),outer=radius+thickness*.5f;
+    const int steps=std::max(1,int(std::ceil(std::min(sweep*radius/4.8f,256.f))));
+    const float feather=std::min(.70f,thickness*.28f);
+    const auto section=[&](int i) {
+        const float t=float(i)/float(steps),angle=first+sweep*t;
+        const float c=std::cos(angle),s=std::sin(angle);
+        const Color fill{mix(from.r,to.r,t),mix(from.g,to.g,t),mix(from.b,to.b,t),mix(from.a,to.a,t)};
+        const Color edge{fill.r,fill.g,fill.b,0.f};
+        return std::array<UiVertex,4>{{
+            {x+c*outer,y+s*outer,edge}, {x+c*(outer-feather),y+s*(outer-feather),fill},
+            {x+c*(inner+feather),y+s*(inner+feather),fill}, {x+c*inner,y+s*inner,edge}}};
+    };
+    auto previous=section(0);
+    for (int i=1;i<=steps;++i) {
+        auto next=section(i);
+        for (std::size_t j=0;j+1<previous.size();++j)
+            impl->ui.insert(impl->ui.end(),{previous[j],next[j],next[j+1],previous[j],next[j+1],previous[j+1]});
+        previous=next;
+    }
+}
 void Renderer::text(float x, float y, std::string_view value, float scale, Color color) {
     static const std::unordered_map<char, std::array<unsigned char, 7>> glyph = {
         {'A', {14, 17, 17, 31, 17, 17, 17}}, {'B', {30, 17, 17, 30, 17, 17, 30}},

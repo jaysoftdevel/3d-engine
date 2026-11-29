@@ -11,7 +11,7 @@ import sys
 import tempfile
 import uuid
 from project_guard import (GuardError, PROJECTS, cmake_identity, compatible, digest,
-    operation_lock, read_json, require, safe_file, source, version)
+    no_symlinks, operation_lock, read_json, require, safe_file, source, version, version_marker)
 
 
 def manifest(package):
@@ -28,7 +28,7 @@ def manifest(package):
         for ver in component['from_versions']:
             require(version(ver) < version(component['target_version']), 'Update must advance the component version')
         files = component['files']
-        require(files and 'JSD_PROJECT.json' in {f['path'] for f in files}, 'Update must include a project version identity')
+        require(files and version_marker(pid) in {f['path'] for f in files}, 'Update must include a project version identity')
         paths = set()
         for entry in files:
             rel = entry['path']
@@ -39,18 +39,27 @@ def manifest(package):
             require(entry['mode'] in (0o644, 0o755), 'Invalid payload file mode')
             payload = safe_file(package, 'files/' + pid + '/' + rel)
             require(payload.is_file() and digest(payload) == entry['sha256'], f'Corrupt payload: {pid}/{rel}')
-        identity = read_json(safe_file(package, 'files/' + pid + '/JSD_PROJECT.json'))
-        require(identity.get('project_id') == pid and identity.get('version') == component['target_version'] and identity.get('cmake_project') == PROJECTS[pid], 'Payload project identity does not match manifest')
-        source(package / 'files' / pid, pid, component['target_version'])
-        component['_identity'] = identity
+        component['_identity'] = source(package / 'files' / pid, pid, component['target_version'])
+    if 'apex.relay' in seen:
+        require(seen == {'apex.relay', 'jsd.engine'}, 'An Apex Relay release must contain game and engine updates')
+        identities = {c['project_id']: c['_identity'] for c in data['components']}
+        require(identities['apex.relay']['engine_version'] == identities['jsd.engine']['version'],
+                'The bundled game requires a different engine version')
     return data
 
 
 def preflight(package, data, targets):
+    is_game_release = any(c['project_id'] == 'apex.relay' for c in data['components'])
+    if is_game_release:
+        require(set(targets) == {'apex.relay', 'jsd.engine'}, 'Pass both the game and the engine directories')
+    roots = list(targets.values())
+    require(len(set(roots)) == len(roots), 'Project updates cannot share a target directory')
+    if not is_game_release:
+        require(all(a not in b.parents for a in roots for b in roots if a != b),
+                'Engine and editor update targets must be separate directories')
     plans = []
     for pid, root in targets.items():
         require(root.is_dir(), f'Target is not a project directory: {root}')
-        from project_guard import no_symlinks
         no_symlinks(root / '.jsd-update-backups')
         no_symlinks(root / '.jsd-operation.lock')
         require(not (root / '.jsd-update-journal.json').exists(), f'Incomplete earlier update: {root}; restore its backup first')
@@ -59,7 +68,7 @@ def preflight(package, data, targets):
         name, current = cmake_identity(root)
         require(name == PROJECTS[pid], f'Wrong project at {root}; expected {pid}')
         require(current in component['from_versions'] or current == component['target_version'], f"Unsupported {pid} starting version {current}; expected {component['from_versions']}")
-        marker = root / 'JSD_PROJECT.json'
+        marker = root / version_marker(pid)
         if marker.exists():
             source(root, pid, current)
         else:
@@ -73,20 +82,20 @@ def preflight(package, data, targets):
         changed = []
         for entry in component['files']:
             path = safe_file(root, entry['path'])
+            require(all(other != path and other not in path.parents for other in roots if other != root and root in other.parents),
+                    f'Project payload overlaps another target: {path}')
             require(not path.exists() or path.is_file(), f'Target is not a regular file: {path}')
             expected = entry['sha256'] if applied else entry['before_sha256']
             actual = digest(path) if path.exists() else None
             require(actual == expected, f'Partial update, unexpected revision or local change: {path}')
-            if applied and os.name != 'nt':
-                require(path.stat().st_mode & 0o777 == entry['mode'], f'Unexpected installed mode: {path}')
+            if applied:
+                if os.name != 'nt':
+                    require(path.stat().st_mode & 0o777 == entry['mode'], f'Unexpected installed mode: {path}')
             else:
                 changed.append((entry, path))
         plans.append((component, root, changed))
-    roots = list(targets.values())
-    require(len(set(roots)) == len(roots), 'Engine and editor cannot share a target directory')
-    require(all(a not in b.parents for a in roots for b in roots if a != b), 'Project update targets must be separate directories')
     # When both are explicitly selected, verify the resulting versions together.
-    if set(targets) == set(PROJECTS):
+    if {'jsd.engine', 'jsd.editor'} <= targets.keys():
         identities = {c['project_id']: c['_identity'] for c, _, _ in plans}
         compatible(identities['jsd.engine'], identities['jsd.editor'])
     return plans
@@ -97,7 +106,6 @@ def apply(package, targets):
     # A target must be explicit and cannot contain the updater payload itself.
     targets = {pid: Path(os.path.abspath(path)) for pid, path in targets.items()}
     for root in targets.values():
-        from project_guard import no_symlinks
         no_symlinks(root)
         require(root != package and root not in package.parents and package not in root.parents, 'Extract the update outside the project target')
     data = manifest(package)
@@ -141,7 +149,7 @@ def apply(package, targets):
                 journal = {'package_id': data['package_id'], 'backup': str(backup), 'files': [entry for entry, _ in changes]}
                 (root / '.jsd-update-journal.json').write_text(json.dumps(journal, indent=2) + '\n')
             # Publish identity markers last, after all other files in all components.
-            staged.sort(key=lambda item: item[0]['path'] == 'JSD_PROJECT.json')
+            staged.sort(key=lambda item: item[0]['path'] in (version_marker('jsd.engine'),version_marker('apex.relay')))
             for entry, root, dest, temp in staged:
                 os.replace(temp, dest)
                 committed.append((entry, root, dest))
@@ -178,13 +186,19 @@ def main():
     parser.add_argument('--package', type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument('--engine', type=Path)
     parser.add_argument('--editor', type=Path)
+    parser.add_argument('game_dir', type=Path, nargs='?')
+    parser.add_argument('engine_dir', type=Path, nargs='?')
     parser.add_argument('--check', action='store_true', help='Validate only; write nothing')
     args = parser.parse_args()
-    targets = {pid: path for pid, path in [('jsd.engine', args.engine), ('jsd.editor', args.editor)] if path is not None}
-    require(targets, 'Select --engine /path/to/engine and/or --editor /path/to/editor; no directories are guessed')
+    if args.game_dir or args.engine_dir:
+        require(args.game_dir and args.engine_dir and not args.engine and not args.editor,
+                'Usage: apply.sh GAME_DIR ENGINE_DIR [--check]')
+        targets = {'apex.relay': args.game_dir, 'jsd.engine': args.engine_dir}
+    else:
+        targets = {pid: path for pid, path in [('jsd.engine', args.engine), ('jsd.editor', args.editor)] if path is not None}
+        require(targets, 'Pass GAME_DIR ENGINE_DIR or explicit --engine and/or --editor options')
     if args.check:
         package = args.package.resolve()
-        from project_guard import no_symlinks
         for root in targets.values():
             no_symlinks(root)
         preflight(package, manifest(package), {pid: path.resolve() for pid, path in targets.items()})

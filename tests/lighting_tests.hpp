@@ -206,6 +206,9 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  check(center(image(),0)>center(clear,0)+25,"volumetric integration retains shallow volumes between coarse step centers");
  settings.volumetricFog=Quality::Off;settings.shadows=Quality::Medium;r.setSettings(settings);r.begin(camera,env);r.primitive(Primitive::Box,{{0,1,3},{2,2,1},0});r.end();r.check();
  check(r.statistics().shadowCascades==4,"sun shadows use four stabilized atlas cascades");
+ settings.shadows=Quality::Low;r.setSettings(settings);r.begin(camera,env);
+ r.primitive(Primitive::Box,{{0,1,3},{2,2,1},0});r.end();r.check();
+ check(r.statistics().shadowCascades==2,"low-tier sun shadows use a near and far cascade");
  {
   const auto previous=settings;
   settings=GraphicsSettings::legacy();settings.viewDistance=135.f;

@@ -14,7 +14,7 @@ import re
 import stat
 import sys
 
-PROJECTS = {'jsd.engine': 'JSDGameEngine', 'jsd.editor': 'JSDStudio'}
+PROJECTS = {'jsd.engine': 'JSDGameEngine', 'jsd.editor': 'JSDStudio', 'apex.relay': 'ApexRelay'}
 class GuardError(RuntimeError):
     pass
 
@@ -37,12 +37,29 @@ def version(value):
 
 def cmake_identity(root):
     text = (Path(root) / 'CMakeLists.txt').read_text()
+    if re.search(r'project\(\s*ApexRelay\s+VERSION\s+"?\$\{APEX_RELAY_VERSION\}"?\s', text):
+        return 'ApexRelay', (Path(root) / 'VERSION').read_text().strip()
     match = re.search(r'project\(\s*(\w+)\s+VERSION\s+(\d+\.\d+\.\d+)\b', text)
     require(match, f'Missing CMake project/version in {root}')
     return match.groups()
 
+def version_marker(project_id):
+    return 'VERSION' if project_id == 'apex.relay' else 'JSD_PROJECT.json'
+
 def source(root, project_id, expected=None):
     root = Path(root).resolve()
+    require(not (root / '.jsd-update-journal.json').exists(),
+            f'Incomplete update at {root}; restore the backup named in .jsd-update-journal.json first')
+    if project_id == 'apex.relay':
+        name, ver = cmake_identity(root)
+        require(name == PROJECTS[project_id], f'Wrong project at {root}; expected Apex Relay')
+        version(ver)
+        if expected:
+            require(ver == expected, f'Expected Apex Relay {expected}, found {ver}')
+        cmake = (root / 'CMakeLists.txt').read_text()
+        requirement = re.search(r'\bENGINE_VERSION\s+STREQUAL\s+"(\d+\.\d+\.\d+)"', cmake)
+        require(requirement, f'Missing required JSD engine version at {root}')
+        return {'project_id': project_id, 'version': ver, 'cmake_project': name, 'engine_version': requirement[1]}
     meta = read_json(root / 'JSD_PROJECT.json')
     require(meta.get('format') == 'jsd-project' and meta.get('schema') == 1, f'Unsupported project identity: {root}')
     require(meta.get('project_id') == project_id and meta.get('kind') == 'source', f'Wrong project at {root}; expected {project_id}')
@@ -59,7 +76,6 @@ def source(root, project_id, expected=None):
         runtime = (root / 'src/runtime/runtime.cpp').read_text()
         require(re.search(r'jsd_game_engine_version\s*\([^)]*\)\s*\{\s*return\s*"' + re.escape(ver) + r'"', runtime), 'Mixed runtime engine version')
     require(meta.get('api_version') == 1, f'Unsupported project API at {root}')
-    require(not (root / '.jsd-update-journal.json').exists(), f'Incomplete update at {root}; restore the backup named in .jsd-update-journal.json first')
     return meta
 
 def compatible(engine, editor):
