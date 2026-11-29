@@ -104,5 +104,18 @@ int main(){
     rotationWorld.teleport(longBody,{30,2,0});rotated=rotationWorld.moveKinematic(longBody,{30,2,0},{0,0,.70710678f,.70710678f},.1f);rotationWorld.step(.1f);
     check(!rotated.blocked&&std::abs(rotationWorld.state(longBody).rotation.z)>.7,"unobstructed kinematic rotation reaches target");
     check(world.statistics().simulationSteps>0,"physics statistics count actual ticks");
+    PhysicsWorld decking({0,-9.80665f,0},1);
+    const std::array<V3,6> slab{{{-4,1,-4},{-4,2,4},{4,2,4},{-4,1,-4},{4,2,4},{4,1,-4}}};
+    const auto deck=decking.staticTriangleMesh(slab);
+    const auto floorHit=decking.rayCast({0,5,0},{0,0,0});
+    check(floorHit && floorHit->body==deck && near(floorHit->position.y,1.5) && floorHit->normal.y>.99f,
+        "static triangles support geometry casts on a slope");
+    BodySettings crate;
+    crate.position={0,4,0};crate.halfExtent={.35f,.35f,.35f};crate.continuous=true;
+    const auto above=decking.box(crate);
+    for (int i=0;i<180;++i) decking.step(1.f/120.f);
+    check(decking.state(above).position.y>1.73f && decking.state(above).position.y<2.0f,
+        "dynamic chassis rests on static mesh above the ground");
+    rejects([&]{decking.motionType(deck,MotionType::Dynamic);},"triangle meshes reject dynamic motion");
     std::cout<<checks<<" physics checks, "<<failures<<" failures\n";return failures?1:0;
 }

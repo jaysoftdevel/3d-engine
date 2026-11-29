@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime.hpp"
 #include "units.hpp"
+#include <span>
 namespace jsd {
 struct Body { uint32_t value = ~0u; bool operator==(const Body &) const = default; };
 enum class MotionType { Legacy, Static, Kinematic, Dynamic };
@@ -47,6 +48,8 @@ public:
     Body box(const BodySettings &); Body sphere(const BodySettings &,float radiusMetres);
     Body capsule(const BodySettings &,float halfCylinderHeightMetres,float radiusMetres);
     Body cylinder(const BodySettings &,float halfHeightMetres,float radiusMetres);
+    // Vertices are world-space triangle triples with winding toward the colliding side.
+    Body staticTriangleMesh(std::span<const V3> vertices,float friction=.6f);
     void remove(Body); BodyState state(Body) const;
     BodyState interpolatedState(Body,float alpha) const;
     MassProperties massProperties(Body) const;

@@ -12,6 +12,7 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/RegisterTypes.h>
@@ -107,16 +108,22 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
         positive(s.maxLinearSpeedMps);positive(s.maxAngularSpeedRadPerSecond);
         MotionType motion=s.motion==MotionType::Legacy?(s.dynamic?MotionType::Dynamic:MotionType::Static):s.motion;
         if(motion<MotionType::Static||motion>MotionType::Dynamic)throw std::invalid_argument("Invalid body motion type");
+        const bool staticOnly=shape->MustBeStatic();
+        if(staticOnly&&motion!=MotionType::Static)throw std::invalid_argument("Shape requires a static body");
         double volume=shape->GetVolume(),mass=s.massMode==MassMode::Density?volume*s.densityKgPerM3:s.mass;
         positive(mass);if(!std::isfinite(float(mass)))throw std::invalid_argument("Mass exceeds solver range");
-        auto props=shape->GetMassProperties();props.ScaleToMass(float(mass));
-        V3 inertia{props.mInertia(0,0),props.mInertia(1,1),props.mInertia(2,2)};
-        vectorCheck(inertia);
         JPH::BodyCreationSettings c(shape,JPH::RVec3(s.position.x,s.position.y,s.position.z),quat(q),mode(motion),motion==MotionType::Static?0:1);
         c.mFriction=s.friction;c.mRestitution=s.restitution;c.mIsSensor=s.sensor;c.mUserData=s.userData;
         c.mMotionQuality=s.continuous?JPH::EMotionQuality::LinearCast:JPH::EMotionQuality::Discrete;
-        c.mAllowDynamicOrKinematic=true;
-        c.mOverrideMassProperties=JPH::EOverrideMassProperties::MassAndInertiaProvided;c.mMassPropertiesOverride=props;
+        c.mAllowDynamicOrKinematic=!staticOnly;
+        V3 inertia{};
+        if (!staticOnly) {
+            auto props=shape->GetMassProperties();props.ScaleToMass(float(mass));
+            inertia={props.mInertia(0,0),props.mInertia(1,1),props.mInertia(2,2)};
+            vectorCheck(inertia);
+            c.mOverrideMassProperties=JPH::EOverrideMassProperties::MassAndInertiaProvided;
+            c.mMassPropertiesOverride=props;
+        }
         c.mLinearDamping=c.mAngularDamping=0; // exponential damping below, in inverse seconds
         c.mGravityFactor=s.gravityScale;c.mMaxLinearVelocity=s.maxLinearSpeedMps;c.mMaxAngularVelocity=s.maxAngularSpeedRadPerSecond;
         auto id=system.GetBodyInterface().CreateAndAddBody(c,motion==MotionType::Static?JPH::EActivation::DontActivate:JPH::EActivation::Activate);
@@ -181,6 +188,23 @@ Body PhysicsWorld::box(const BodySettings &s){vectorCheck(s.halfExtent);positive
 Body PhysicsWorld::sphere(const BodySettings &s,float r){positive(r);return impl->create(s,new JPH::SphereShape(r));}
 Body PhysicsWorld::capsule(const BodySettings &s,float h,float r){positive(h);positive(r);return impl->create(s,new JPH::CapsuleShape(h,r));}
 Body PhysicsWorld::cylinder(const BodySettings &s,float h,float r){positive(h);positive(r);return impl->create(s,new JPH::CylinderShape(h,r,std::min(.02f,std::min(h,r)*.1f)));}
+Body PhysicsWorld::staticTriangleMesh(std::span<const V3> vertices,float friction){
+    if (vertices.empty()||vertices.size()%3!=0) throw std::invalid_argument("Static mesh requires triangle triples");
+    JPH::TriangleList triangles;
+    triangles.reserve(vertices.size()/3);
+    for (std::size_t i=0;i<vertices.size();i+=3) {
+        const auto a=vertices[i],b=vertices[i+1],c=vertices[i+2];
+        vectorCheck(a);vectorCheck(b);vectorCheck(c);
+        if (rf::length(rf::cross(b-a,c-a))>1e-7f) triangles.emplace_back(vec(a),vec(b),vec(c));
+    }
+    if (triangles.empty()) throw std::invalid_argument("Static mesh has no nondegenerate triangles");
+    const auto shape=JPH::MeshShapeSettings(triangles).Create();
+    if (shape.HasError()) throw std::invalid_argument(shape.GetError().c_str());
+    BodySettings settings;
+    settings.motion=MotionType::Static;
+    settings.friction=friction;
+    return impl->create(settings,shape.Get());
+}
 void PhysicsWorld::remove(Body b){auto id=impl->id(b);auto &api=impl->system.GetBodyInterface();api.RemoveBody(id);api.DestroyBody(id);impl->bodies.erase(b.value);impl->stats.bodies=impl->bodies.size();}
 BodyState PhysicsWorld::state(Body b)const{return impl->state(b);}
 BodyState PhysicsWorld::interpolatedState(Body b,float alpha)const{
@@ -202,6 +226,7 @@ void PhysicsWorld::angularVelocity(Body b,V3 v){vectorCheck(v);impl->dynamic(b);
 void PhysicsWorld::motionType(Body b,MotionType m){
     if(m<MotionType::Static||m>MotionType::Dynamic)throw std::invalid_argument("Choose an explicit motion type");
     auto &r=impl->record(b);auto id=impl->id(b);auto &api=impl->system.GetBodyInterface();
+    if(m!=MotionType::Static&&r.shape->MustBeStatic())throw std::invalid_argument("Shape requires a static body");
     auto previous=state(b);
     api.SetMotionType(id,mode(m),m==MotionType::Static?JPH::EActivation::DontActivate:JPH::EActivation::Activate);
     api.SetObjectLayer(id,m==MotionType::Static?0:1);r.motion=m;r.mass.inverseMassPerKg=m==MotionType::Dynamic?1/r.mass.massKg:0;r.moving=false;r.force=r.torque=r.persistentForce={};
