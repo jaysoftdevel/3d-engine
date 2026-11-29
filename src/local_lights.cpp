@@ -18,7 +18,7 @@ void Renderer::Impl::uploadLights() {
         data.push_back({d.x, d.y, d.z, std::cos(l.outerCone)});
         const unsigned flags=unsigned(l.type==LightType::Spot)+2u*unsigned(dot(l.sourceSpan,l.sourceSpan)>1e-8f);
         data.push_back({std::cos(l.innerCone),float(flags),float(l.falloff==LightFalloff::InverseSquare),l.sourceRadiusMetres});
-        data.push_back({l.sourceSpan.x,l.sourceSpan.y,l.sourceSpan.z,0.f});
+        data.push_back({l.sourceSpan.x,l.sourceSpan.y,l.sourceSpan.z,l.contactShadowReach});
         auto p = transformPoint(view, l.position);
         float z = -p.z;
         if (z + l.radius < camera.nearPlane || z - l.radius > settings().viewDistance)

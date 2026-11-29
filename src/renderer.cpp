@@ -667,18 +667,29 @@ void Renderer::screenshot(const std::string &path) {
     screenshot(std::filesystem::path(path));
 }
 void Renderer::screenshot(const std::filesystem::path &path) {
+    std::ofstream output(path, std::ios::binary);
+    if (!output)
+        throw std::runtime_error("Cannot write capture");
+    screenshot(output);
+}
+void Renderer::screenshot(std::ostream &output) {
     auto &i = *impl;
     i.gl.Finish();
-    std::vector<unsigned char> pixels(size_t(i.outputWidth) * i.outputHeight * 4);
+    const std::size_t width=std::size_t(i.outputWidth), height=std::size_t(i.outputHeight);
+    std::vector<unsigned char> pixels(width*height*4u);
     i.gl.ReadPixels(0, 0, i.outputWidth, i.outputHeight, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-    std::ofstream f(path, std::ios::binary);
-    if (!f)
-        throw std::runtime_error("Cannot write capture");
-    f << "P6\n" << i.outputWidth << ' ' << i.outputHeight << "\n255\n";
-    for (int y = i.outputHeight - 1; y >= 0; y--)
-        for (int x = 0; x < i.outputWidth; x++)
-            f.write(reinterpret_cast<const char *>(&pixels[(y * i.outputWidth + x) * 4]), 3);
-    if (!f)
+    std::vector<char> row(width*3u);
+    output << "P6\n" << width << ' ' << height << "\n255\n";
+    for (std::size_t y=height;y>0;--y) {
+        const auto* source=pixels.data()+(y-1)*width*4u;
+        for (std::size_t x=0;x<width;++x) {
+            row[3*x]=char(source[4*x]);
+            row[3*x+1]=char(source[4*x+1]);
+            row[3*x+2]=char(source[4*x+2]);
+        }
+        output.write(row.data(),std::streamsize(row.size()));
+    }
+    if (!output)
         throw std::runtime_error("Capture write failed");
 }
 void Renderer::check() {

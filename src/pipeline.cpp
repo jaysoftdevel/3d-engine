@@ -538,9 +538,13 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         const auto &draw = prepared[index];
         if (probeCapture && !draw.source->captureInReflections)
             continue;
-        if (shadow && (!draw.source->material.castShadow ||
-                       (localShadowPass && !draw.source->material.castLocalShadow)))
-            continue;
+        if (shadow) {
+            const auto& caster=*draw.source;
+            if (!caster.material.castShadow ||
+                (localShadowDrawLight && !caster.material.castLocalShadow) ||
+                (caster.shadowLightId && caster.shadowLightId!=localShadowDrawLight))
+                continue;
+        }
         if (depthOnly && draw.source->material.alphaMode != AlphaMode::Opaque)
             continue;
         const float range = settings().viewDistance;

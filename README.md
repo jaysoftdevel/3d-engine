@@ -1,8 +1,10 @@
-# JSD Game Engine 0.5.39
+# JSD Game Engine 0.5.40
 
 An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
 
 **No compiled executables, libraries, object files, Gradle wrapper JARs or build caches are distributed.** All engine, SDL2 and Jolt code is built locally; cgltf/stb/SMAA source is compiled as part of the engine. Images, meshes and audio are runtime input data.
+
+Version 0.5.40 lets each local light set its contact-shadow reach and confines mapped spotlight contact tracing to the caster's immediate surroundings. A moving mesh can restrict its projected shadow to one named spotlight. Frame captures can also stream binary PPM images directly into an offline encoder.
 
 Version 0.5.39 filters sun shadows in metres across overlapping cascades. High and Ultra use one mapped solar penumbra. Local reflection probes support 64, 128, and 256 pixels per cubemap face. Applications can keep moving objects out of those captures and specify the normal-incidence reflectance of coated glass. Graphics settings can be written to and read from a profile stream.
 

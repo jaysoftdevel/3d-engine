@@ -372,7 +372,7 @@ struct Renderer::Impl {
         bool ready=false;
     };
     std::array<LocalShadow,4> localShadows{};
-    bool localShadowPass=false;
+    uint64_t localShadowDrawLight=0;
     void updateLocalShadows();
     void bindLocalShadows(unsigned);
     struct ScatterCache{unsigned height=0,revision=~0u;V3 center{},extent{};std::vector<float> samples;};

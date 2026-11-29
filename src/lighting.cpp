@@ -121,7 +121,7 @@ void Renderer::Impl::drawShadows(){
      for(size_t index:opaqueOrder){
          const auto &draw = prepared[index];
          const auto &material = draw.source->material;
-         if(!material.castShadow)continue;
+         if(!material.castShadow || draw.source->shadowLightId)continue;
          const bool masked = material.alphaMode == AlphaMode::Mask;
          const unsigned maskTexture = masked && material.surface == SurfaceKind::Textured
              ? material.albedoTexture.value : 0u;

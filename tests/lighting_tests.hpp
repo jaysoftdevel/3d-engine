@@ -126,10 +126,11 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  // path to the visible wall. A screen-space ray cannot supply this shadow.
  settings.stochasticLighting=false;settings.shadows=Quality::High;r.setSettings(settings);
  Camera shadowCamera{{0,1,-4},{0,0,1},30,.08f};
- auto spot=[&](bool shadowed,bool blocked,unsigned revision=0,float moving=0.f,unsigned fade=0){
+ const auto shadowBox=r.createMesh(makeBox());
+ auto spot=[&](bool shadowed,bool blocked,unsigned revision=0,float moving=0.f,unsigned fade=0,uint64_t shadowLight=0){
   r.begin(shadowCamera,env);Material wall;wall.albedo={.45f,.45f,.45f,1};wall.roughness=.85f;
   r.primitive(Primitive::Box,{{0,1,3},{6,6,1},0},wall);
-  r.primitive(Primitive::Box,{{blocked?3.f:5.f,3,.25f},{1.2f,1.2f,.8f},0},wall);
+  r.submit({shadowBox,{{blocked?3.f:5.f,3,.25f},{1.2f,1.2f,.8f},0},wall,0,{},true,shadowLight});
   auto movingProp=wall;movingProp.castLocalShadow=false;
   r.primitive(Primitive::Box,{{3.f+moving,3,.25f},{1.2f,1.2f,.8f},0},movingProp);
   r.primitive(Primitive::Box,{{2.f+moving,3,30.f},{1,1,1},0},wall);
@@ -148,6 +149,11 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  for(int frame=0;frame<6;++frame)faded=spot(true,true,0,0,6);
  check(center(fading,0)>center(faded,0)+35&&std::abs(center(faded,0)-center(mapped,0))<2,
        "newly selected spotlight shadows fade to their full coverage while reusing the captured map");
+ const auto excludedCaster=spot(true,true,0,0,0,902);
+ const auto assignedCaster=spot(true,true,0,0,0,900);
+ check(center(excludedCaster,0)>center(assignedCaster,0)+45&&std::abs(center(assignedCaster,0)-center(mapped,0))<2,
+       "a restricted caster shadows only its selected spotlight");
+ r.destroyMesh(shadowBox);
  r.setSettings(settings);bool budget=true;
  for(int frame=0;frame<3;frame++){
   r.begin(shadowCamera,env);r.primitive(Primitive::Box,{{0,1,3},{6,6,1},0});

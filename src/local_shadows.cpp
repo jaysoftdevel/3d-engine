@@ -28,6 +28,7 @@ void Renderer::Impl::updateLocalShadows(){
    if(!draw.source)continue;
    const auto& m=draw.source->material;
    if(!m.castShadow||!m.castLocalShadow||m.alphaMode==AlphaMode::Blend||m.alphaMode==AlphaMode::Additive||
+      (draw.source->shadowLightId && draw.source->shadowLightId!=light.shadowId) ||
       draw.bounds.distanceSquared(light.position)>light.radius*light.radius)continue;
    add(draw.source->mesh.value);add(draw.mesh->vao);add(draw.mesh->revision);add(unsigned(m.alphaMode));
    if(m.alphaMode==AlphaMode::Mask){add(m.albedoTexture.value);add(std::bit_cast<unsigned>(m.alphaCutoff));add(std::bit_cast<unsigned>(m.albedo.a));}
@@ -83,18 +84,18 @@ void Renderer::Impl::updateLocalShadows(){
   return;
  }
  std::stable_sort(work.begin(),work.end(),[&](unsigned a,unsigned b){auto&A=localShadows[a];auto&B=localShadows[b];return A.ready!=B.ready?!A.ready:A.lastFrame<B.lastFrame;});
- auto savedVP=lightVP;bool savedCount=countDraws;countDraws=false;localShadowPass=true;
+ auto savedVP=lightVP;bool savedCount=countDraws;countDraws=false;
  gl.BindFramebuffer(vl::GL_FRAMEBUFFER,shadowFbo);gl.Enable(0x0B71);gl.DepthMask(1);gl.Enable(0x0C11);gl.Enable(0x8037);gl.PolygonOffset(1.1f,1.5f);
  for(unsigned j=0;j<std::min(size_t(2),work.size());j++){
   auto index=work[j];auto&s=localShadows[index];auto&l=s.spec;V3 direction=normalized(l.direction);
   s.matrix=perspective(l.outerCone*2,1,.05f,l.radius)*lookAt(l.position,l.position+direction);
   int edge=shadowSize/2,x=int(index%2)*edge,y=shadowSize+int(index/2)*edge;
-  gl.Scissor(x,y,edge,edge);gl.Viewport(x,y,edge,edge);gl.Clear(0x100);lightVP=s.matrix;
+  gl.Scissor(x,y,edge,edge);gl.Viewport(x,y,edge,edge);gl.Clear(0x100);lightVP=s.matrix;localShadowDrawLight=l.shadowId;
   drawCommands(shadowProgram,lightVP,true);if(terrainRequested)drawTerrain(true);drawScatter(true);
   if(s.firstReadyFrame==0)s.firstReadyFrame=frameIndex;
   s.ready=true;s.lastFrame=frameIndex;s.sceneStamp=stamps[index];stats.localShadowUpdates++;
  }
- gl.Disable(0x0C11);gl.Disable(0x8037);lightVP=savedVP;countDraws=savedCount;localShadowPass=false;
+ gl.Disable(0x0C11);gl.Disable(0x8037);lightVP=savedVP;countDraws=savedCount;localShadowDrawLight=0;
  for(auto &s:localShadows)if(s.light>=0&&s.ready)stats.localShadowMaps++;
 }
 }

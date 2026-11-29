@@ -1,4 +1,5 @@
 #pragma once
+#include <iosfwd>
 #include "math.hpp"
 #include "optics.hpp"
 #include "platform.hpp"
@@ -10,7 +11,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.39";
+inline constexpr const char *Version = "0.5.40";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -84,6 +85,8 @@ struct Draw {
     uint64_t objectId = 0;
     std::optional<Mat4> modelMatrix;
     bool captureInReflections = true;
+    // Restrict this draw's shadow to one local light's persistent ID.
+    uint64_t shadowLightId = 0;
 };
 enum class Primitive { Box, Rock, Cylinder };
 struct Camera {
@@ -168,6 +171,8 @@ struct Light {
     float shadowStrength = 1;
     // Vector from the center to one end of an elongated emitter, in world metres.
     V3 sourceSpan{};
+    // Maximum world-space reach of screen-space contact occlusion. Zero makes a fill light.
+    float contactShadowReach = 5.f;
 };
 // Helpers accept luminous flux in lumens; returned intensity is candela.
 Light pointLightLumens(V3 position,float lumens,float rangeMetres,Color color={});
@@ -331,6 +336,7 @@ class Renderer {
     void text(float x, float y, std::string_view, float scale = 2, Color color = {.86f, .91f, .93f, 1});
     // UI uses a stable 1280x720 logical canvas and is drawn after all effects.
     void end();
+    void screenshot(std::ostream &ppm);
     void screenshot(const std::string &ppmPath);
     void screenshot(const std::filesystem::path &ppmPath);
     void screenshot(const char *ppmPath) { screenshot(std::string(ppmPath)); }

@@ -201,7 +201,8 @@ uniform int contactShadows,directSamples,stochasticFrame;
 uniform mat4 localShadowMatrices[4];uniform int localShadowLights[4];uniform vec4 localShadowRanges[4];
 uniform float localShadowBlend[4];
 float localDepth(float d,vec4 range){return range.x*range.y/max(range.y-d*(range.y-range.x),.0001);}
-float mappedLocalVisibility(int index,vec3 p,vec3 n){
+float mappedLocalVisibility(int index,vec3 p,vec3 n,out bool hasMap){
+ hasMap=false;
  for(int j=0;j<4;j++){if(localShadowLights[j]!=index)continue;
   vec4 range=localShadowRanges[j],unbiased=localShadowMatrices[j]*vec4(p,1);
   vec2 size=vec2(textureSize(shadowMap,0));
@@ -209,6 +210,7 @@ float mappedLocalVisibility(int index,vec3 p,vec3 n){
   vec4 clip=localShadowMatrices[j]*vec4(p+n*clamp(texel*.42,.002,.018),1);
   vec3 uv=clip.xyz/clip.w*.5+.5;
   if(clip.w<=0.||any(lessThan(uv,vec3(.001)))||any(greaterThan(uv,vec3(.999))))return 1.;
+  hasMap=true;
   vec2 extent=vec2(.5,.25),tile=vec2(float(j%2)*.5,.5+float(j/2)*.25),center=tile+uv.xy*extent;
   float reference=uv.z-max(.002,texel*.14)*range.x/max(clip.w*clip.w,.01),radius=.9;
   if(shadowQuality>=3){float sum=0.,count=0.;for(int k=0;k<4;k++){
@@ -258,9 +260,12 @@ vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
  emitterSpecular=safeNormal(source+towardRay*min(1.,d.w/max(length(towardRay),.0001)),delta/dist);
  float visibility=1.;
  if(receiveShadow!=0 && shadowQuality!=0){
-  visibility=mappedLocalVisibility(index,P,geometricNormal);
-  if(visibility>.08 && dot(geometricNormal,delta)>0.)
-   visibility=min(visibility,contactVisibility(geometricNormal,delta/dist,min(dist,5.),shadowQuality>=3?12:7));
+  bool mapped;
+  visibility=mappedLocalVisibility(index,P,geometricNormal,mapped);
+  // The map owns the projected shadow. Contact tracing only fills the immediate gap.
+  float reach=min(texelFetch(lightData,record+4).w,mapped?.36:5.);
+  if(reach>=.08 && visibility>.08 && dot(geometricNormal,delta)>0.)
+   visibility=min(visibility,contactVisibility(geometricNormal,delta/dist,min(dist,reach),shadowQuality>=3?12:7));
  }
  return layeredBrdf(base,n,v,delta/dist,r,metal)*b.rgb*b.w*attenuation*visibility;
 }

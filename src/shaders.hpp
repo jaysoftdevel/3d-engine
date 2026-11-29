@@ -152,7 +152,7 @@ if(sunIntensity!=0.){
  if(dot(n,l)>0.){
   float visibility=shadow(geometricNormal);
   if(receiveShadow!=0 && shadowQuality==2 && visibility>.98 && linearDepths.y<16. && dot(geometricNormal,l)>.19)
-   visibility=mix(contactVisibility(geometricNormal,l,.48,5),visibility,smoothstep(7.,16.,linearDepths.y));
+   visibility=mix(contactVisibility(geometricNormal,l,.20,5),visibility,smoothstep(7.,16.,linearDepths.y));
   lit+=layeredBrdf(base,n,v,l,r,metal)*sunColor*sunIntensity*visibility;
  }
 }
