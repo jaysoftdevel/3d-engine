@@ -15,7 +15,7 @@ from build_report import BuildReport, run_stage
 from sign_windows import signing_settings
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 IS_WINDOWS = os.name == 'nt'
-RELEASE = '0.5.52'
+RELEASE = '0.5.53'
 GENERATORS = {18: 'Visual Studio 18 2026', 17: 'Visual Studio 17 2022'}
 
 def visual_studios():

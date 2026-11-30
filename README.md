@@ -1,8 +1,10 @@
-# JSD Game Engine 0.5.52
+# JSD Game Engine 0.5.53
 
 An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
 
 **No compiled executables, libraries, object files, Gradle wrapper JARs or build caches are distributed.** All engine, SDL2 and Jolt code is built locally; cgltf/stb/SMAA source is compiled as part of the engine. Images, meshes and audio are runtime input data.
+
+Windows builds stage the source-built SDL DLL beside the engine DLL and tests for the selected configuration. Incremental builds also restore a missing runtime DLL. The Windows OpenGL loader checks invalid function addresses before trying the driver DLL's exported functions.
 
 Use `Renderer::createMeshPreviews()` between frames to render up to four groups of resident meshes into a two-column UI atlas. The renderer fits one camera to the mesh bounds so variants can be compared at the same scale. It renders directly to a texture using studio lighting and the supplied material maps. Render tiles with `imageRegion()` and release the atlas with `destroyTexture()` when it is no longer needed.
 

@@ -73,15 +73,17 @@ def verify(package, baselines, jobs, directx):
             run_batch(engine / 'build.bat', *options, env=env)
             run_batch(game / 'test.bat', engine, *options, env=env)
             require_x64_pe(engine_out / 'bin' / configuration / 'jsd-game-engine.dll')
-            require_x64_pe(game_out / configuration / 'apex-relay.exe')
-            require_x64_pe(game_out / configuration / 'relay-tests.exe')
-            runtimes = list((game_out / configuration).glob('SDL2*.dll'))
-            require(len(runtimes) == 1, f'Missing or ambiguous SDL runtime for {configuration}')
-            require_x64_pe(runtimes[0])
+            output = game_out / configuration
+            for program in ('apex-relay.exe', 'relay-tests.exe', 'relay-audio-tests.exe'):
+                require_x64_pe(output / program)
+            runtime = (output / 'apex-relay-runtime.txt').read_text(encoding='utf-8').strip()
+            require_x64_pe(output / runtime)
+            require_x64_pe(engine_out / 'bin' / configuration / runtime)
             mode = '--' + configuration.lower()
             run_batch(game / 'run.bat', mode, '--version', env=env)
+            run_batch(game / 'run.bat', mode, '--verify-renderer', env=env)
             if directx:
-                run_batch(game / 'run.bat', mode, '--directx', directx, '--backend-info', env=env)
+                run_batch(game / 'run.bat', mode, '--directx', directx, '--verify-renderer', env=env)
 
         launchers = []
         for pid, root in targets.items():

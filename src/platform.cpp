@@ -226,7 +226,7 @@ void Platform::captureMouse(bool capture) {
     }
 }
 void Platform::dimensions() {
-    if (!offscreen)
+    if (window)
         SDL_GL_GetDrawableSize(window, &width, &height);
 }
 bool Platform::setFullscreen(bool enabled) {

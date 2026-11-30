@@ -11,7 +11,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.52";
+inline constexpr const char *Version = "0.5.53";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;

@@ -3,7 +3,7 @@
   "schema": 1,
   "project_id": "jsd.engine",
   "cmake_project": "JSDGameEngine",
-  "version": "0.5.52",
+  "version": "0.5.53",
   "api_version": 1,
   "kind": "source"
 }

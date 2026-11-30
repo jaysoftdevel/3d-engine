@@ -234,10 +234,13 @@ int WIN_GL_LoadLibrary(_THIS, const char *path)
 void *WIN_GL_GetProcAddress(_THIS, const char *proc)
 {
     void *func;
+    UINT_PTR address;
 
     /* This is to pick up extensions */
     func = _this->gl_data->wglGetProcAddress(proc);
-    if (!func) {
+    address = (UINT_PTR)func;
+    /* Some WGL implementations return small integers or -1 when a function is unavailable. */
+    if (address <= 3 || address == (UINT_PTR)-1) {
         /* This is probably a normal GL function */
         func = GetProcAddress(_this->gl_config.dll_handle, proc);
     }
