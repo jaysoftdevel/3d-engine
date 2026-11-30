@@ -72,6 +72,12 @@ int main(){
     const auto camera=world.sweepSphere({0,2,3.13f},{8,2,3.13f},.24f,{controlled});
     check(camera&&camera->body==obstacle&&camera->fraction>.33f&&camera->fraction<.37f&&camera->normal.z>.25f,
         "camera sphere catches the corner with a stable fraction and contact normal");
+    BodySettings passing=actor;passing.position={1.4f,2,0};auto movingCar=world.box(passing);
+    const auto liveCamera=world.sweepSphere({0,2,0},{8,2,0},.15f,{controlled});
+    const auto filmCamera=world.sweepSphere({0,2,0},{8,2,0},.15f,{.ignore=controlled,.staticOnly=true});
+    check(liveCamera&&liveCamera->body==movingCar&&filmCamera&&filmCamera->body==obstacle,
+        "static camera queries skip passing vehicles and keep scenery occlusion");
+    world.remove(movingCar);
     BodySettings sensor=wall;sensor.sensor=true;sensor.position={1,2,0};auto trigger=world.box(sensor);
     move=world.moveKinematic(controlled,{2,2,0},{},.1f);world.step(.1f);check(!move.blocked,"sensors do not block controlled motion");
     ray=world.rayCast({0,2,0},{2,2,0},{controlled,true});check(ray&&ray->body==trigger,"queries optionally include sensors");world.remove(trigger);

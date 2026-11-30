@@ -55,6 +55,13 @@ struct Filter:JPH::BodyFilter{
     bool ShouldCollide(const JPH::BodyID &id)const override{return id.GetIndexAndSequenceNumber()!=self.value&&id.GetIndexAndSequenceNumber()!=other.value;}
     bool ShouldCollideLocked(const JPH::Body &b)const override{return sensors||!b.IsSensor();}
 };
+struct QueryLayers final : JPH::BroadPhaseLayerFilter {
+    explicit QueryLayers(bool staticGeometryOnly):staticOnly(staticGeometryOnly) {}
+    bool ShouldCollide(JPH::BroadPhaseLayer layer) const override {
+        return !staticOnly || layer.GetValue()==0;
+    }
+    bool staticOnly;
+};
 struct SweepCollector:JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector>{
     JPH::Vec3 displacement;
     explicit SweepCollector(JPH::Vec3 d):displacement(d){}
@@ -175,7 +182,7 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
     std::optional<RayHit> castShape(const JPH::RShapeCast &cast,Body self,QueryFilter filter,float inflation=0)const{
         JPH::ShapeCastSettings settings;settings.mReturnDeepestPoint=true;settings.mExtraConvexRadius=inflation;
         SweepCollector collector(cast.mDirection);Filter bodyFilter(self,filter);
-        system.GetNarrowPhaseQuery().CastShape(cast,settings,JPH::RVec3::sZero(),collector,{},{},bodyFilter);
+        system.GetNarrowPhaseQuery().CastShape(cast,settings,JPH::RVec3::sZero(),collector,QueryLayers(filter.staticOnly),{},bodyFilter);
         if(!collector.HadHit())return {};
         auto &h=collector.mHit;
         return RayHit{{h.mBodyID2.GetIndexAndSequenceNumber()},std::clamp(h.mFraction,0.f,1.f),
@@ -303,7 +310,7 @@ MovementResult PhysicsWorld::moveKinematic(Body b,V3 target,Quat rotation,float 
 std::optional<RayHit> PhysicsWorld::rayCast(V3 from,V3 to,QueryFilter filter)const{
     vectorCheck(from);vectorCheck(to);if(rf::distance(from,to)<1e-8f)return {};
     JPH::RRayCast ray(JPH::RVec3(from.x,from.y,from.z),vec(to-from));JPH::RayCastResult hit;Filter bodyFilter({},filter);
-    if(!impl->system.GetNarrowPhaseQuery().CastRay(ray,hit,{},{},bodyFilter))return {};
+    if(!impl->system.GetNarrowPhaseQuery().CastRay(ray,hit,QueryLayers(filter.staticOnly),{},bodyFilter))return {};
     auto p=ray.GetPointOnRay(hit.mFraction);auto shape=impl->system.GetBodyInterface().GetTransformedShape(hit.mBodyID);
     return RayHit{{hit.mBodyID.GetIndexAndSequenceNumber()},hit.mFraction,from+(to-from)*hit.mFraction,vec(shape.GetWorldSpaceSurfaceNormal(hit.mSubShapeID2,p))};
 }

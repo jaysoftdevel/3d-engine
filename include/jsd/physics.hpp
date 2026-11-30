@@ -30,7 +30,11 @@ struct ContactMotion {
     V3 position;
     float normalImpulseNs{}, slidingSpeedMps{};
 };
-struct QueryFilter { Body ignore{}; bool includeSensors=false; };
+struct QueryFilter {
+    Body ignore{};
+    bool includeSensors=false;
+    bool staticOnly=false; // Exclude movable bodies before running the shape or ray query.
+};
 struct MoveOptions { bool block=true; float skinMetres=.002f; Body ignore{}; };
 struct MovementResult {
     V3 requestedPosition, acceptedPosition, normal; Quat acceptedRotation;
