@@ -9,6 +9,7 @@
 #include "processing_tests.hpp"
 #include "vehicle_tests.hpp"
 #include "optics_tests.hpp"
+#include "virtual_texture_tests.hpp"
 #include "../src/shader_pack.hpp"
 #include <frontier/detail/sample_budget.hpp>
 #include <frontier/frontier.hpp>
@@ -113,6 +114,47 @@ int main(int argc, char **argv) {
         if (argc > 1 && std::string(argv[1]) == "--graphics") {
             Platform platform(true, 640, 360);
             {
+                const auto render = [](Renderer& active) {
+                    const std::array<Vertex,3> triangle{{
+                        {{-.7f,-.7f,0},{0,0,-1}},{{0,.7f,0},{0,0,-1}},{{.7f,-.7f,0},{0,0,-1}}
+                    }};
+                    const auto mesh = active.createMesh(triangle);
+                    active.begin({{0,0,-6},{0,0,1},50,.05f,std::nullopt});
+                    Material red, blue;
+                    red.albedo = {.8f,.1f,.1f,1};
+                    blue.albedo = {.1f,.2f,.8f,1};
+                    active.primitive(Primitive::Box,{{-1.4f,0,3},{1,1,1},0},red);
+                    active.primitive(Primitive::Box,{{1.4f,0,3},{1,1,1},0},blue);
+                    active.submit({mesh,{{0,0,3},{1,1,1},0},red});
+                    active.end();
+                    active.check();
+                    std::ostringstream frame;
+                    active.screenshot(frame);
+                    return frame.str();
+                };
+                auto settings = GraphicsSettings::minimal();
+                Renderer streaming(platform,settings);
+                if (streaming.capabilities().instanceStreaming) {
+                    const auto image = render(streaming);
+                    const auto stats = streaming.statistics();
+                    test(stats.instanceUploads >= 2 && stats.instanceBufferAllocations == 1 &&
+                         stats.instanceUploadBytes > 0,"instance draws share one frame allocation");
+                    Context legacy{
+                        [&](const char* name) -> void* {
+                            if (std::string_view(name).ends_with("BaseInstance"))
+                                return nullptr;
+                            return platform.resolve(name);
+                        },
+                        [&]{return std::pair{platform.width,platform.height};},true,{}
+                    };
+                    Renderer classic(std::move(legacy),settings);
+                    test(!classic.capabilities().instanceStreaming && render(classic) == image,
+                         "indexed and non-indexed instance slices preserve legacy rendering");
+                    test(classic.statistics().instanceBufferAllocations == stats.instanceUploads,
+                         "legacy driver allocates storage for each draw");
+                }
+            }
+            {
                 const auto dir=std::filesystem::temp_directory_path()/
                     ("jsd-warmup-"+std::to_string(jsdTestProcessId()));
                 std::filesystem::remove_all(dir);
@@ -166,6 +208,7 @@ int main(int argc, char **argv) {
                 std::filesystem::remove_all(dir);
             }
             Renderer renderer(platform, GraphicsSettings::legacy());
+            virtualTextureGraphicsTests(renderer,test);
             lightingGraphicsTests(renderer,test);
             antiAliasingGraphicsTests(renderer,test);
             proceduralSurfaceTests(renderer,test);

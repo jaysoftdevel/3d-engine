@@ -1,8 +1,18 @@
-# JSD Game Engine 0.5.42
+# JSD Game Engine 0.5.47
 
 An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
 
 **No compiled executables, libraries, object files, Gradle wrapper JARs or build caches are distributed.** All engine, SDL2 and Jolt code is built locally; cgltf/stb/SMAA source is compiled as part of the engine. Images, meshes and audio are runtime input data.
+
+Version 0.5.47 adds a Windows platform option for a Mesa OpenGL driver backed by Direct3D 12. Indexed and non-indexed mesh draws share instance buffer storage on drivers that support base-instance draws. Render profiles can track instance uploads and buffer allocations. Combined Apex Relay updates include a native Windows build and rollback verifier.
+
+Version 0.5.46 adds authored mip chains and optional sparse virtual textures for opaque PBR materials. On desktop OpenGL 4.2 or newer, visible fragments report page demand to a small feedback image. The engine takes asynchronous readbacks, uploads up to six pages per frame, and uses a bounded physical cache with resident coarse mips. Page gutters respect repeating material coordinates. The same material pass supports world-space triplanar mapping and mesh UVs. Applications can supply ordinary maps for OpenGL 3.3 and the minimal renderer. Driving warmup prepares the virtual material shader and the lens now uses depth-aware sampling and optical-distance autofocus.
+
+Version 0.5.45 adds `Draw::tireContact` for hub-centred wheel meshes. The radius and compression are measured in metres. The vertex shader flattens the loaded shoulder while the upper tread and sidewalls keep their shape. This uses the existing GPU instance buffer and shares its deformation with the color, depth, shadow, and motion-vector passes.
+
+Version 0.5.44 adds an opaque material control for indirect specular. Dry surfaces can suppress environment, probe, and traced reflections while retaining the direct-light response. The reflection pass skips tracing when the weight is zero. The geometry buffer carries the weight in the existing surface channel. Local lights can also set their fog scattering weight independently of their direct illumination.
+
+Version 0.5.43 adds optional water displacement in the mesh vertex shaders. Swells and shallow ripples use world-space phase and analytic normals. The depth pass and motion vectors use the same displacement as the color pass.
 
 Version 0.5.42 separates opaque direct lighting from the ambient resolve. The renderer evaluates diffuse lighting once, traces one screen-space reflection intersection for both material lobes, and uses mapped or contact shadows according to each receiver. The optional world-space reflection fallback traces static oriented boxes on the GPU. Texture streaming uploads large mips in bounded slices and publishes complete mips. Driver-specific shader binaries are compressed when the saved size warrants it.
 

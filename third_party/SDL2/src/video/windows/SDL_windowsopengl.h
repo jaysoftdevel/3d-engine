@@ -85,7 +85,7 @@ struct SDL_GLDriverData
     BOOL (WINAPI *wglGetPixelFormatAttribivARB)(HDC hdc, int iPixelFormat, int iLayerPlane, UINT nAttributes, const int *piAttributes, int *piValues);
     BOOL (WINAPI *wglSwapIntervalEXT)(int interval);
     int (WINAPI *wglGetSwapIntervalEXT)(void);
-#if defined(__XBOXONE__) || defined(__XBOXSERIES__)
+    /* JSD modification: explicitly loaded desktop drivers can own these entry points. */
     BOOL (WINAPI *wglSwapBuffers)(HDC hdc);
     int (WINAPI *wglDescribePixelFormat)(HDC hdc,
                                          int iPixelFormat,
@@ -97,7 +97,6 @@ struct SDL_GLDriverData
                                      int format,
                                      const PIXELFORMATDESCRIPTOR *ppfd);
     int (WINAPI *wglGetPixelFormat)(HDC hdc);
-#endif
     /* *INDENT-ON* */ /* clang-format on */
 };
 

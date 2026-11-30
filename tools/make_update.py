@@ -2,30 +2,27 @@
 """Create a guarded update directory from explicit baseline/target source trees."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
-from project_guard import GuardError, digest, require, source, version, version_marker
+from project_guard import (GuardError, digest, require, source, source_files,
+    validate_windows_paths, version, version_marker)
 from apply_update import manifest
 
 
-def source_files(root):
-    excluded = {'build', 'bin', 'lib', 'lib64', 'share', 'prebuild', 'prebuilds', 'prebuilt', 'prebuilts'}
-    result = {}
-    for path in root.rglob('*'):
-        rel = path.relative_to(root)
-        if rel.parts[0] in excluded or rel.parts[0].startswith('build-') or any(p == '.git' or p.startswith('.jsd-') or p == '__pycache__' for p in rel.parts) or rel.parts[:2] in (('include', 'Jolt'), ('include', 'SDL2')):
-            continue
-        require(not path.is_symlink(), f'Symlink in source: {path}')
-        if path.is_file():
-            result[rel.as_posix()] = path
-    return result
+def payload_mode(path, rel, normalize_script):
+    shell_script = path.suffix == '.sh' and not rel.startswith('third_party/')
+    # Group/other write privileges depend on the checkout umask rather than the payload.
+    mode = 0o644 if os.name == 'nt' else path.stat().st_mode & 0o755
+    return 0o755 if shell_script and (normalize_script or os.name == 'nt') else mode
 
 
 def component(base, target, pid, destination):
     old, new = source(base, pid), source(target, pid)
     require(version(old['version']) < version(new['version']), 'Target must have a newer version than baseline')
     before, after = source_files(base), source_files(target)
+    validate_windows_paths(after)
     require(not (set(before) - set(after)), 'Source deletions require a new manifest schema; refusing incomplete update')
     files = []
     anchors = ['CMakeLists.txt', version_marker(pid)]
@@ -36,11 +33,11 @@ def component(base, target, pid, destination):
     for rel, path in sorted(after.items()):
         sha = digest(path)
         previous = digest(before[rel]) if rel in before else None
-        mode = 0o755 if path.suffix == ".sh" and not rel.startswith("third_party/") else path.stat().st_mode & 0o777
-        previous_mode = before[rel].stat().st_mode & 0o777 if rel in before else None
+        mode = payload_mode(path, rel, normalize_script=True)
+        previous_mode = payload_mode(before[rel], rel, normalize_script=False) if rel in before else None
         if sha == previous and mode == previous_mode and not (pid == 'apex.relay' and rel == 'CMakeLists.txt'):
             continue
-        require(path.stat().st_mode & 0o777 in (0o644, 0o755), f'Unsupported file mode: {path}')
+        require(mode in (0o644, 0o755), f'Unsupported file mode: {path}')
         output = destination / 'files' / pid / rel
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, output)
@@ -73,16 +70,21 @@ def main():
     args.output.mkdir(parents=True)
     try:
         data = {'format': 'jsd-update', 'schema': 2, 'package_id': args.name, 'components': [component(b, t, p, args.output) for b, t, p in pairs]}
-        (args.output / 'manifest.json').write_text(json.dumps(data, indent=2) + '\n')
-        for name in ('apply_update.py', 'project_guard.py'):
+        (args.output / 'manifest.json').write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
+        for name in ('apply_update.py', 'project_guard.py', 'restore_update.py'):
             shutil.copy2(Path(__file__).parent / name, args.output / name)
         launcher = args.output / 'apply.sh'
-        launcher.write_text('#!/usr/bin/env bash\nset -euo pipefail\npackage_root=$(cd -- "$(dirname -- "$0")" && pwd -P)\nexec python3 -B "$package_root/apply_update.py" --package "$package_root" "$@"\n')
+        launcher.write_bytes(b'#!/usr/bin/env bash\nset -euo pipefail\npackage_root=$(cd -- "$(dirname -- "$0")" && pwd -P)\nexec python3 -B "$package_root/apply_update.py" --package "$package_root" "$@"\n')
         launcher.chmod(0o755)
         shutil.copy2(Path(__file__).with_name('launch-python.bat'), args.output/'launch-python.bat')
         (args.output/'apply.bat').write_bytes(
             b'@echo off\r\nsetlocal DisableDelayedExpansion\r\n'
             b'"%~dp0launch-python.bat" "%~dp0apply_update.py" --package "%~dp0." %*\r\n')
+        if any(pid == 'apex.relay' for _, _, pid in pairs):
+            shutil.copy2(Path(__file__).with_name('verify_windows_update.py'), args.output / 'verify_windows_update.py')
+            (args.output/'verify-windows.bat').write_bytes(
+                b'@echo off\r\nsetlocal DisableDelayedExpansion\r\n'
+                b'"%~dp0launch-python.bat" "%~dp0verify_windows_update.py" %*\r\n')
         manifest(args.output)
     except BaseException:
         shutil.rmtree(args.output)

@@ -11,7 +11,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.42";
+inline constexpr const char *Version = "0.5.47";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -20,6 +20,11 @@ struct TextureId {
     unsigned value = 0;
     bool operator==(const TextureId &) const = default;
 };
+struct VirtualTextureId {
+    unsigned value = 0;
+    bool operator==(const VirtualTextureId &) const = default;
+};
+using PreparedMipChain = std::vector<std::vector<unsigned char>>;
 struct ImageRegion { float u0=0.f,v0=0.f,u1=1.f,v1=1.f; };
 struct EnvironmentId {
     unsigned value = 0;
@@ -38,6 +43,7 @@ struct Transform {
 enum class TextureProjection { UV, Triplanar };
 enum class AlphaMode { Opaque, Mask, Blend, Additive };
 enum class SurfaceKind { Textured, Rock, Soil, Concrete, PaintedMetal, BareMetal, Rubber, Regolith, HullPanels, InteriorPanels, RobotArmor, DeckPlating, FabricWeave, Console, PressureDoor, SolarShield, PhotovoltaicCells, CorridorDeck };
+enum class WaterMotion { Still, Swell, Ripple };
 struct MaterialDetail {
     // Independent of the base texture scale. Zero disables the detail layer.
     // Coordinates follow surfaceWorld and surfaceUV, including object-space detail on moving meshes.
@@ -75,9 +81,19 @@ struct Material {
     float glassIOR = 0;
     // Additional normal-incidence reflectance of a coated pane. Zero retains the dielectric value.
     float glassReflectance = 0;
+    // World-space displacement for horizontal water meshes. Strength scales built-in wave height.
+    WaterMotion waterMotion = WaterMotion::Still;
+    float waveStrength = 0;
+    // Indirect specular weight for opaque surfaces. Direct lights keep their BRDF.
+    float indirectSpecular = 1;
+    // Optional sparse, repeating opaque material. Ordinary maps can provide a coarse fallback.
+    VirtualTextureId virtualTexture{};
 };
 // Screen-width, depth-tested engineering guides, composited after temporal AA.
 struct LineSegment { V3 a{},b{}; Color color{}; float width=1; };
+// A round tire mesh is centered on its hub and rotates around local X.
+// Radius and compression are world-space metres. Zero compression is rigid.
+struct TireContact { float radius{}, compression{}; };
 struct Draw {
     MeshId mesh;
     Transform transform;
@@ -87,6 +103,7 @@ struct Draw {
     bool captureInReflections = true;
     // Restrict this draw's shadow to one local light's persistent ID.
     uint64_t shadowLightId = 0;
+    TireContact tireContact{};
 };
 enum class Primitive { Box, Rock, Cylinder };
 struct Camera {
@@ -181,6 +198,8 @@ struct Light {
     V3 sourceSpan{};
     // Maximum world-space reach of screen-space contact occlusion. Zero makes a fill light.
     float contactShadowReach = 5.f;
+    // Fraction of the light that contributes to volumetric fog.
+    float fogScattering = 1.f;
 };
 // Helpers accept luminous flux in lumens; returned intensity is candela.
 Light pointLightLumens(V3 position,float lumens,float rangeMetres,Color color={});
@@ -203,7 +222,7 @@ struct ShaderBuildProgress {
     bool caching{};
     unsigned planned{};
 };
-enum class ShaderWarmup { All, Configured };
+enum class ShaderWarmup { All, Configured, Driving };
 struct RendererStartup {
     bool cacheShaders=true;
     std::filesystem::path cacheDirectory;
@@ -246,6 +265,8 @@ struct Statistics {
     unsigned lineSegments=0,linePreparationWorkers=1;
     std::size_t lineUploadBytes=0;
     unsigned drawCalls = 0, triangles = 0, visibleTerrainTiles = 0, residentTerrainTiles = 0;
+    unsigned instanceBufferAllocations = 0, instanceUploads = 0;
+    std::size_t instanceUploadBytes = 0;
     unsigned pendingTerrainJobs = 0, terrainWorkers = 0, postPasses = 0, textureBytes = 0;
     unsigned shadowResolution = 0, msaaSamples = 1, terrainSubdivisions = 1;
     bool hardwareTessellation = false;
@@ -266,6 +287,8 @@ struct Statistics {
     unsigned localShadowMaps = 0, localShadowUpdates = 0;
     std::size_t streamedMeshBytes = 0, meshUploadBytes = 0, mipUploadBytes = 0, compressedTextureBytes = 0;
     unsigned streamedMeshes = 0, pendingStreamedMeshes = 0;
+    unsigned virtualPages = 0, virtualPageRequests = 0, virtualPageUploads = 0;
+    std::size_t virtualTextureBytes = 0;
     double reflectionMilliseconds = 0, indirectMilliseconds = 0, probeMilliseconds = 0;
     double geometryMilliseconds = 0, shadowMilliseconds = 0, baseLightingMilliseconds = 0, postMilliseconds = 0;
     unsigned gpuBudgetLevel = 0;
@@ -308,6 +331,14 @@ class Renderer {
     // A larger coarse edge keeps atlas tiles legible before higher mips arrive.
     TextureId stageTexture(int width,int height,std::span<const unsigned char> rgba,bool srgb=true,bool compress=true,
                            int coarseEdge=32);
+    // Stage an authored RGBA8 mip chain from full size through 1x1.
+    // Each level halves the previous dimensions, rounding down with a minimum of one texel.
+    TextureId stageTextureMips(int width,int height,PreparedMipChain rgbaLevels,
+                               bool srgb=true,bool compress=true,int coarseEdge=32);
+    // Power-of-two maps in albedo (sRGB), normal (linear), and ORM/retention (linear) order.
+    // A zero handle means the context lacks GPU feedback support.
+    VirtualTextureId stageVirtualTexture(int edge,std::array<PreparedMipChain,3>&& maps);
+    void destroyVirtualTexture(VirtualTextureId);
     void requestTexture(TextureId texture,int edgePixels,float distanceMetres=0);
     void destroyTexture(TextureId);
     std::pair<int, int> textureDimensions(TextureId) const;

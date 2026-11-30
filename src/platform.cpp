@@ -1,7 +1,9 @@
 #include "jsd/filesystem.hpp"
 #include "frontier/platform.hpp"
 #include "gl.hpp"
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
 #endif
 #include <filesystem>
@@ -22,6 +24,12 @@ void GL::load(const std::function<void *(const char *)> &resolve) {
     GetProgramBinary = reinterpret_cast<decltype(GetProgramBinary)>(resolve("glGetProgramBinary"));
     ProgramBinary = reinterpret_cast<decltype(ProgramBinary)>(resolve("glProgramBinary"));
     PatchParameteri = reinterpret_cast<decltype(PatchParameteri)>(resolve("glPatchParameteri"));
+    BindImageTexture = reinterpret_cast<decltype(BindImageTexture)>(resolve("glBindImageTexture"));
+    ImageMemoryBarrier = reinterpret_cast<decltype(ImageMemoryBarrier)>(resolve("glMemoryBarrier"));
+    DrawArraysInstancedBaseInstance =
+        reinterpret_cast<decltype(DrawArraysInstancedBaseInstance)>(resolve("glDrawArraysInstancedBaseInstance"));
+    DrawElementsInstancedBaseInstance =
+        reinterpret_cast<decltype(DrawElementsInstancedBaseInstance)>(resolve("glDrawElementsInstancedBaseInstance"));
 }
 } // namespace vl
 namespace rf {
@@ -42,7 +50,18 @@ std::filesystem::path executableDirectory() {
     SDL_free(base);
     return result;
 }
-Platform::Platform(bool headless, int w, int h, bool fullscreen, const std::string& title) : offscreen(headless), width(w), height(h) {
+Platform::Platform(bool headless, int w, int h, bool fullscreen, const std::string& title,
+                   const std::filesystem::path& direct3d12Driver) : offscreen(headless), width(w), height(h) {
+    std::filesystem::path library;
+    if (!direct3d12Driver.empty()) {
+#ifdef _WIN32
+        library = std::filesystem::absolute(direct3d12Driver);
+        if (!std::filesystem::is_regular_file(library))
+            throw std::runtime_error("Direct3D 12 requires the path to Mesa's x64 opengl32.dll");
+#else
+        throw std::runtime_error("The Direct3D 12 driver option is available on Windows");
+#endif
+    }
     if (!headless
 #ifdef _WIN32
         || headless
@@ -51,26 +70,57 @@ Platform::Platform(bool headless, int w, int h, bool fullscreen, const std::stri
         SDL_SetMainReady();
         if (SDL_Init(vl::sdl::video) < 0)
             throw std::runtime_error(SDL_GetError());
-        SDL_GL_SetAttribute(5, 1);
-        SDL_GL_SetAttribute(6, 24);
-        SDL_GL_SetAttribute(17, 3);
-        SDL_GL_SetAttribute(18, 3);
-        SDL_GL_SetAttribute(21, 1);
-        window = SDL_CreateWindow(title.c_str(), vl::sdl::centered, vl::sdl::centered, w, h,
-                                  vl::sdl::openGL | vl::sdl::highDPI |
-                                  (headless ? vl::sdl::hidden : fullscreen ? vl::sdl::fullscreen : vl::sdl::resizable));
-        if (!window) {
-            SDL_Quit();
-            throw std::runtime_error(SDL_GetError());
+        try {
+#ifdef _WIN32
+            if (!library.empty()) {
+                if (!SetEnvironmentVariableW(L"GALLIUM_DRIVER", L"d3d12"))
+                    throw std::runtime_error("Could not select Mesa's Direct3D 12 driver");
+                const auto utf8 = library.u8string();
+                // Resolve the bundled Mesa dependencies from the selected library's directory.
+                const HMODULE preload = LoadLibraryExW(library.c_str(), nullptr,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                if (!preload)
+                    throw std::runtime_error("Could not load the selected Mesa DLL (Windows error " +
+                                             std::to_string(GetLastError()) + ")");
+                constexpr const char* useDriverWgl = "JSD_OPENGL_USE_DRIVER_WGL";
+                SDL_SetHint(useDriverWgl, "1");
+                explicitOpenGl = SDL_GL_LoadLibrary(reinterpret_cast<const char*>(utf8.c_str())) == 0;
+                SDL_ResetHint(useDriverWgl);
+                FreeLibrary(preload);
+                if (!explicitOpenGl)
+                    throw std::runtime_error(std::string("Could not initialize Mesa OpenGL: ") + SDL_GetError());
+            }
+#endif
+            SDL_GL_SetAttribute(5, 1);
+            SDL_GL_SetAttribute(6, 24);
+            SDL_GL_SetAttribute(17, 4);
+            SDL_GL_SetAttribute(18, 2);
+            SDL_GL_SetAttribute(21, 1);
+            window = SDL_CreateWindow(title.c_str(), vl::sdl::centered, vl::sdl::centered, w, h,
+                                      vl::sdl::openGL | vl::sdl::highDPI |
+                                      (headless ? vl::sdl::hidden : fullscreen ? vl::sdl::fullscreen : vl::sdl::resizable));
+            if (!window)
+                throw std::runtime_error(SDL_GetError());
+            SDL_SetWindowMinimumSize(window, 960, 540);
+            sdlContext = SDL_GL_CreateContext(window);
+            if (!sdlContext) {
+                SDL_GL_SetAttribute(17, 3);
+                SDL_GL_SetAttribute(18, 3);
+                sdlContext = SDL_GL_CreateContext(window);
+            }
+            if (!sdlContext)
+                throw std::runtime_error(std::string("OpenGL 3.3 required: ") + SDL_GetError());
+            if (explicitOpenGl) {
+                const auto driver = graphicsDriver();
+                if (!driver.isDirect3D12())
+                    throw std::runtime_error("The selected Mesa DLL reported '" + driver.renderer +
+                                             "' instead of Direct3D 12");
+            }
+            SDL_GL_SetSwapInterval(1);
+        } catch (...) {
+            closeWindow();
+            throw;
         }
-        SDL_SetWindowMinimumSize(window, 960, 540);
-        sdlContext = SDL_GL_CreateContext(window);
-        if (!sdlContext) {
-            SDL_DestroyWindow(window);
-            SDL_Quit();
-            throw std::runtime_error(std::string("OpenGL 3.3 required: ") + SDL_GetError());
-        }
-        SDL_GL_SetSwapInterval(1);
         return;
     }
 #ifndef _WIN32
@@ -98,15 +148,23 @@ Platform::Platform(bool headless, int w, int h, bool fullscreen, const std::stri
     int pb[] = {0x3057, w, 0x3056, h, 0x3038};
     surface = symbol<void *(*)(void *, void *, const int *)>(eglLib, "eglCreatePbufferSurface")(display,
                                                                                                 config, pb);
-    int ca[] = {0x3098, 3, 0x30FB, 3, 0x30FD, 1, 0x3038};
-    context = symbol<void *(*)(void *, void *, void *, const int *)>(eglLib, "eglCreateContext")(
-        display, config, nullptr, ca);
+    int ca[] = {0x3098, 4, 0x30FB, 2, 0x30FD, 1, 0x3038};
+    const auto createContext=symbol<void *(*)(void *,void *,void *,const int *)>(eglLib,"eglCreateContext");
+    context=createContext(display,config,nullptr,ca);
+    if (!context) {
+        ca[1]=3;
+        ca[3]=3;
+        context=createContext(display,config,nullptr,ca);
+    }
     if (!surface || !context ||
         !symbol<unsigned (*)(void *, void *, void *, void *)>(eglLib, "eglMakeCurrent")(display, surface,
                                                                                         surface, context))
         throw std::runtime_error("Cannot create OpenGL 3.3 offscreen context");
 #endif
 }
+Platform::Platform(bool headless, int w, int h, bool fullscreen, const std::string& title)
+    : Platform(headless, w, h, fullscreen, title, {}) {}
+
 Platform::~Platform() {
 #ifndef _WIN32
     if (eglLib) {
@@ -125,13 +183,26 @@ Platform::~Platform() {
             dlclose(glLib);
     } else
 #endif
-    {
-        if (sdlContext)
-            SDL_GL_DeleteContext(sdlContext);
-        if (window)
-            SDL_DestroyWindow(window);
-        SDL_Quit();
-    }
+        closeWindow();
+}
+void Platform::closeWindow() noexcept {
+    if (sdlContext)
+        SDL_GL_DeleteContext(sdlContext);
+    if (window)
+        SDL_DestroyWindow(window);
+    if (explicitOpenGl)
+        SDL_GL_UnloadLibrary();
+    SDL_Quit();
+}
+GraphicsDriver Platform::graphicsDriver() const {
+    const auto getString = reinterpret_cast<decltype(vl::GL::GetString)>(resolve("glGetString"));
+    if (!getString)
+        throw std::runtime_error("Could not query the graphics driver");
+    const auto renderer = getString(vl::GL_RENDERER);
+    const auto version = getString(vl::GL_VERSION);
+    if (!renderer || !version)
+        throw std::runtime_error("Could not identify the current graphics context");
+    return {reinterpret_cast<const char*>(renderer), reinterpret_cast<const char*>(version)};
 }
 void *Platform::resolve(const char *name) const {
 #ifdef _WIN32

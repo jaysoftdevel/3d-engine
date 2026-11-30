@@ -51,6 +51,15 @@ template<class Check> void opticsGraphicsTests(Check check,rf::gfx::Renderer &re
     double nearLight=centerRadiance(2),farLight=centerRadiance(4);
     std::cout<<"PHOTOMETRY "<<nearLight<<" "<<farLight<<" ratio "<<nearLight/farLight<<"\n";
     check(nearLight/farLight>3.6&&nearLight/farLight<4.4,"GPU photometric light follows inverse square irradiance");
+    auto sky=env;
+    sky.ambientIntensity=.8f;
+    const auto ambientFrame=[&](bool distantLight) {
+        renderer.begin(camera,sky);
+        renderer.submit(object);
+        if (distantLight) renderer.light(pointLightLumens({100.f,0,0},800,2));
+        return capture();
+    };
+    check(ambientFrame(false)==ambientFrame(true),"Adding a photometric light preserves the existing environment fill");
     CameraOptics lens;lens.focalLengthMetres=.024f/(2*std::tan(60*rf::pi/360));lens.fNumber=2;lens.shutterSeconds=1;lens.physicalExposure=true;camera.optics=lens;
     auto exposed=[&](float iso){camera.optics->iso=iso;renderer.begin(camera,env);Draw glow=object;glow.material.emissive={.1,.1,.1,1};renderer.submit(glow);return capture();};
     auto iso100=exposed(100),iso200=exposed(200);check(iso100!=iso200,"GPU physical camera exposure responds to ISO");
@@ -80,4 +89,47 @@ template<class Check> void opticsGraphicsTests(Check check,rf::gfx::Renderer &re
     check(longShutter!=reducedMotion,"Frame shutter scale changes motion blur pixels");
     check(pausedMotion==noMotion,"Zero frame shutter scale leaves an identical sharp image");
     renderer.destroyMesh(quad);
+
+    auto round=makeCylinder(64);
+    for (auto& vertex:round) {
+        vertex.p={vertex.p.y*.28f,-vertex.p.x*1.2f,vertex.p.z*1.2f};
+        vertex.n={vertex.n.y,-vertex.n.x,vertex.n.z};
+    }
+    const auto tire=renderer.createMesh(round);
+    const Camera wheelCamera{{3.4f,0,0},{-1,0,0},55.f};
+    env.deltaSeconds=0;
+    Draw wheel;
+    wheel.mesh=tire;
+    wheel.material.emissive={1.2f,.012f,.009f,1};
+    wheel.material.castShadow=false;
+    for (const bool compact:{true,false}) {
+        auto wheelSettings=compact?GraphicsSettings::minimal():GraphicsSettings::legacy();
+        wheelSettings.antiAliasing=AntiAliasing::Off;
+        wheelSettings.autoExposure=false;
+        wheelSettings.bloom=wheelSettings.depthOfField=wheelSettings.motionBlur=Quality::Off;
+        renderer.setSettings(wheelSettings);
+        renderer.resetHistory();
+        renderer.begin(wheelCamera,env);
+        wheel.tireContact={.6f,.12f};
+        wheel.transform.position.z=-.86f;
+        renderer.submit(wheel);
+        wheel.tireContact.compression=0.f;
+        wheel.transform.position.z=.86f;
+        renderer.submit(wheel);
+        const auto pixels=capture();
+        const auto& info=renderer.statistics();
+        const int width=int(info.outputWidth),height=int(info.outputHeight);
+        std::array<int,2> top{height,height},bottom{-1,-1};
+        for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+            const auto i=std::size_t(y*width+x)*3;
+            if (pixels[i]<80 || pixels[i]<pixels[i+1]+45 || pixels[i]<pixels[i+2]+45) continue;
+            const auto side=unsigned(x>=width/2);
+            top[side]=std::min(top[side],y);
+            bottom[side]=std::max(bottom[side],y);
+        }
+        check(bottom[0]>top[0] && bottom[1]>top[1] && std::abs(top[0]-top[1])<=2 &&
+            std::abs(bottom[0]-bottom[1])>=8,compact?"Compact tires flatten at the contact patch and keep the crown":
+            "Deferred tire instances match their depth pass and preserve individual compression");
+    }
+    renderer.destroyMesh(tire);
 }

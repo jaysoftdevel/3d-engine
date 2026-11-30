@@ -3,7 +3,6 @@
 #include "shaders.hpp"
 #include "fog_shader.hpp"
 #include <stdexcept>
-#include <numeric>
 namespace rf::gfx {
 using namespace vl;
 void Renderer::Impl::initializeAdvanced() {
@@ -11,25 +10,29 @@ void Renderer::Impl::initializeAdvanced() {
     const bool fog=settings().volumetricFog!=Quality::Off;
     const bool bloom=settings().bloom!=Quality::Off;
     const bool meter=settings().autoExposure || settings().localExposure>0.f;
-    schedule(focusProgram,settings().depthOfField!=Quality::Off && settings().autoFocus,shader::fullscreen, R"GLSL(#version 330 core
+    const bool driving=warmup==ShaderWarmup::Driving && !minimalFrame();
+    schedule(focusProgram,(settings().depthOfField!=Quality::Off && settings().autoFocus) || driving,
+        shader::fullscreen, R"GLSL(#version 330 core
 in vec2 texcoord;out vec4 outputColor;
 uniform sampler2D depthMap,previous;
 uniform vec2 pixel,depthTerms;
 uniform float farDistance,dt,speed;
 uniform int valid;
 void main(){
-    float values[9];int index=0;
+    float values[9];int count=0;
+    vec2 spacing=max(pixel*3.,vec2(.011,.016));
     for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
-        float d=texture(depthMap,vec2(.5)+vec2(x,y)*pixel*3.).r;
-        values[index++]=d>=.999999?farDistance:clamp(depthTerms.y/(d*2.-1.+depthTerms.x),.2,farDistance);
+        float d=texture(depthMap,vec2(.5)+vec2(x,y)*spacing).r;
+        if(d<.999999)values[count++]=clamp(depthTerms.y/(d*2.-1.+depthTerms.x),.2,farDistance);
     }
-    for(int i=1;i<9;i++)for(int j=i;j>0;j--)
+    for(int i=1;i<count;i++)for(int j=i;j>0;j--)
         if(values[j]<values[j-1]){float temp=values[j];values[j]=values[j-1];values[j-1]=temp;}
-    float target=values[4],old=texture(previous,vec2(.5)).r;
+    float target=count>=3?values[count/2]:farDistance;
+    float old=texture(previous,vec2(.5)).r;
     float focus=target;
     if(valid!=0){
-        float blend=1.-exp(-speed*dt);
-        focus=abs(target-old)<max(.01,old*.002)?old:mix(old,target,blend);
+        float blend=1.-exp(-speed*dt*1.15);
+        focus=abs(target-old)<max(.012,old*.0025)?old:1./mix(1./max(.2,old),1./target,blend);
     }
     outputColor=vec4(focus,0,0,1);
 })GLSL");
@@ -38,8 +41,8 @@ void main(){
     schedule(aerialProgram,true,shader::fullscreen,lighting::aerialFragment);
     schedule(motionProgram,settings().motionBlur!=Quality::Off,shader::fullscreen, advanced::motionBlur);
     schedule(taaProgram,temporal,shader::fullscreen, advanced::taa);
-    schedule(upscaleProgram,settings().antiAliasing!=AntiAliasing::FXAA &&
-        settings().antiAliasing!=AntiAliasing::SMAA,shader::fullscreen,advanced::upscale);
+    schedule(upscaleProgram,driving || (settings().antiAliasing!=AntiAliasing::FXAA &&
+        settings().antiAliasing!=AntiAliasing::SMAA),shader::fullscreen,advanced::upscale);
     schedule(bloomProgram,bloom,shader::fullscreen, advanced::bloom);
     schedule(bloomBlurProgram,bloom,shader::fullscreen, advanced::blur);
     schedule(exposureProgram,meter,shader::fullscreen, advanced::luminance);
@@ -202,15 +205,23 @@ unsigned Renderer::Impl::postAdvanced(unsigned source) {
             vec4("volumeEmission",j,v.emission.r,v.emission.g,v.emission.b,v.noiseScale);
             vec4("volumeVelocity",j,v.velocity.x,v.velocity.y,v.velocity.z,0);
         }
-        std::vector<size_t> order(lights.size());std::iota(order.begin(),order.end(),0);
-        std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){auto weight=[&](size_t j){auto&l=lights[j];return l.intensity*(l.color.r+l.color.g+l.color.b)/(1+dot(l.position-camera.position,l.position-camera.position));};return weight(a)>weight(b);});
+        std::vector<size_t> order;
+        order.reserve(lights.size());
+        for (size_t j=0;j<lights.size();++j)
+            if (lights[j].fogScattering>0.f) order.push_back(j);
+        const auto weight=[&](size_t j) {
+            const auto& l=lights[j];
+            const auto delta=l.position-camera.position;
+            return l.intensity*l.fogScattering*(l.color.r+l.color.g+l.color.b)/(1.f+dot(delta,delta));
+        };
+        std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return weight(a)>weight(b);});
         int count=std::min(size_t(12),order.size());integer(fogProgram,"lightCount",count);
         for(int j=0;j<4;j++)matrix(fogProgram,("localShadowMatrices["+std::to_string(j)+"]").c_str(),localShadows[j].matrix);
         for(int j=0;j<count;j++){auto&l=lights[order[j]];auto d=normalized(l.direction);
             int slot=-1;for(int k=0;k<4;k++)if(localShadows[k].ready&&localShadows[k].light==int(order[j]))slot=k;
             integer(fogProgram,("fogLightShadow["+std::to_string(j)+"]").c_str(),slot);
             vec4("fogLightPosition",j,l.position.x,l.position.y,l.position.z,l.radius);
-            vec4("fogLightColor",j,l.color.r,l.color.g,l.color.b,l.intensity);
+            vec4("fogLightColor",j,l.color.r,l.color.g,l.color.b,l.intensity*l.fogScattering);
             vec4("fogLightDirection",j,d.x,d.y,d.z,std::cos(l.outerCone));
             vec4("fogLightCone",j,std::cos(l.innerCone),float(l.type==LightType::Spot),float(l.falloff==LightFalloff::InverseSquare),l.sourceRadiusMetres);
         }
@@ -360,14 +371,14 @@ void Renderer::light(const Light &light) {
          {light.position.x, light.position.y, light.position.z, light.radius, light.intensity,
           light.direction.x, light.direction.y, light.direction.z, light.innerCone, light.outerCone,
           light.color.r, light.color.g, light.color.b, light.shadowStrength,
-          light.sourceSpan.x,light.sourceSpan.y,light.sourceSpan.z,light.contactShadowReach})
+          light.sourceSpan.x,light.sourceSpan.y,light.sourceSpan.z,light.contactShadowReach,light.fogScattering})
         if (!std::isfinite(f))
             throw std::invalid_argument("nonfinite light");
     if (light.radius <= 0 || light.intensity < 0 || !std::isfinite(light.sourceRadiusMetres) || light.sourceRadiusMetres <= 0 || light.innerCone < 0 ||
         light.outerCone <= light.innerCone || light.outerCone >= pi ||
         (light.falloff != LightFalloff::Legacy && light.falloff != LightFalloff::InverseSquare) ||
         light.color.r < 0 || light.color.g < 0 || light.color.b < 0 || light.shadowStrength<0 || light.shadowStrength>1 ||
-        length(light.sourceSpan)>light.radius || light.contactShadowReach<0.f ||
+        length(light.sourceSpan)>light.radius || light.contactShadowReach<0.f || light.fogScattering<0.f || light.fogScattering>1.f ||
         (light.type == LightType::Spot && length(light.direction) < 1e-8f))
         throw std::invalid_argument("invalid local light");
     if(light.castShadow){
@@ -378,7 +389,6 @@ void Renderer::light(const Light &light) {
     }
     if(impl->observer)impl->observer->lightSubmitted(light);
     impl->lights.push_back(light);
-    impl->physicalLighting |= light.falloff == LightFalloff::InverseSquare;
 }
 void Renderer::updateMesh(MeshId id, std::span<const Vertex> v) {
     auto it = impl->meshes.find(id.value);

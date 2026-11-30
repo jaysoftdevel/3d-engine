@@ -9,6 +9,8 @@ using GLint = int;
 using GLsizei = int;
 using GLboolean = unsigned char;
 using GLsizeiptr = std::ptrdiff_t;
+using GLintptr = std::ptrdiff_t;
+using GLsync = struct SyncObject *;
 constexpr GLenum GL_COLOR_BUFFER_BIT = 0x4000, GL_TRIANGLES = 4, GL_FLOAT = 0x1406, GL_UNSIGNED_BYTE = 0x1401,
                  GL_ARRAY_BUFFER = 0x8892, GL_STREAM_DRAW = 0x88E0, GL_VERTEX_SHADER = 0x8B31,
                  GL_FRAGMENT_SHADER = 0x8B30, GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82,
@@ -150,6 +152,9 @@ constexpr GLenum GL_COLOR_BUFFER_BIT = 0x4000, GL_TRIANGLES = 4, GL_FLOAT = 0x14
                                                                                                        float))
 #define JSD_GL_FUNCTIONS(X) \
 X(void,DrawElementsInstanced,(GLenum,GLsizei,GLenum,const void*,GLsizei)) \
+X(void,BufferSubData,(GLenum,GLintptr,GLsizeiptr,const void*)) \
+X(void*,MapBufferRange,(GLenum,GLintptr,GLsizeiptr,GLenum)) \
+X(GLboolean,UnmapBuffer,(GLenum)) \
 X(void,DepthFunc,(GLenum)) \
 X(void,ColorMaski,(GLuint,GLboolean,GLboolean,GLboolean,GLboolean)) \
 X(void,TexImage3D,(GLenum,GLint,GLint,GLsizei,GLsizei,GLsizei,GLint,GLenum,GLenum,const void*)) \
@@ -166,6 +171,11 @@ X(void,QueryCounter,(GLuint,GLenum)) \
 X(void,CompressedTexImage2D,(GLenum,GLint,GLenum,GLsizei,GLsizei,GLint,GLsizei,const void*)) \
 X(void,CompressedTexSubImage2D,(GLenum,GLint,GLint,GLint,GLsizei,GLsizei,GLenum,GLsizei,const void*)) \
 X(void,TexSubImage2D,(GLenum,GLint,GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,const void*)) \
+X(void,GetTexImage,(GLenum,GLint,GLenum,GLenum,void*)) \
+X(void,GetBufferSubData,(GLenum,std::ptrdiff_t,GLsizeiptr,void*)) \
+X(GLsync,FenceSync,(GLenum,unsigned)) \
+X(GLenum,ClientWaitSync,(GLsync,unsigned,unsigned long long)) \
+X(void,DeleteSync,(GLsync)) \
 X(void,GenSamplers,(GLsizei,GLuint*)) \
 X(void,DeleteSamplers,(GLsizei,const GLuint*)) \
 X(void,BindSampler,(GLuint,GLuint)) \
@@ -182,6 +192,10 @@ struct GL {
     void (*GetProgramBinary)(GLuint, GLsizei, GLsizei*, GLenum*, void*) = nullptr;
     void (*ProgramBinary)(GLuint, GLenum, const void*, GLsizei) = nullptr;
     void (*PatchParameteri)(GLenum, GLint) = nullptr;
+    void (*BindImageTexture)(GLuint,GLuint,GLint,GLboolean,GLint,GLenum,GLenum) = nullptr;
+    void (*ImageMemoryBarrier)(unsigned) = nullptr;
+    void (*DrawArraysInstancedBaseInstance)(GLenum,GLint,GLsizei,GLsizei,GLuint) = nullptr;
+    void (*DrawElementsInstancedBaseInstance)(GLenum,GLsizei,GLenum,const void*,GLsizei,GLuint) = nullptr;
     void load(const std::function<void *(const char *)> &resolve);
 };
 } // namespace vl

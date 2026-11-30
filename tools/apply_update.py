@@ -11,13 +11,16 @@ import sys
 import tempfile
 import uuid
 from project_guard import (GuardError, PROJECTS, cmake_identity, compatible, digest,
-    no_symlinks, operation_lock, read_json, require, safe_file, source, version, version_marker)
+    no_symlinks, operation_lock, read_json, require, safe_file, source,
+    validate_windows_paths, version, version_marker)
+from restore_update import add_launchers, annotate_legacy, snapshot
 
 
 def manifest(package):
     data = read_json(package / 'manifest.json')
     require(data.get('format') == 'jsd-update' and data.get('schema') == 2, 'Unsupported update manifest')
     require(re.fullmatch(r'[A-Za-z0-9._-]+', data.get('package_id', '')), 'Invalid package identifier')
+    validate_windows_paths([data['package_id']])
     seen = set()
     for component in data['components']:
         pid = component['project_id']
@@ -29,10 +32,12 @@ def manifest(package):
             require(version(ver) < version(component['target_version']), 'Update must advance the component version')
         files = component['files']
         require(files and version_marker(pid) in {f['path'] for f in files}, 'Update must include a project version identity')
+        validate_windows_paths({entry['path'] for entry in files} | component['base_fingerprints'].keys())
         paths = set()
         for entry in files:
             rel = entry['path']
-            require(rel not in paths and rel not in ('manifest.json', '.jsd-operation.lock', '.jsd-update-journal.json'), f'Duplicate/reserved path: {rel}')
+            require(rel not in paths and not rel.split('/')[0].casefold().startswith('.jsd-') and
+                    rel.casefold() not in ('manifest.json', 'revert.sh', 'revert.bat'), f'Duplicate/reserved path: {rel}')
             paths.add(rel)
             require(re.fullmatch('[a-f0-9]{64}', entry['sha256']), 'Invalid payload hash')
             require('before_sha256' in entry and (entry['before_sha256'] is None or re.fullmatch('[a-f0-9]{64}', entry['before_sha256'])), 'Missing/invalid base fingerprint')
@@ -108,6 +113,7 @@ def apply(package, targets):
     for root in targets.values():
         no_symlinks(root)
         require(root != package and root not in package.parents and package not in root.parents, 'Extract the update outside the project target')
+    scripts = Path(__file__).resolve().parent
     data = manifest(package)
     preflight(package, data, targets)  # No target writes before all selected projects pass.
     with contextlib.ExitStack() as stack:
@@ -116,13 +122,14 @@ def apply(package, targets):
         plans = preflight(package, data, targets)
         active = [(c, r, changes) for c, r, changes in plans if changes]
         if not active:
+            annotate_legacy(package, targets, scripts)
             print('Already applied; all payload files and versions verified')
             return
         token = uuid.uuid4().hex
         backups = {}
         staged = []
         committed = []
-        created_dirs = []
+        created_dirs, snapshots = [], []
         try:
             # Stage ALL files and backups on each target filesystem before committing.
             for component, root, changes in active:
@@ -146,7 +153,11 @@ def apply(package, targets):
                     shutil.copyfile(package / 'files' / component['project_id'] / entry['path'], temp)
                     temp.chmod(entry['mode'])
                     require(digest(temp) == entry['sha256'], f'Staged payload hash mismatch: {dest}')
-                journal = {'package_id': data['package_id'], 'backup': str(backup), 'files': [entry for entry, _ in changes]}
+                entries = [entry for entry, _ in changes]
+                snapshots.append(snapshot(root, backup, component, entries, cmake_identity(root)[1]))
+            add_launchers(snapshots, scripts)
+            for component, root, changes in active:
+                journal = {'package_id': data['package_id'], 'backup': str(backups[root]), 'files': [entry for entry, _ in changes]}
                 (root / '.jsd-update-journal.json').write_text(json.dumps(journal, indent=2) + '\n')
             # Publish identity markers last, after all other files in all components.
             staged.sort(key=lambda item: item[0]['path'] in (version_marker('jsd.engine'),version_marker('apex.relay')))
@@ -171,12 +182,15 @@ def apply(package, targets):
             if not failed:
                 for _, root, _ in active:
                     (root / '.jsd-update-journal.json').unlink(missing_ok=True)
+                for backup in backups.values():
+                    shutil.rmtree(backup, ignore_errors=True)
                 for parent in reversed(created_dirs):
                     if parent.exists() and not any(parent.iterdir()):
                         parent.rmdir()
             else:
                 print('Rollback incomplete; restore backups listed in update journals: ' + ', '.join(failed), file=sys.stderr)
             raise
+        annotate_legacy(package, targets, scripts)
         for component, root, _ in active:
             print(f"Updated {component['project_id']} to {component['target_version']}: {root}\nBackup: {backups[root]}")
 

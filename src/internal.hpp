@@ -81,10 +81,12 @@ struct GpuTexture {
 struct GpuInstance {
     Mat4 model = Mat4::identity(), previous = Mat4::identity();
     Color color;
-    // Inverse-transpose computed once per instance rather than once per vertex.
+    // The xyz columns carry the inverse transpose. Their w components carry
+    // tire radius, current compression and previous compression.
     std::array<float, 12> normal{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     GpuInstance() = default;
-    GpuInstance(const Mat4 &m, const Mat4 &old, Color c) : model(m), previous(old), color(c) {
+    GpuInstance(const Mat4 &m, const Mat4 &old, Color c, TireContact tire = {}, float oldCompression = 0)
+        : model(m), previous(old), color(c) {
         V3 x{m.m[0], m.m[1], m.m[2]}, y{m.m[4], m.m[5], m.m[6]}, z{m.m[8], m.m[9], m.m[10]};
         V3 a = cross(y, z), b = cross(z, x), d = cross(x, y);
         float determinant = dot(x, a);
@@ -94,6 +96,9 @@ struct GpuInstance {
             d = d / determinant;
             normal = {a.x, a.y, a.z, 0, b.x, b.y, b.z, 0, d.x, d.y, d.z, 0};
         }
+        normal[3] = tire.radius;
+        normal[7] = tire.compression;
+        normal[11] = oldCompression;
     }
 };
 struct UiVertex {
@@ -132,12 +137,13 @@ struct Renderer::Impl {
     std::map<unsigned, GpuTexture> textures;
     unsigned nextMesh = 1, nextTexture = 1;
     std::array<MeshId, 3> primitives{};
-    ShaderProgram minimalProgram, sceneProgram, shadowProgram, tessProgram, tessShadowProgram;
+    ShaderProgram minimalProgram, sceneProgram, virtualSceneProgram, shadowProgram, tessProgram, tessShadowProgram;
     bool compactScene = false;
     ShaderProgram aoProgram, aoBlurProgram, lightingProgram, dofProgram, tonemapProgram, fxaaProgram, uiProgram;
     ShaderProgram smaaEdgeProgram, smaaWeightProgram, smaaBlendProgram;
     unsigned smaaArea = 0, smaaSearch = 0;
     unsigned instanceBuffer = 0, fullscreenVao = 0, uiVao = 0, uiVbo = 0, shadowSampler = 0;
+    std::size_t instanceCapacity = 0, instanceOffset = 0;
     unsigned sceneFbo = 0, sceneColor = 0, sceneNormal = 0, sceneSurface = 0, sceneAlbedo = 0, sceneDirect = 0, sceneDepth = 0, msaaFbo = 0;
     std::array<unsigned, 7> msaaBuffers{};
     unsigned shadowFbo = 0, shadowDepth = 0;
@@ -156,7 +162,8 @@ struct Renderer::Impl {
         unsigned mesh, revision, maskTexture, maskObject;
         int maskMip;
         AlphaMode alphaMode;
-        float alphaCutoff, alpha, windStrength;
+        float alphaCutoff, alpha, windStrength, waveStrength;
+        WaterMotion waterMotion;
         std::array<float,16> model;
         bool operator==(const SunShadowCaster &) const = default;
     };
@@ -165,7 +172,8 @@ struct Renderer::Impl {
     std::array<float,7> previousSunShadowView{};
     bool sunShadowsValid = false;
     Mat4 previousVP = Mat4::identity(), previousView = Mat4::identity();
-    std::unordered_map<uint64_t, Mat4> previousModels;
+    struct DrawMotion { Mat4 model; float tireCompression; };
+    std::unordered_map<uint64_t, DrawMotion> previousModels;
     struct StringHash {
         using is_transparent = void;
         size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); }
@@ -261,7 +269,7 @@ struct Renderer::Impl {
     void drawParticles();
     void drawImages();
     std::vector<Draw> commands;
-    using BatchKey = std::array<unsigned, 39>;
+    using BatchKey = std::array<unsigned, 44>;
     struct PreparedDraw {
         const Draw *source;
         const GpuMesh *mesh;
@@ -324,6 +332,38 @@ struct Renderer::Impl {
     std::vector<unsigned> meshRequests, textureRequests;
     std::size_t streamedMeshBytes=0;
     bool bc1=false, bc1Srgb=false;
+    struct VirtualPage {
+        unsigned source{}, slot{}, requestedAt{}, importance{};
+        int mip{}, x{}, y{};
+    };
+    struct VirtualSource {
+        std::array<PreparedMipChain,3> maps;
+        unsigned first{}, pageCount{}, tailSlot{}, createdAt{};
+        int edge{}, tailMip{};
+    };
+    struct VirtualFeedback {
+        unsigned image{}, buffer{}, frame{};
+        vl::GLsync fence{};
+    };
+    struct VirtualCache {
+        unsigned color{}, data{}, table{}, nextSource=1;
+        int columns{}, rows{}, recording=-1;
+        std::array<VirtualFeedback,3> feedback;
+        std::map<unsigned,VirtualSource> sources;
+        std::vector<VirtualPage> pages;
+        // Zero denotes a free slot and -1 denotes a reserved mip tail. Other values are page-table indices.
+        std::vector<int> slots;
+        std::vector<unsigned> readback;
+        std::array<std::vector<unsigned char>,3> uploadScratch;
+    } vt;
+    void initVirtualCache();
+    void releaseVirtualCache();
+    void setVirtualPage(unsigned entry,unsigned slot);
+    void uploadVirtualPage(const VirtualSource&,unsigned slot,const VirtualPage* page);
+    void streamVirtualTextures();
+    void beginVirtualFeedback();
+    void endVirtualFeedback();
+    void bindVirtualMaterial(unsigned,const Material&);
     void streamResources();
     void refreshStreamTexture(GpuTexture&);
     void uploadMip(GpuTexture&,int level);
@@ -340,6 +380,7 @@ struct Renderer::Impl {
     void common(unsigned program, const Mat4 &matrix);
     void material(unsigned program, const Material &);
     void mesh(const GpuMesh &, std::span<const GpuInstance>, bool patches = false);
+    void drawInstances(const GpuMesh &, std::span<const GpuInstance>, bool patches);
     void fullscreen(unsigned program, unsigned fbo,int targetWidth=0,int targetHeight=0);
     void drawCommands(unsigned program, const Mat4 &matrix, bool shadow, bool transparent = false,
                       bool depthOnly = false);

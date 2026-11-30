@@ -235,7 +235,7 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     matrix(p, "vp", m);
     if (p == shadowProgram || p == reactiveProgram) {
         scalar(p, "windTime", environment.atmosphere.time);
-        if (p == reactiveProgram) vector(p, "eye", camera.position);
+        vector(p, "eye", camera.position);
         return;
     }
     matrix(p, "lightVP", lightVP);
@@ -255,6 +255,7 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     integer(p, "shadowQuality", int(settings().shadows));
     scalar(p, "windTime", environment.atmosphere.time);
     vector(p, "windVector", environment.atmosphere.wind);
+    scalar(p, "waveStep", environment.deltaSeconds);
     integer(p, "giMode", int(settings().globalIllumination));
     sampler(p, "shadowMap", shadowDepth, 4);
     sampler(p, "shadowPcf", shadowDepth, 13);
@@ -274,9 +275,13 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     integer(p,"contactShadows",contactDepthValid&&!probeCapture&&settings().shadows!=Quality::Off);
     integer(p,"directSamples",!probeCapture&&settings().stochasticLighting?settings().directLightSamples:0);
     integer(p,"stochasticFrame",settings().antiAliasing==AntiAliasing::TAA?int(frameIndex%1024):0);
+    if (caps.gpuVirtualTexturing && p==virtualSceneProgram)
+        integer(p,"vtFeedbackPhase",vt.recording<0 || probeCapture?0:1+int((frameIndex/3u*37u)%64u));
     bindAdvanced(p);bindProbe(p);
 }
 void Renderer::Impl::material(unsigned p, const Material &m) {
+    integer(p, "waterMotion", int(m.waterMotion));
+    scalar(p, "waveStrength", m.waveStrength);
     if (p == reactiveProgram) {
         scalar(p, "windStrength", m.windStrength);
         scalar(p, "textureScale", m.textureScale);
@@ -313,21 +318,26 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
     scalar(p,"detailCellsPerMetre",lowest?0.f:m.detail.cellsPerMetre);
     vector(p,"detailStrength",{m.detail.color,m.detail.relief,m.detail.roughness});
     scalar(p,"wetnessVariation",m.wetnessVariation);
+    scalar(p,"indirectSpecular",m.indirectSpecular);
     integer(p,"lowestTextures",lowest);vector(p,"constantOrm",procedural?V3{1,1,1}:constantOrm);
     scalar(p, "roughness", clamp(m.roughness, .04f, 1));
     scalar(p, "metallic", clamp(m.metallic));
     vector(p, "emissive", {m.emissive.r, m.emissive.g, m.emissive.b});
     integer(p, "receiveShadow", m.receiveShadow);
-    auto it = textures.find(m.albedoTexture.value);
-    integer(p, "textured", !procedural&&it != textures.end());
-    sampler(p, "albedoMap", it == textures.end() ? 0 : it->second.object, 0);
-    int unit = 1;
-    for (auto pair : {std::pair{m.normalTexture, "normalMap"}, std::pair{m.ormTexture, "ormMap"},
-                      std::pair{m.emissiveTexture, "emissiveMap"}}) {
-        auto t = textures.find(pair.first.value);
-        sampler(p, pair.second, t == textures.end() ? 0 : t->second.object, unit++);
+    const bool virtualMaterial=m.virtualTexture.value && p==virtualSceneProgram;
+    if (virtualMaterial) {
+        bindVirtualMaterial(p,m);
+    } else {
+        const auto base=textures.find(m.albedoTexture.value);
+        integer(p,"textured",!procedural&&base!=textures.end());
+        sampler(p,"albedoMap",base==textures.end()?0:base->second.object,0);
+        const auto normal=textures.find(m.normalTexture.value),orm=textures.find(m.ormTexture.value);
+        sampler(p,"normalMap",normal==textures.end()?0:normal->second.object,1);
+        sampler(p,"ormMap",orm==textures.end()?0:orm->second.object,2);
     }
-    integer(p, "hasNormal", !procedural&&!lowest&&m.normalTexture.value != 0);
+    const auto emission=textures.find(m.emissiveTexture.value);
+    sampler(p,"emissiveMap",emission==textures.end()?0:emission->second.object,3);
+    integer(p, "hasNormal", !procedural&&!lowest&&(virtualMaterial?m.normalScale>0.f:m.normalTexture.value!=0));
     integer(p, "hasOrm", !procedural&&!lowest&&m.ormTexture.value != 0);
     integer(p, "hasEmissive", m.emissiveTexture.value != 0);
     scalar(p, "normalScale", m.normalScale);
@@ -393,36 +403,61 @@ void Renderer::Impl::mesh(const GpuMesh &m, std::span<const GpuInstance> batch, 
             groups[selected].push_back(instance);
             if(countDraws&&selected){stats.lodInstances++;stats.lodTrianglesSaved+=(m.count-m.lods[selected-1].count)/3;}
         }
-        // The original mesh has no recursive LOD call in this branch.
-        auto draw=[&](const GpuMesh &geometry,std::span<const GpuInstance> instances){
-            if(instances.empty())return;
-            gl.BindVertexArray(geometry.vao);gl.BindBuffer(GL_ARRAY_BUFFER,instanceBuffer);gl.BufferData(GL_ARRAY_BUFFER,instances.size_bytes(),instances.data(),GL_STREAM_DRAW);
-            if(geometry.ibo)gl.DrawElementsInstanced(GL_TRIANGLES,geometry.count,0x1405,nullptr,instances.size());else gl.DrawArraysInstanced(GL_TRIANGLES,0,geometry.count,instances.size());
-            if(countDraws){stats.drawCalls++;stats.triangles+=geometry.count/3*instances.size();}
-        };
-        draw(m,groups[0]);for(size_t i=0;i<m.lods.size();i++)draw(m.lods[i],groups[i+1]);return;
+        drawInstances(m, groups[0], false);
+        for (size_t i = 0; i < m.lods.size(); ++i)
+            drawInstances(m.lods[i], groups[i + 1], false);
+        return;
     }
+    drawInstances(m, batch, patches);
+}
+void Renderer::Impl::drawInstances(const GpuMesh &m, std::span<const GpuInstance> batch, bool patches) {
+    if (batch.empty())
+        return;
+    constexpr GLenum unsignedInt = 0x1405, patchMode = 0x000E, patchVertices = 0x8E72;
+    const GLenum mode = patches ? patchMode : GL_TRIANGLES;
+    if (patches)
+        gl.PatchParameteri(patchVertices, 4);
     gl.BindVertexArray(m.vao);
     gl.BindBuffer(GL_ARRAY_BUFFER, instanceBuffer);
-    gl.BufferData(GL_ARRAY_BUFFER, batch.size_bytes(), batch.data(), GL_STREAM_DRAW);
-    if (patches) {
-        gl.PatchParameteri(0x8E72, 4);
+    if (caps.instanceStreaming) {
+        // Each draw owns a distinct slice until storage is orphaned at wrap or next frame.
+        if (batch.size() > instanceCapacity - instanceOffset) {
+            instanceCapacity = std::max({std::size_t{8192}, instanceCapacity, batch.size()});
+            gl.BufferData(GL_ARRAY_BUFFER, instanceCapacity * sizeof(GpuInstance), nullptr, GL_STREAM_DRAW);
+            instanceOffset = 0;
+            ++stats.instanceBufferAllocations;
+        }
+        constexpr GLenum write = 0x0002, unsynchronized = 0x0020;
+        const auto offset = instanceOffset * sizeof(GpuInstance);
+        if (auto *mapped = gl.MapBufferRange(GL_ARRAY_BUFFER, offset, batch.size_bytes(), write | unsynchronized)) {
+            std::memcpy(mapped, batch.data(), batch.size_bytes());
+            if (!gl.UnmapBuffer(GL_ARRAY_BUFFER))
+                throw std::runtime_error("Instance upload storage became invalid");
+        } else {
+            gl.BufferSubData(GL_ARRAY_BUFFER, offset, batch.size_bytes(), batch.data());
+        }
+        const auto base = static_cast<GLuint>(instanceOffset);
+        instanceOffset += batch.size();
         if (m.ibo)
-            gl.DrawElementsInstanced(0x000E, m.count, 0x1405, nullptr, batch.size());
+            gl.DrawElementsInstancedBaseInstance(mode, m.count, unsignedInt, nullptr, batch.size(), base);
         else
-            gl.DrawArraysInstanced(0x000E, 0, m.count, batch.size());
-        if (countDraws)
-            stats.triangles += m.count / 4 * stats.terrainSubdivisions * stats.terrainSubdivisions * 2;
+            gl.DrawArraysInstancedBaseInstance(mode, 0, m.count, batch.size(), base);
     } else {
+        gl.BufferData(GL_ARRAY_BUFFER, batch.size_bytes(), batch.data(), GL_STREAM_DRAW);
+        ++stats.instanceBufferAllocations;
         if (m.ibo)
-            gl.DrawElementsInstanced(GL_TRIANGLES, m.count, 0x1405, nullptr, batch.size());
+            gl.DrawElementsInstanced(mode, m.count, unsignedInt, nullptr, batch.size());
         else
-            gl.DrawArraysInstanced(GL_TRIANGLES, 0, m.count, batch.size());
-        if (countDraws)
-            stats.triangles += m.count / 3 * batch.size();
+            gl.DrawArraysInstanced(mode, 0, m.count, batch.size());
     }
-    if (countDraws)
-        stats.drawCalls++;
+    ++stats.instanceUploads;
+    stats.instanceUploadBytes += batch.size_bytes();
+    if (countDraws) {
+        ++stats.drawCalls;
+        stats.triangles += patches
+            ? m.count / 4 * stats.terrainSubdivisions * stats.terrainSubdivisions * 2
+            : m.count / 3 * batch.size();
+    }
 }
 void Renderer::Impl::prepareCommands() {
     // Keep constructed storage across frames instead of initializing every instance twice.
@@ -437,7 +472,8 @@ void Renderer::Impl::prepareCommands() {
     };
     auto key = [&](const Draw &c) {
         auto &a = c.material;
-        return BatchKey{c.mesh.value,
+        return BatchKey{a.virtualTexture.value!=0, c.mesh.value,
+                        a.virtualTexture.value,
                         a.albedoTexture.value,
                         a.normalTexture.value,
                         a.ormTexture.value,
@@ -461,7 +497,8 @@ void Renderer::Impl::prepareCommands() {
                         bits(a.windStrength),
                         bits(a.occlusionStrength),unsigned(a.surface),a.surfaceSeed,unsigned(a.surfaceWorld),bits(a.wetness),bits(a.dust),bits(a.sheen),bits(a.anisotropy),unsigned(a.surfaceUV),
                         bits(a.detail.cellsPerMetre),bits(a.detail.color),bits(a.detail.relief),bits(a.detail.roughness),
-                        bits(a.wetnessVariation),bits(a.grazingOpacity),bits(a.glassIOR),bits(a.glassReflectance)};
+                        bits(a.wetnessVariation),bits(a.grazingOpacity),bits(a.glassIOR),bits(a.glassReflectance),
+                        unsigned(a.waterMotion),bits(a.waveStrength),bits(a.indirectSpecular)};
     };
     const auto &meshLookup = std::as_const(meshes);
     const auto &motionLookup = std::as_const(previousModels);
@@ -475,18 +512,21 @@ void Renderer::Impl::prepareCommands() {
         Mat4 x = c.modelMatrix ? *c.modelMatrix : model(c.transform);
         auto old = compactScene?motionLookup.end():motionLookup.find(c.objectId);
         const auto &geometry=mesh->second;
+        const bool hasHistory=historyValid && c.objectId && old!=motionLookup.end();
         const auto extent=geometry.halfExtent;
         // The vertex shader applies wind in world X/Z, after the affine model transform.
         const float sway=std::abs(c.material.windStrength)*geometry.maxAbsV*geometry.maxAbsV;
         const auto support=[&](int row) {
             return std::abs(x.m[row])*extent.x+std::abs(x.m[row+4])*extent.y+
-                   std::abs(x.m[row+8])*extent.z+.003f;
+                   std::abs(x.m[row+8])*extent.z+c.tireContact.compression+.003f;
         };
-        const DrawBounds bounds{transformPoint(x,geometry.center),{support(0)+sway,support(1),support(2)+sway}};
+        const float waves=c.material.waveStrength*(c.material.waterMotion==WaterMotion::Swell?.127f:
+            c.material.waterMotion==WaterMotion::Ripple?.0037f:0.f);
+        const DrawBounds bounds{transformPoint(x,geometry.center),{support(0)+sway,support(1)+waves,support(2)+sway}};
         prepared[index] = 
             {&c, &mesh->second,
-             GpuInstance{x, historyValid && c.objectId && old != motionLookup.end() ? old->second : x,
-                         c.material.albedo},
+             GpuInstance{x, hasHistory?old->second.model:x, c.material.albedo, c.tireContact,
+                         hasHistory?old->second.tireCompression:c.tireContact.compression},
              key(c), bounds, bounds.distanceSquared(camera.position),
              dot(bounds.center-camera.position,camera.direction)};
       }
@@ -527,6 +567,10 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
     instanceScratch.clear();
     // After the depth prepass, opaque surfaces only shade the visible fragment; masked ones still resolve alpha.
     const bool lateDepth = depthPrepassed && p == sceneProgram && !transparent;
+    const bool useVirtual=!vt.sources.empty() && !transparent && !shadow && !depthOnly &&
+        !customMaterialShader && p==sceneProgram && textureEdgeLimit(settings().textureQuality)>64;
+    unsigned active=p;
+    bool virtualUniforms=false;
     auto flush = [&] {
         if (!first)
             return;
@@ -535,7 +579,16 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             gl.DepthFunc(opaque ? 0x0202 : 0x0201);
             gl.DepthMask(!opaque);
         }
-        material(p, first->source->material);
+        const auto& surface=first->source->material;
+        const unsigned shader=useVirtual && surface.virtualTexture.value?unsigned(virtualSceneProgram):p;
+        if (shader!=active) {
+            active=shader;
+            if (shader!=p && !virtualUniforms) {
+                common(shader,matrix);
+                virtualUniforms=true;
+            } else gl.UseProgram(shader);
+        }
+        material(shader,surface);
         if (transparent && p == surfaceProgram())
             gl.BlendFunc(GL_SRC_ALPHA, first->source->material.alphaMode == AlphaMode::Additive
                                            ? GL_ONE
@@ -571,12 +624,15 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         }
         if (outside)
             continue;
-        // Opaque depth-only draws depend on geometry and wind alone, so batches merge across material differences.
-        bool same = first && (first->key == draw.key ||
-                              ((depthOnly || shadow) && first->key[0] == draw.key[0] &&
-                               first->key[21] == draw.key[21] &&
-                               first->source->material.alphaMode == AlphaMode::Opaque &&
-                               draw.source->material.alphaMode == AlphaMode::Opaque));
+        // Opaque depth draws can merge when their geometry and displacement match.
+        bool same=false;
+        if (first && first->mesh==draw.mesh) {
+            const auto& a=first->source->material;
+            const auto& b=draw.source->material;
+            same=first->key==draw.key || ((depthOnly || shadow) && a.windStrength==b.windStrength &&
+                a.waterMotion==b.waterMotion && a.waveStrength==b.waveStrength &&
+                a.alphaMode==AlphaMode::Opaque && b.alphaMode==AlphaMode::Opaque);
+        }
         if (first && !same) {
             flush();
             first = nullptr;
@@ -660,7 +716,9 @@ unsigned Renderer::Impl::antialias(unsigned source) {
 }
 void Renderer::Impl::pipeline() {
     auto cpuStart = std::chrono::steady_clock::now();
+    instanceOffset = instanceCapacity;
     allocate();
+    streamVirtualTextures();
     streamResources();
     stats.renderWidth = width;
     stats.renderHeight = height;
@@ -722,6 +780,7 @@ void Renderer::Impl::pipeline() {
     invProjection = inverse(projection);
     stats.msaaSamples = allocatedSamples;
     stats.shadowResolution = shadowSize;
+    stats.textureBytes=static_cast<unsigned>(stats.virtualTextureBytes);
     for (auto &[id, t] : textures) {
         (void)id;
         const auto bytes=t.mips.empty()?std::size_t(t.uploadedWidth)*t.uploadedHeight*4*4/3:t.residentBytes;
@@ -772,7 +831,9 @@ void Renderer::Impl::pipeline() {
         gl.BindFramebuffer(GL_FRAMEBUFFER,msaaFbo?msaaFbo:sceneFbo);contactDepthValid=true;
     }
     stats.stochasticLightSamples=settings().stochasticLighting?settings().directLightSamples:0;
+    beginVirtualFeedback();
     drawCommands(surfaceProgram(), vp, false);
+    endVirtualFeedback();
     if (terrainRequested)
         drawTerrain(false);
     drawScatter(false);
@@ -967,8 +1028,8 @@ void Renderer::Impl::pipeline() {
             scalar(dofProgram, "imageHeight", height);
         }
         scalar(dofProgram, "aperture", settings().aperture);
-        scalar(dofProgram, "maxBlur", settings().maximumBlur);
-        integer(dofProgram, "samples", std::array{0, 8, 16, 24, 32}[int(settings().depthOfField)]);
+        scalar(dofProgram,"maxBlur",settings().maximumBlur*float(height)/float(outputHeight));
+        integer(dofProgram,"samples",effectSamples(std::array{0,8,16,24,32}[int(settings().depthOfField)],8));
         gl.Uniform2f(uniform(dofProgram, "pixel"), 1.f / width, 1.f / height);
         fullscreen(dofProgram, dof.fbo);
         current = dof.texture;
@@ -1006,7 +1067,7 @@ void Renderer::Impl::pipeline() {
     previousModels.clear();
     if(!compactScene)for (const auto &c : prepared)
         if (c.source && c.source->objectId)
-            previousModels[c.source->objectId] = c.instance.model;
+            previousModels[c.source->objectId] = {c.instance.model,c.source->tireContact.compression};
     historyValid = true;
     frameIndex++;
     stats.temporalHistoryValid = settings().antiAliasing == AntiAliasing::TAA && historyValid;

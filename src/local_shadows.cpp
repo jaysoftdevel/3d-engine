@@ -38,7 +38,13 @@ void Renderer::Impl::updateLocalShadows(){
     }
    }
    for(float f:draw.instance.model.m)add(std::bit_cast<unsigned>(f));
-   if(m.windStrength!=0)add(std::bit_cast<unsigned>(environment.atmosphere.time));
+   if(m.windStrength!=0 || m.waterMotion!=WaterMotion::Still)
+    add(std::bit_cast<unsigned>(environment.atmosphere.time));
+   add(unsigned(m.waterMotion));add(std::bit_cast<unsigned>(m.waveStrength));
+   if(draw.source->tireContact.compression>0.f) {
+    add(std::bit_cast<unsigned>(draw.source->tireContact.radius));
+    add(std::bit_cast<unsigned>(draw.source->tireContact.compression));
+   }
   }
   if(terrainRequested&&terrainSpec.material.castShadow&&terrainSpec.material.castLocalShadow){
    add(terrainSpec.seed);add(terrainSpec.revision);

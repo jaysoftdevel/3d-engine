@@ -20,7 +20,7 @@ void main() {
     color=texture(source,texcoord);
     ivec2 pixel=pixelAt(texcoord);
     vec4 surface=texelFetch(motionMap,pixel,0);
-    float reactive=texelFetch(surfaceMap,pixel,0).a;
+    float reactive=step(.5,texelFetch(surfaceMap,pixel,0).a);
     vec2 motion=shutterMotion(surface);
     float span=length(motion);
     if (span<.65 || reactive>.72) return;
@@ -41,7 +41,7 @@ void main() {
         float agreement=1.-smoothstep(max(1.4,span*.20),max(3.6,span*.58),difference);
         float tolerance=max(.075,surface.w*(.015+.36*abs(offset)*span/size.y));
         float depth=1.-smoothstep(tolerance,tolerance*3.4,abs(tap.w-surface.w));
-        float weight=depth*agreement*(1.-texelFetch(surfaceMap,samplePixel,0).a)*
+        float weight=depth*agreement*(1.-step(.5,texelFetch(surfaceMap,samplePixel,0).a))*
             (1.-1.4*offset*offset);
         // Near a silhouette use the validated pixel instead of bilinearly pulling in the other surface.
         vec3 sampleColor=mix(texelFetch(source,samplePixel,0).rgb,texture(source,uv).rgb,depth*agreement);
@@ -94,7 +94,7 @@ void main(){
  }
  vec3 spread=sqrt(max(vec3(0),square-mean*mean))*1.65+vec3(.006,.004,.004);
  vec3 bounded=clamp(toYCoCg(oldColor/coverage),max(low,mean-spread),min(high,mean+spread));
- float reactive=texture(surfaceMap,uv).a;
+ float reactive=step(.5,texture(surfaceMap,uv).a);
  float blend=weight*sqrt(coverage)*(1.-reactive)/(1.+motionPixels*.065);
  color.rgb=clamp(mix(current,toRGB(bounded),blend),0.,1.);
 })GLSL";

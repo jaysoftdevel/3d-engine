@@ -126,11 +126,12 @@ void Renderer::Impl::drawShadows(){
          const unsigned maskTexture = masked && material.surface == SurfaceKind::Textured
              ? material.albedoTexture.value : 0u;
          const auto texture=textures.find(maskTexture);
-         animated |= material.windStrength != 0;
+         animated |= material.windStrength != 0 || material.waterMotion!=WaterMotion::Still;
          sunShadowCasters.push_back({draw.source->mesh.value, draw.mesh->revision, maskTexture,
              texture==textures.end()?0u:texture->second.object,texture==textures.end()?-1:texture->second.residentMip,
              material.alphaMode, masked ? material.alphaCutoff : 0.f,
-             masked ? material.albedo.a : 0.f, material.windStrength, draw.instance.model.m});
+             masked ? material.albedo.a : 0.f, material.windStrength, material.waveStrength,
+             material.waterMotion, draw.instance.model.m});
      }
  }
  const std::array shadowView{camera.position.x, camera.position.y, camera.position.z,

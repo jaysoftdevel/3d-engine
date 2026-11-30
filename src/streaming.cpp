@@ -117,11 +117,23 @@ bool Renderer::requestMesh(MeshId id,float distanceMetres) {
 TextureId Renderer::stageTexture(int w,int h,std::span<const unsigned char> rgba,bool srgb,bool compress,int coarseEdge) {
     if (w<=0 || h<=0 || w>4096 || h>4096 || std::size_t(w)*h*4!=rgba.size())
         throw std::invalid_argument("Invalid staged texture dimensions");
+    std::vector<std::vector<unsigned char>> levels;
+    levels.emplace_back(rgba.begin(),rgba.end());
+    for (int width=w,height=h;width>1 || height>1;) {
+        auto lower=halve(width,height,levels.back(),srgb);
+        width=std::max(1,width/2);
+        height=std::max(1,height/2);
+        levels.push_back(std::move(lower));
+    }
+    return stageTextureMips(w,h,std::move(levels),srgb,compress,coarseEdge);
+}
+
+TextureId Renderer::stageTextureMips(int w,int h,std::vector<std::vector<unsigned char>> levels,
+                                      bool srgb,bool compress,int coarseEdge) {
+    if (w<=0 || h<=0 || w>4096 || h>4096 || levels.empty())
+        throw std::invalid_argument("Invalid prepared texture dimensions");
     if (coarseEdge<1 || coarseEdge>4096)
         throw std::invalid_argument("Invalid staged texture coarse edge");
-    if (compress)
-        for (std::size_t i=3;i<rgba.size();i+=4)
-            if (rgba[i]!=255) throw std::invalid_argument("Compressed staged textures require opaque texels");
     auto& i=*impl;
     GpuTexture texture;
     texture.width=w;
@@ -129,23 +141,31 @@ TextureId Renderer::stageTexture(int w,int h,std::span<const unsigned char> rgba
     texture.srgb=srgb;
     texture.coarseEdge=coarseEdge;
     if (compress && i.bc1 && (!srgb || i.bc1Srgb)) texture.compression=srgb?0x8C4C:0x83F0;
-    std::vector<unsigned char> pixels(rgba.begin(),rgba.end());
-    for (;;) {
-        auto lower=w>1 || h>1?halve(w,h,pixels,srgb):std::vector<unsigned char>{};
-        if (lower.empty()) {
-            for (unsigned c=0;c<4;++c) texture.average[c]=float(pixels[c])/255.f;
-            texture.averageReady=true;
-        }
+    int width=w,height=h;
+    for (const auto& pixels:levels) {
+        if (std::size_t(width)*height*4!=pixels.size())
+            throw std::invalid_argument("Incorrect prepared mip size");
+        if (compress)
+            for (std::size_t alpha=3;alpha<pixels.size();alpha+=4)
+                if (pixels[alpha]!=255) throw std::invalid_argument("Compressed staged textures require opaque texels");
+        if (width==1 && height==1 && &pixels!=&levels.back())
+            throw std::invalid_argument("Too many prepared mip levels");
+        width=std::max(1,width/2);
+        height=std::max(1,height/2);
+    }
+    if (levels.back().size()!=4)
+        throw std::invalid_argument("Prepared texture must include its 1x1 mip");
+    for (unsigned c=0;c<4;++c) texture.average[c]=float(levels.back()[c])/255.f;
+    texture.averageReady=true;
+    const TextureId id{i.nextTexture++};
+    if (i.observer) i.observer->textureCreated(id,w,h,levels.front(),srgb);
+    for (auto& pixels:levels) {
         auto data=texture.compression?bc1Blocks(w,h,pixels):std::move(pixels);
         texture.mips.push_back({w,h,std::move(data)});
-        if (lower.empty()) break;
-        pixels=std::move(lower);
         w=std::max(1,w/2);
         h=std::max(1,h/2);
     }
     i.refreshStreamTexture(texture);
-    const TextureId id{i.nextTexture++};
-    if (i.observer) i.observer->textureCreated(id,texture.width,texture.height,rgba,srgb);
     i.textures.emplace(id.value,std::move(texture));
     return id;
 }
@@ -168,11 +188,12 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres) 
         throw std::invalid_argument("Invalid texture streaming distance");
     auto& t=found->second;
     const int level=i.textureMip(t,std::max(edgePixels,32));
+    t.lastRequested=i.frameIndex;
+    if (t.residentMip<=level) return;
     if (t.requestedMip<0) {
         i.textureRequests.push_back(id.value);
         t.requestDistance=distanceMetres;
     } else t.requestDistance=std::min(t.requestDistance,distanceMetres);
-    t.lastRequested=i.frameIndex;
     t.requestedMip=t.requestedMip<0?level:std::min(level,t.requestedMip);
 }
 

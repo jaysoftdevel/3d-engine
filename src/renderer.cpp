@@ -49,6 +49,8 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     caps.maxSamples = std::max(1, std::min({caps.maxSamples, colorSamples, depthSamples}));
     int extensions = 0;
     gl.GetIntegerv(0x821D, &extensions);
+    const bool gl42 = caps.major > 4 || (caps.major == 4 && caps.minor >= 2);
+    bool baseInstance = gl42;
     for (int i = 0; i < extensions; i++) {
         std::string e = reinterpret_cast<const char *>(gl.GetStringi(0x1F03, i));
         if (e == "GL_EXT_texture_filter_anisotropic" || e == "GL_ARB_texture_filter_anisotropic")
@@ -57,10 +59,15 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
             bc1=true;
         if (e=="GL_EXT_texture_sRGB" || e=="GL_EXT_texture_compression_s3tc_srgb")
             bc1Srgb=true;
+        if (e=="GL_ARB_base_instance")
+            baseInstance=true;
     }
     if (caps.anisotropicFiltering)
         gl.GetFloatv(0x84FF, &caps.maxAnisotropy);
     caps.hardwareTessellation = (caps.major >= 4) && gl.PatchParameteri;
+    caps.gpuVirtualTexturing = gl42 &&
+        caps.maxTextureSize>=2048 && gl.BindImageTexture && gl.ImageMemoryBarrier;
+    caps.instanceStreaming = baseInstance && gl.DrawArraysInstancedBaseInstance && gl.DrawElementsInstancedBaseInstance;
     if (caps.hardwareTessellation)
         gl.GetIntegerv(0x8E7E, &caps.maxTessellationLevel);
     programCache=std::make_unique<detail::ProgramCache>(gl,std::move(startup));
@@ -79,6 +86,15 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     gl.SamplerParameterfv(shadowSampler, 0x1004, shadowBorder);
     gl.GenVertexArrays(1, &fullscreenVao);
     schedule(sceneProgram,!minimalFrame(),shader::meshVertex, shader::sceneFragment);
+    if (caps.gpuVirtualTexturing) {
+        const auto variant=[](std::string source,const char* defines) {
+            source.replace(0,17,"#version 420 core");
+            source.insert(source.find('\n')+1,defines);
+            return source;
+        };
+        schedule(virtualSceneProgram,warmup==ShaderWarmup::Driving && !minimalFrame(),
+                 variant(shader::meshVertex,""),variant(shader::sceneFragment,"#define JSD_VIRTUAL_MATERIAL\n"));
+    }
     schedule(minimalProgram,minimalFrame(),shader::meshVertex, shader::minimalFragment);
     schedule(shadowProgram,!minimalFrame(),shader::shadowVertex, shader::shadowFragment);
     if (caps.hardwareTessellation) {
@@ -93,7 +109,8 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     schedule(aoProgram,settings().ambientOcclusion!=Quality::Off,shader::fullscreen, shader::aoFragment);
     schedule(aoBlurProgram,settings().ambientOcclusion!=Quality::Off,shader::fullscreen, shader::aoBlur);
     schedule(lightingProgram,!minimalFrame(),shader::fullscreen, shader::hybridLightingFragment);
-    schedule(dofProgram,settings().depthOfField!=Quality::Off,shader::fullscreen, shader::dofFragment);
+    schedule(dofProgram,settings().depthOfField!=Quality::Off ||
+        (warmup==ShaderWarmup::Driving && !minimalFrame()),shader::fullscreen,shader::dofFragment);
     schedule(tonemapProgram,true,shader::fullscreen, shader::tonemapFragment);
     schedule(fxaaProgram,settings().antiAliasing==AntiAliasing::FXAA,shader::fullscreen, shader::fxaaFragment);
     schedule(uiProgram,true,shader::uiVertex, shader::uiFragment);
@@ -117,6 +134,7 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     startupPrograms.clear();
 }
 Renderer::Impl::~Impl() {
+    releaseVirtualCache();
     releaseReflectionGeometry();
     releaseLines();
     releaseCinematic();
@@ -270,7 +288,7 @@ GpuMesh Renderer::Impl::upload(std::span<const Vertex> v) {
     for (unsigned col = 0; col < 3; col++) {
         gl.EnableVertexAttribArray(13 + col);
         gl.VertexAttribPointer(
-            13 + col, 3, GL_FLOAT, 0, sizeof(GpuInstance),
+            13 + col, 4, GL_FLOAT, 0, sizeof(GpuInstance),
             reinterpret_cast<void *>(offsetof(GpuInstance, normal) + col * 4 * sizeof(float)));
         gl.VertexAttribDivisor(13 + col, 1);
     }
@@ -562,6 +580,9 @@ void Renderer::submit(const Draw &draw) {
         staged->second.requestedFrame=i.frameIndex;
     if (draw.material.albedoTexture.value && !i.textures.contains(draw.material.albedoTexture.value))
         throw std::invalid_argument("Unknown texture handle");
+    if (draw.material.virtualTexture.value && (!i.vt.sources.contains(draw.material.virtualTexture.value) ||
+            draw.material.alphaMode!=AlphaMode::Opaque || draw.material.surface!=SurfaceKind::Textured))
+        throw std::invalid_argument("Invalid opaque virtual material");
     auto &t = draw.transform;
     for (float f : {t.position.x,
                     t.position.y,
@@ -590,8 +611,15 @@ void Renderer::submit(const Draw &draw) {
         if (!std::isfinite(f))
             throw std::invalid_argument("Nonfinite draw state");
     for(float f:{draw.material.wetness,draw.material.dust,draw.material.sheen,draw.material.wetnessVariation,
-                 draw.material.grazingOpacity,draw.material.glassReflectance})
+                 draw.material.grazingOpacity,draw.material.glassReflectance,draw.material.indirectSpecular})
         if(!std::isfinite(f)||f<0||f>1)throw std::invalid_argument("Invalid material layer weight");
+    if (unsigned(draw.material.waterMotion)>unsigned(WaterMotion::Ripple) ||
+        !std::isfinite(draw.material.waveStrength) || draw.material.waveStrength<0.f || draw.material.waveStrength>4.f)
+        throw std::invalid_argument("Invalid water displacement");
+    const auto [tireRadius,tireCompression]=draw.tireContact;
+    if (!std::isfinite(tireRadius) || !std::isfinite(tireCompression) || tireRadius<0.f ||
+        tireCompression<0.f || tireCompression>tireRadius*.25f)
+        throw std::invalid_argument("Invalid tire contact dimensions");
     const float ior=draw.material.glassIOR;
     if (!std::isfinite(ior) || (ior!=0.f && (ior<1.f || ior>2.6f || draw.material.alphaMode!=AlphaMode::Blend)))
         throw std::invalid_argument("Glass IOR requires a blended material and a value between 1 and 2.6");

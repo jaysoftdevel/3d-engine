@@ -20,7 +20,7 @@ float viewZ(float d){return -depthTerms.y/(d*2.-1.+depthTerms.x);}
 vec3 position(vec2 uv,float d){float z=viewZ(d);vec2 n=uv*2.-1.;return vec3(-z*(n.x+projectionXY.z)/projectionXY.x,-z*(n.y+projectionXY.w)/projectionXY.y,z);}
 vec2 screenUV(vec3 q){return vec2(q.x*projectionXY.x+q.z*projectionXY.z,q.y*projectionXY.y+q.z*projectionXY.w)/-q.z*.5+.5;}
 vec3 environmentDirection(vec3 d){float c=cos(-environmentRotation),s=sin(-environmentRotation);return vec3(c*d.x+s*d.z,d.y,-s*d.x+c*d.z);}
-)GLSL")+lighting::probes+lighting::ambient+R"GLSL(
+)GLSL")+lighting::probes+lighting::ambient+lighting::surfaceFlags+R"GLSL(
 vec3 radianceAt(vec2 uv,float lod){vec3 value=textureLod(source,uv,lod).rgb;if(denoiseDirect!=0)value+=textureLod(directFiltered,uv,lod).rgb-textureLod(directRaw,uv,lod).rgb;return max(value,vec3(0));}
 vec4 traceReflection(vec3 origin,vec3 ray){
  vec3 q=origin;float previous=1.,travel=0.;
@@ -113,12 +113,13 @@ void main(){
  vec3 world=(invView*vec4(p,1)).xyz;vec4 surface=texelFetch(surfaceMap,pixel,0),albedo=texelFetch(albedoMap,pixel,0);
  float rough=surface.x,metal=surface.y,ao=aoEnabled!=0?texture(aoMap,texcoord).r:1.;
  float coat=albedo.a,coatRough=clamp(normalSample.a,.06,1.);
+ float indirectSpecular=unpackIndirectSpecular(surface.a);
  if(lightingPass==0){
   vec3 base=radianceAt(texcoord,0.);
   vec3 vw=normalize(mat3(invView)*v);
   float transmission=1.-clamp(smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(p))*fogDensity,0.,1.);
   vec3 result=customLighting!=0?base*(.4+.6*ao):base+
-   indirectLighting(albedo.rgb,nw,vw,rough,metal,world,surface.z,coat,coatRough,true)*ao*transmission;
+   indirectLighting(albedo.rgb,nw,vw,rough,metal,world,surface.z,coat,coatRough,indirectSpecular,true)*ao*transmission;
   outputColor=vec4(clamp(result,vec3(0),vec3(60000)),1);return;
  }
  if(lightingPass==1){vec3 bounce=vec3(0);float total=0.;
@@ -136,7 +137,7 @@ void main(){
  }
  vec3 result=vec3(0);
  float response=mix(rough,min(rough,coatRough),coat);
- if(reflectionSteps>0){
+ if(reflectionSteps>0&&indirectSpecular>0.){
   float nv=clamp(dot(n,v),.001,1.);
   float specAO=specularOcclusion(nv,ao,rough),coatAO=coat>.012?specularOcclusion(nv,ao,coatRough):0.;
   if(max(specAO,coatAO)==0.){outputColor=vec4(0,0,0,response);return;}
@@ -160,6 +161,6 @@ void main(){
    result+=coatRadiance*coatF*coat*coatAO;
   }
  }
- outputColor=vec4(clamp(result,vec3(0),vec3(60000)),response);
+ outputColor=vec4(clamp(result*indirectSpecular,vec3(0),vec3(60000)),response);
 })GLSL";
 }

@@ -67,8 +67,8 @@ vec3 backgroundSpecular(vec3 ray,float rough){
  return color;
 }
 vec3 indirectLighting(vec3 base,vec3 n,vec3 v,float r,float metal,vec3 p,float orm,
-                      float coat,float coatRoughness,bool blend){
- if(giMode==0)return base*(physicalLighting!=0?0.:.055);
+                      float coat,float coatRoughness,float indirectSpecular,bool blend){
+ if(giMode==0)return base*(physicalLighting!=0?0.:.055*clamp(ambientIntensity,0.,1.));
  vec3 hemisphere=mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity;
  vec2 pw=probeWeights(p,blend);
  float nv=clamp(dot(n,v),.001,1.);vec3 f0=mix(vec3(.04),base,metal);
@@ -77,20 +77,28 @@ vec3 indirectLighting(vec3 base,vec3 n,vec3 v,float r,float metal,vec3 p,float o
  vec3 diffuse=hemisphere;
  if(iblEnabled!=0)diffuse=mix(hemisphere,texture(irradianceMap,environmentDirection(n)).rgb*ambientIntensity,iblWeight);
  vec3 value=probeDiffuse(diffuse,n,pw)*base*(1.-metal)*(1.-fresnel)*(1.-coat*coatF);
- if(hybridReflection==0){
+ if(hybridReflection==0&&indirectSpecular>0.){
   vec3 ray=reflect(-v,n);
   vec3 radiance=backgroundSpecular(ray,r);
   radiance=probeSpecular(radiance,p,ray,r,pw);
   vec2 lut=iblEnabled!=0?mix(vec2(1,0),texture(brdfMap,vec2(nv,r)).rg,iblWeight):vec2(1,0);
-  value+=radiance*(f0*lut.x+lut.y)*(1.-coat*coatF);
+  value+=radiance*(f0*lut.x+lut.y)*(1.-coat*coatF)*indirectSpecular;
   if(coat>0.){
    vec3 top=backgroundSpecular(ray,coatRoughness);
-   value+=probeSpecular(top,p,ray,coatRoughness,pw)*coat*coatF;
+   value+=probeSpecular(top,p,ray,coatRoughness,pw)*coat*coatF*indirectSpecular;
   }
  }
  return value*orm;
 }
 )AMBIENT";
+inline const char* surfaceFlags=R"GLSL(
+// Seven bits hold specular suppression. The high bit retains the reactive flag.
+float packSurfaceFlags(float specularWeight,bool reactive){
+ float suppression=floor((1.-specularWeight)*127.+.5);
+ return (reactive?255.-suppression:suppression)/255.;
+}
+float unpackIndirectSpecular(float flags){return 1.-floor(min(flags,1.-flags)*255.+.5)/127.;}
+)GLSL";
 inline const char* shadows=R"SHADOW(
 uniform mat4 shadowMatrices[4];
 uniform vec4 shadowSplits,shadowBlendStarts;

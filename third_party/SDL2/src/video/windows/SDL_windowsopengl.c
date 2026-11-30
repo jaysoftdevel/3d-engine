@@ -100,20 +100,30 @@ typedef HGLRC(APIENTRYP PFNWGLCREATECONTEXTATTRIBSARBPROC)(HDC hDC,
 #if defined(__XBOXONE__) || defined(__XBOXSERIES__)
 #define GetDC(hwnd)          (HDC) hwnd
 #define ReleaseDC(hwnd, hdc) 1
-#define SwapBuffers          _this->gl_data->wglSwapBuffers
-#define DescribePixelFormat  _this->gl_data->wglDescribePixelFormat
-#define ChoosePixelFormat    _this->gl_data->wglChoosePixelFormat
-#define GetPixelFormat       _this->gl_data->wglGetPixelFormat
-#define SetPixelFormat       _this->gl_data->wglSetPixelFormat
 #endif
+
+/* JSD modification: route pixel format and presentation through the selected WGL driver. */
+#define SwapBuffers(hdc) _this->gl_data->wglSwapBuffers(hdc)
+#define DescribePixelFormat(hdc, format, size, pfd) _this->gl_data->wglDescribePixelFormat(hdc, format, size, pfd)
+#define ChoosePixelFormat(hdc, pfd) _this->gl_data->wglChoosePixelFormat(hdc, pfd)
+#define GetPixelFormat(hdc) _this->gl_data->wglGetPixelFormat(hdc)
+#define SetPixelFormat(hdc, format, pfd) _this->gl_data->wglSetPixelFormat(hdc, format, pfd)
 
 int WIN_GL_LoadLibrary(_THIS, const char *path)
 {
     void *handle;
+#if defined(__XBOXONE__) || defined(__XBOXSERIES__)
+    const SDL_bool use_driver_wgl = SDL_TRUE;
+#else
+    SDL_bool use_driver_wgl;
+#endif
 
     if (path == NULL) {
         path = SDL_getenv("SDL_OPENGL_LIBRARY");
     }
+#if !defined(__XBOXONE__) && !defined(__XBOXSERIES__)
+    use_driver_wgl = path && SDL_GetHintBoolean("JSD_OPENGL_USE_DRIVER_WGL", SDL_FALSE);
+#endif
     if (path == NULL) {
         path = DEFAULT_OPENGL;
     }
@@ -145,31 +155,38 @@ int WIN_GL_LoadLibrary(_THIS, const char *path)
         SDL_LoadFunction(handle, "wglShareLists");
     /* *INDENT-ON* */ /* clang-format on */
 
-#if defined(__XBOXONE__) || defined(__XBOXSERIES__)
-    _this->gl_data->wglSwapBuffers = (BOOL(WINAPI *)(HDC))
-        SDL_LoadFunction(handle, "wglSwapBuffers");
-    _this->gl_data->wglDescribePixelFormat = (int(WINAPI *)(HDC, int, UINT, LPPIXELFORMATDESCRIPTOR))
-        SDL_LoadFunction(handle, "wglDescribePixelFormat");
-    _this->gl_data->wglChoosePixelFormat = (int(WINAPI *)(HDC, const PIXELFORMATDESCRIPTOR *))
-        SDL_LoadFunction(handle, "wglChoosePixelFormat");
-    _this->gl_data->wglSetPixelFormat = (BOOL(WINAPI *)(HDC, int, const PIXELFORMATDESCRIPTOR *))
-        SDL_LoadFunction(handle, "wglSetPixelFormat");
-    _this->gl_data->wglGetPixelFormat = (int(WINAPI *)(HDC hdc))
-        SDL_LoadFunction(handle, "wglGetPixelFormat");
+    if (use_driver_wgl) {
+        _this->gl_data->wglSwapBuffers = (BOOL(WINAPI *)(HDC))
+            SDL_LoadFunction(handle, "wglSwapBuffers");
+        _this->gl_data->wglDescribePixelFormat = (int(WINAPI *)(HDC, int, UINT, LPPIXELFORMATDESCRIPTOR))
+            SDL_LoadFunction(handle, "wglDescribePixelFormat");
+        _this->gl_data->wglChoosePixelFormat = (int(WINAPI *)(HDC, const PIXELFORMATDESCRIPTOR *))
+            SDL_LoadFunction(handle, "wglChoosePixelFormat");
+        _this->gl_data->wglSetPixelFormat = (BOOL(WINAPI *)(HDC, int, const PIXELFORMATDESCRIPTOR *))
+            SDL_LoadFunction(handle, "wglSetPixelFormat");
+        _this->gl_data->wglGetPixelFormat = (int(WINAPI *)(HDC))
+            SDL_LoadFunction(handle, "wglGetPixelFormat");
+    }
+#if !defined(__XBOXONE__) && !defined(__XBOXSERIES__)
+    else {
+        _this->gl_data->wglSwapBuffers = &SwapBuffers;
+        _this->gl_data->wglDescribePixelFormat = &DescribePixelFormat;
+        _this->gl_data->wglChoosePixelFormat = &ChoosePixelFormat;
+        _this->gl_data->wglSetPixelFormat = &SetPixelFormat;
+        _this->gl_data->wglGetPixelFormat = &GetPixelFormat;
+    }
 #endif
 
     if (!_this->gl_data->wglGetProcAddress ||
         !_this->gl_data->wglCreateContext ||
         !_this->gl_data->wglDeleteContext ||
-        !_this->gl_data->wglMakeCurrent
-#if defined(__XBOXONE__) || defined(__XBOXSERIES__)
-        || !_this->gl_data->wglSwapBuffers ||
+        !_this->gl_data->wglMakeCurrent ||
+        !_this->gl_data->wglSwapBuffers ||
         !_this->gl_data->wglDescribePixelFormat ||
         !_this->gl_data->wglChoosePixelFormat ||
         !_this->gl_data->wglGetPixelFormat ||
-        !_this->gl_data->wglSetPixelFormat
-#endif
-    ) {
+        !_this->gl_data->wglSetPixelFormat) {
+        WIN_GL_UnloadLibrary(_this);
         return SDL_SetError("Could not retrieve OpenGL functions");
     }
 

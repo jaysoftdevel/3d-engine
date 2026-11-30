@@ -27,7 +27,7 @@ def digest(path):
 
 def read_json(path):
     try:
-        return json.loads(Path(path).read_text())
+        return json.loads(Path(path).read_text(encoding='utf-8'))
     except (OSError, ValueError) as error:
         raise GuardError(f'Invalid or missing metadata {path}: {error}') from error
 
@@ -36,9 +36,9 @@ def version(value):
     return tuple(map(int, value.split('.')))
 
 def cmake_identity(root):
-    text = (Path(root) / 'CMakeLists.txt').read_text()
+    text = (Path(root) / 'CMakeLists.txt').read_text(encoding='utf-8')
     if re.search(r'project\(\s*ApexRelay\s+VERSION\s+"?\$\{APEX_RELAY_VERSION\}"?\s', text):
-        return 'ApexRelay', (Path(root) / 'VERSION').read_text().strip()
+        return 'ApexRelay', (Path(root) / 'VERSION').read_text(encoding='utf-8').strip()
     match = re.search(r'project\(\s*(\w+)\s+VERSION\s+(\d+\.\d+\.\d+)\b', text)
     require(match, f'Missing CMake project/version in {root}')
     return match.groups()
@@ -56,7 +56,7 @@ def source(root, project_id, expected=None):
         version(ver)
         if expected:
             require(ver == expected, f'Expected Apex Relay {expected}, found {ver}')
-        cmake = (root / 'CMakeLists.txt').read_text()
+        cmake = (root / 'CMakeLists.txt').read_text(encoding='utf-8')
         requirement = re.search(r'\bENGINE_VERSION\s+STREQUAL\s+"(\d+\.\d+\.\d+)"', cmake)
         require(requirement, f'Missing required JSD engine version at {root}')
         return {'project_id': project_id, 'version': ver, 'cmake_project': name, 'engine_version': requirement[1]}
@@ -71,9 +71,9 @@ def source(root, project_id, expected=None):
         require(ver == expected, f'Expected {project_id} {expected}, found {ver}')
     if project_id == 'jsd.engine':
         for rel in ('include/jsd/engine.hpp', 'include/frontier/renderer.hpp'):
-            match = re.search(r'\bVersion\s*=\s*"([^"]+)"', (root / rel).read_text())
+            match = re.search(r'\bVersion\s*=\s*"([^"]+)"', (root / rel).read_text(encoding='utf-8'))
             require(match and match[1] == ver, f'Mixed public version: {rel}')
-        runtime = (root / 'src/runtime/runtime.cpp').read_text()
+        runtime = (root / 'src/runtime/runtime.cpp').read_text(encoding='utf-8')
         require(re.search(r'jsd_game_engine_version\s*\([^)]*\)\s*\{\s*return\s*"' + re.escape(ver) + r'"', runtime), 'Mixed runtime engine version')
     require(meta.get('api_version') == 1, f'Unsupported project API at {root}')
     return meta
@@ -89,7 +89,7 @@ def cache_values(build):
     path = Path(build) / 'CMakeCache.txt'
     result = {}
     if path.is_file():
-        for line in path.read_text(errors='replace').splitlines():
+        for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
             match = re.match(r'([^/#][^:=]*):[^=]*=(.*)', line)
             if match:
                 result[match[1]] = match[2]
@@ -213,6 +213,48 @@ def safe_file(root, rel):
     path = no_symlinks(Path(root) / rel)
     require(Path(root).resolve() in path.resolve().parents, f'File escapes target: {rel}')
     return path
+
+def validate_windows_paths(paths):
+    """Check path components and directory spelling before creating an update."""
+    devices = {'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$'}
+    devices.update(prefix + digit for prefix in ('COM', 'LPT') for digit in '123456789¹²³')
+    nodes = {}
+    for relative in sorted(paths):
+        parts = relative.split('/')
+        for index, part in enumerate(parts, 1):
+            require(part and not part.endswith((' ', '.')) and
+                    len(part.encode('utf-16-le')) <= 510 and
+                    not any(ord(char) < 32 or char in '<>:"\\|?*' for char in part) and
+                    part.split('.')[0].rstrip(' ').upper() not in devices,
+                    f'Invalid Windows update path: {relative}')
+            prefix = tuple(parts[:index])
+            key = tuple(piece.casefold() for piece in prefix)
+            node = (prefix, index == len(parts))
+            other = nodes.setdefault(key, node)
+            require(node == other, f'Windows update path collision: {"/".join(other[0])} and {"/".join(prefix)}')
+
+def source_files(root):
+    excluded = {'build', 'bin', 'lib', 'lib64', 'share', 'prebuild', 'prebuilds', 'prebuilt', 'prebuilts'}
+    result = {}
+    for directory, folders, files in os.walk(root):
+        parent = Path(directory)
+        parts = parent.relative_to(root).parts
+        def included(name):
+            if name == '.git' or name.startswith('.jsd-') or name == '__pycache__':
+                return False
+            if not parts:
+                return name not in excluded and not name.startswith('build-')
+            return not (parts == ('include',) and name in ('Jolt', 'SDL2'))
+        folders[:] = [name for name in folders if included(name)]
+        for name in (*folders, *(name for name in files if included(name))):
+            path = parent / name
+            info = path.lstat()
+            require(not stat.S_ISLNK(info.st_mode) and
+                    getattr(info, 'st_reparse_tag', 0) != getattr(stat, 'IO_REPARSE_TAG_MOUNT_POINT', None),
+                    f'Symlink or junction in source: {path}')
+            if stat.S_ISREG(info.st_mode):
+                result[path.relative_to(root).as_posix()] = path
+    return result
 
 @contextlib.contextmanager
 def operation_lock(root):

@@ -69,6 +69,8 @@ struct Capabilities {
     bool anisotropicFiltering = false, hardwareTessellation = false;
     bool temporalAA = true, imageBasedLighting = true, localLights = true;
     bool hardwareRayTracing = false, vulkanBackend = false, vendorUpscaling = false, frameGeneration = false;
+    bool gpuVirtualTexturing = false;
+    bool instanceStreaming = false;
 };
 struct SettingsReport {
     GraphicsSettings requested, effective;
