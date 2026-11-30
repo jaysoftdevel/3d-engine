@@ -78,6 +78,32 @@ int main(){
     check(liveCamera&&liveCamera->body==movingCar&&filmCamera&&filmCamera->body==obstacle,
         "static camera queries skip passing vehicles and keep scenery occlusion");
     world.remove(movingCar);
+    {
+        WorldSettings scrapeSettings;
+        scrapeSettings.gravityMps2={};
+        scrapeSettings.workers=1;
+        scrapeSettings.collectContactMotion=true;
+        PhysicsWorld scrape(scrapeSettings);
+        const auto fixed=scrape.box(wall);
+        BodySettings sliding;
+        sliding.position={2.37f,2.f,-1.f};
+        sliding.halfExtent={.5f,.5f,.5f};
+        sliding.friction=0.f;
+        sliding.continuous=true;
+        const auto moving=scrape.box(sliding);
+        scrape.velocity(moving,{1.4f,0,6.5f});
+        bool sampled=false;
+        for (unsigned i=0;i<37;++i) {
+            scrape.step(1.f/120.f);
+            for (const auto& m:scrape.contactMotion()) {
+                const bool pair=(m.a==moving && m.b==fixed) || (m.b==moving && m.a==fixed);
+                const float sign=m.a==moving?1.f:-1.f;
+                sampled|=pair && sign*m.normal.x>.97f && sign*m.tangent.z>5.f &&
+                    std::abs(rf::dot(m.normal,m.tangent))<.003f;
+            }
+        }
+        check(sampled,"scrape contact keeps its oriented normal and tangential velocity");
+    }
     BodySettings sensor=wall;sensor.sensor=true;sensor.position={1,2,0};auto trigger=world.box(sensor);
     move=world.moveKinematic(controlled,{2,2,0},{},.1f);world.step(.1f);check(!move.blocked,"sensors do not block controlled motion");
     ray=world.rayCast({0,2,0},{2,2,0},{controlled,true});check(ray&&ray->body==trigger,"queries optionally include sensors");world.remove(trigger);

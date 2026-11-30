@@ -81,8 +81,8 @@ struct GpuTexture {
 struct GpuInstance {
     Mat4 model = Mat4::identity(), previous = Mat4::identity();
     Color color;
-    // The xyz columns carry the inverse transpose. Their w components carry
-    // tire radius, current compression and previous compression.
+    // The xyz columns carry the inverse transpose. The w components carry tire
+    // contact or a negative surface-mark buffer offset and its surface type.
     std::array<float, 12> normal{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     GpuInstance() = default;
     GpuInstance(const Mat4 &m, const Mat4 &old, Color c, TireContact tire = {}, float oldCompression = 0)
@@ -140,6 +140,9 @@ struct Renderer::Impl {
     ShaderProgram minimalProgram, sceneProgram, virtualSceneProgram, shadowProgram, tessProgram, tessShadowProgram;
     bool compactScene = false;
     ShaderProgram aoProgram, aoBlurProgram, lightingProgram, dofProgram, tonemapProgram, fxaaProgram, uiProgram;
+    ShaderProgram previewProgram;
+    unsigned previewFramebuffer{},previewDepth{};
+    int previewWidth{},previewHeight{};
     ShaderProgram smaaEdgeProgram, smaaWeightProgram, smaaBlendProgram;
     unsigned smaaArea = 0, smaaSearch = 0;
     unsigned instanceBuffer = 0, fullscreenVao = 0, uiVao = 0, uiVbo = 0, shadowSampler = 0;
@@ -165,6 +168,7 @@ struct Renderer::Impl {
         float alphaCutoff, alpha, windStrength, waveStrength;
         WaterMotion waterMotion;
         std::array<float,16> model;
+        uint64_t damageStamp{};
         bool operator==(const SunShadowCaster &) const = default;
     };
     std::vector<SunShadowCaster> sunShadowCasters, previousSunShadowCasters;
@@ -196,6 +200,10 @@ struct Renderer::Impl {
     unsigned iblFbo = 0;
     unsigned lightDataBuffer = 0, lightGridBuffer = 0, lightIndexBuffer = 0, lightDataTexture = 0,
              lightGridTexture = 0, lightIndexTexture = 0;
+    struct DamageRange { unsigned first{}; float padding{}; uint64_t stamp{}; };
+    unsigned surfaceDamageBuffer{}, surfaceDamageTexture{};
+    std::vector<std::array<float,4>> surfaceDamageTexels;
+    std::vector<DamageRange> surfaceDamageRanges;
     int lightGridWidth = 0;
     struct LightRect {
         unsigned light;
@@ -277,6 +285,7 @@ struct Renderer::Impl {
         BatchKey key;
         DrawBounds bounds;
         float distanceSquared, sortDepth;
+        uint64_t damageStamp;
     };
     std::vector<PreparedDraw> prepared;
     std::vector<size_t> opaqueOrder, transparentOrder;
@@ -310,6 +319,7 @@ struct Renderer::Impl {
     std::size_t lineAttributeStart{};
     void bindLineAttributes(std::size_t first);
     void initializeLines();void releaseLines();void drawLines();
+    void initializePreviews();
     unsigned linkProgram(const std::string &vs,const std::string &fs,const char *tcs,const char *tes);
     unsigned program(const std::string &vs, const std::string &fs, const char *tcs = nullptr,
                      const char *tes = nullptr);

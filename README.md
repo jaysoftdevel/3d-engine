@@ -1,8 +1,12 @@
-# JSD Game Engine 0.5.50
+# JSD Game Engine 0.5.52
 
 An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
 
 **No compiled executables, libraries, object files, Gradle wrapper JARs or build caches are distributed.** All engine, SDL2 and Jolt code is built locally; cgltf/stb/SMAA source is compiled as part of the engine. Images, meshes and audio are runtime input data.
+
+Use `Renderer::createMeshPreviews()` between frames to render up to four groups of resident meshes into a two-column UI atlas. The renderer fits one camera to the mesh bounds so variants can be compared at the same scale. It renders directly to a texture using studio lighting and the supplied material maps. Render tiles with `imageRegion()` and release the atlas with `destroyTexture()` when it is no longer needed.
+
+Register up to eight object-local impact marks with `Renderer::surfaceDamage()` after `begin()`. Reuse the returned frame-local handle on the affected mesh draws. The shared instance buffer selects the marks in the vertex shader. The color, depth and shadow passes use the same deformation, and the material pass adds paint abrasion or fractures. The physics contact view now includes contact normals and tangential velocity for scrape effects.
 
 Use `QueryFilter::staticOnly` on a ray or a swept volume to test static geometry. The query skips moving bodies in the broad phase, so passing cars and loose props do not shorten a cinematic camera shot.
 

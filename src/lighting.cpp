@@ -131,7 +131,7 @@ void Renderer::Impl::drawShadows(){
              texture==textures.end()?0u:texture->second.object,texture==textures.end()?-1:texture->second.residentMip,
              material.alphaMode, masked ? material.alphaCutoff : 0.f,
              masked ? material.albedo.a : 0.f, material.windStrength, material.waveStrength,
-             material.waterMotion, draw.instance.model.m});
+             material.waterMotion, draw.instance.model.m,draw.damageStamp});
      }
  }
  const std::array shadowView{camera.position.x, camera.position.y, camera.position.z,

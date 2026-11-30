@@ -73,7 +73,10 @@ if(style==4){float core=1.-smoothstep(.11,.48,radius),halo=exp(-radius*radius*4.
  reactive=vec4(0);return;
 }
 float alpha=exp(-radius*radius*3.2)*(1.-smoothstep(.72,1.,radius));if(style<2){vec3 q=vec3(uv*1.15+world.xz*.017,options.z*.19);float noise=texture(noiseVolume,q*.46).g*.6+texture(noiseVolume,q*1.4).r*.4;alpha*=smoothstep(.16,.76,noise);if(style==1)alpha*=1.4;}if(style==2)alpha=(1.-smoothstep(.05,1.,abs(uv.y)))*(1.-smoothstep(.35,1.,abs(uv.x)));if(style==3)alpha=(1.-smoothstep(.35,1.,radius));
-alpha*=fade;if(alpha<.002)discard;vec3 radiance=tint.rgb;if(style<2){float phase=.12+.4*pow(max(dot(normalize(world-eye),sun),0.),8.);radiance*=skyColor*.8+sunColor*sunIntensity*phase;}color=vec4(radiance*alpha,style==2?0.:alpha);reactive=vec4(0,0,0,1);}
+if(style==5){float width=.69*(.90-uv.y)/1.58;float edge=min(width-abs(uv.x+uv.y*.14),uv.y+.68);alpha=smoothstep(-.045,.045,edge);}
+alpha*=fade;if(alpha<.002)discard;vec3 radiance=tint.rgb;if(style<2){float phase=.12+.4*pow(max(dot(normalize(world-eye),sun),0.),8.);radiance*=skyColor*.8+sunColor*sunIntensity*phase;}
+if(style==5)radiance*=.44+.63*smoothstep(-.10,.2,uv.x+uv.y*.36);
+color=vec4(radiance*alpha,style==2?0.:alpha);reactive=vec4(0,0,0,1);}
 )GLSL";
 inline const char *imageVertex = R"GLSL(#version 330 core
 layout(location=0)in vec4 rectangle;layout(location=1)in vec4 region;layout(location=2)in vec4 tint;

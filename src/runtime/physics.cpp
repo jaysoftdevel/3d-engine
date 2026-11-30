@@ -102,8 +102,8 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
         const float closing=relative.Dot(manifold.mWorldSpaceNormal);
         // Speculative contacts can resolve an imminent hit within this step. They
         // do not count as persistent scraping until their surfaces touch.
-        const float slide=manifold.mPenetrationDepth>=-.012f?
-            (relative-closing*manifold.mWorldSpaceNormal).Length():0.f;
+        const auto tangent=relative-closing*manifold.mWorldSpaceNormal;
+        const float slide=manifold.mPenetrationDepth>=-.012f?tangent.Length():0.f;
         float impulse=0.f;
         if (began && closing>.32f) {
             JPH::CollisionEstimationResult hit;
@@ -112,7 +112,8 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
         }
         const auto position=first+(second-first)*.5f;
         return {{a.GetID().GetIndexAndSequenceNumber()},{b.GetID().GetIndexAndSequenceNumber()},
-            {float(position.GetX()),float(position.GetY()),float(position.GetZ())},impulse,slide};
+            {float(position.GetX()),float(position.GetY()),float(position.GetZ())},
+            impulse,slide,vec(manifold.mWorldSpaceNormal),vec(tangent)};
     }
     void appendContactMotion(const ContactMotion& motion) {
         if ((motion.normalImpulseNs>=30.f || motion.slidingSpeedMps>=.35f) && motions.size()<maxContactMotions)

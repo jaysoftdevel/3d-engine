@@ -38,6 +38,7 @@ void Renderer::Impl::updateLocalShadows(){
     }
    }
    for(float f:draw.instance.model.m)add(std::bit_cast<unsigned>(f));
+   if(draw.damageStamp)add(draw.damageStamp);
    if(m.windStrength!=0 || m.waterMotion!=WaterMotion::Still)
     add(std::bit_cast<unsigned>(environment.atmosphere.time));
    add(unsigned(m.waterMotion));add(std::bit_cast<unsigned>(m.waveStrength));

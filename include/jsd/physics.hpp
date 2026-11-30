@@ -29,6 +29,7 @@ struct ContactMotion {
     Body a,b;
     V3 position;
     float normalImpulseNs{}, slidingSpeedMps{};
+    V3 normal{}, tangent{}; // Normal from a to b and sliding velocity of a relative to b.
 };
 struct QueryFilter {
     Body ignore{};

@@ -11,7 +11,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.50";
+inline constexpr const char *Version = "0.5.52";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -96,6 +96,16 @@ struct LineSegment { V3 a{},b{}; Color color{}; float width=1; };
 // A round tire mesh is centered on its hub and rotates around local X.
 // Radius and compression are world-space metres. Zero compression is rigid.
 struct TireContact { float radius{}, compression{}; };
+// Metre-scale damage in the mesh's undeformed local coordinates.
+struct SurfaceMark {
+    V3 center{}, offset{}, travel{};
+    float radius{}, abrasion{};
+};
+struct SurfaceDamageId { unsigned value{}; };
+struct SurfaceDamage {
+    SurfaceDamageId marks{};
+    bool brittle=false; // Glass and lenses form radial fractures.
+};
 struct Draw {
     MeshId mesh;
     Transform transform;
@@ -106,7 +116,9 @@ struct Draw {
     // Restrict this draw's shadow to one local light's persistent ID.
     uint64_t shadowLightId = 0;
     TireContact tireContact{};
+    SurfaceDamage surfaceDamage{};
 };
+struct MeshPreview { std::span<const Draw> parts; };
 enum class Primitive { Box, Rock, Cylinder };
 struct Camera {
     V3 position{12, 6, -20}, direction{-.3f, -.15f, 1};
@@ -256,7 +268,7 @@ struct ProceduralScatter {
     std::array<AABB,2> exclusions{};
 };
 
-enum class ParticleStyle { Dust, Steam, Spark, Sand, Light };
+enum class ParticleStyle { Dust, Steam, Spark, Sand, Light, Chip };
 struct ParticleSprite {
     V3 position{}, velocity{};
     Color color{};
@@ -321,6 +333,8 @@ class Renderer {
     SettingsReport setSettings(GraphicsSettings);
     const Statistics &statistics() const;
     MeshId createMesh(std::span<const Vertex> vertices);
+    // Register up to eight marks once per object after begin(). Reuse the returned handle across its panels.
+    SurfaceDamageId surfaceDamage(std::span<const SurfaceMark>);
     // Staged meshes keep their handles when evicted. Request before submit and
     // draw a coarse mesh until the requested detail is resident.
     MeshId stageMesh(std::vector<Vertex> vertices);
@@ -328,6 +342,9 @@ class Renderer {
     void updateMesh(MeshId, std::span<const Vertex> vertices);
     void destroyMesh(MeshId);
     TextureId createTexture(int width, int height, std::span<const unsigned char> rgba, bool srgb = true);
+    // Render up to four studio views into a two-column UI atlas between frames.
+    // All tiles use the same orthographic framing. No scene or temporal history is recorded.
+    TextureId createMeshPreviews(int tileWidth,int tileHeight,V3 viewFrom,std::span<const MeshPreview>);
     // Coarse-to-fine streaming. Opaque color uses BC1 where available.
     // Disable compression for alpha-bearing textures and independent packed material channels.
     // A larger coarse edge keeps atlas tiles legible before higher mips arrive.

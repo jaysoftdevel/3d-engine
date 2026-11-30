@@ -73,13 +73,20 @@ void main(){
     gl.GenTextures(1, &lightDataTexture);
     gl.GenTextures(1, &lightGridTexture);
     gl.GenTextures(1, &lightIndexTexture);
+    gl.GenBuffers(1,&surfaceDamageBuffer);
+    gl.GenTextures(1,&surfaceDamageTexture);
+    const std::array<float,4> empty{};
+    gl.BindBuffer(0x8C2A,surfaceDamageBuffer);
+    gl.BufferData(0x8C2A,sizeof(empty),empty.data(),vl::GL_STREAM_DRAW);
+    gl.BindTexture(0x8C2A,surfaceDamageTexture);
+    gl.TexBuffer(0x8C2A,0x8814,surfaceDamageBuffer);
 }
 void Renderer::Impl::releaseAdvanced() {
     gl.DeleteQueries(3, gpuQueries.data());
     gl.DeleteFramebuffers(1, &iblFbo);
-    for (unsigned b : {lightDataBuffer, lightGridBuffer, lightIndexBuffer})
+    for (unsigned b : {lightDataBuffer, lightGridBuffer, lightIndexBuffer, surfaceDamageBuffer})
         gl.DeleteBuffers(1, &b);
-    for (unsigned t : {lightDataTexture, lightGridTexture, lightIndexTexture})
+    for (unsigned t : {lightDataTexture, lightGridTexture, lightIndexTexture, surfaceDamageTexture})
         gl.DeleteTextures(1, &t);
     for (auto &[id, e] : environments) {
         (void)id;

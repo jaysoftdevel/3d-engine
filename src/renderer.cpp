@@ -114,6 +114,7 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     schedule(tonemapProgram,true,shader::fullscreen, shader::tonemapFragment);
     schedule(fxaaProgram,settings().antiAliasing==AntiAliasing::FXAA,shader::fullscreen, shader::fxaaFragment);
     schedule(uiProgram,true,shader::uiVertex, shader::uiFragment);
+    initializePreviews();
     gl.GenVertexArrays(1, &uiVao);
     gl.GenBuffers(1, &uiVbo);
     gl.BindVertexArray(uiVao);
@@ -156,6 +157,8 @@ Renderer::Impl::~Impl() {
     }
     gl.DeleteTextures(1, &smaaArea);
     gl.DeleteTextures(1, &smaaSearch);
+    gl.DeleteFramebuffers(1,&previewFramebuffer);
+    gl.DeleteRenderbuffers(1,&previewDepth);
     gl.DeleteBuffers(1, &instanceBuffer);
     gl.DeleteSamplers(1, &shadowSampler);
     gl.DeleteBuffers(1, &uiVbo);
@@ -340,6 +343,7 @@ void Renderer::Impl::upload(GpuTexture &t) {
         refreshStreamTexture(t);
         return;
     }
+    if (t.screenImage && t.object && t.pixels.empty()) return; // GPU-rendered UI atlas.
     int cap =
         std::min(caps.maxTextureSize, t.screenImage?std::max(2048,textureEdgeLimit(settings().textureQuality)):textureEdgeLimit(settings().textureQuality));
     float scale = std::min(1.f, float(cap) / std::max(t.width, t.height));
@@ -546,6 +550,8 @@ void Renderer::begin(const Camera &camera, const Environment &environment) {
         i.environment.sunIntensity = *environment.sunIlluminanceLux;
     }
     i.commands.clear();
+    i.surfaceDamageTexels.clear();
+    i.surfaceDamageRanges.clear();
     i.lineCommands.clear();
     i.requestedProbes={};i.activeProbes={};i.fogVolumes.clear();i.contactDepthValid=false;i.scatterCommands.clear();
     for (const auto id:i.textureRequests)
@@ -572,6 +578,36 @@ void Renderer::beginUi(Color background) {
     begin({{}, {0,0,1},60.f,.08f,std::nullopt});
     impl->uiBackground=background;
     resetHistory(false);
+}
+SurfaceDamageId Renderer::surfaceDamage(std::span<const SurfaceMark> marks) {
+    if (marks.empty()) return {};
+    auto& ranges=impl->surfaceDamageRanges;
+    auto& texels=impl->surfaceDamageTexels;
+    if (marks.size()>8 || ranges.size()>=2048 || impl->rendered)
+        throw std::invalid_argument("Invalid surface damage registration for this frame");
+    float padding=0.f;
+    uint64_t stamp=1469598103934665603ull;
+    for (const auto& m:marks) {
+        for (float v:{m.center.x,m.center.y,m.center.z,m.offset.x,m.offset.y,m.offset.z,m.radius}) {
+            if (!std::isfinite(v)) throw std::invalid_argument("Nonfinite surface damage");
+            stamp=(stamp^std::bit_cast<unsigned>(v))*1099511628211ull;
+        }
+        const float displacement=length(m.offset);
+        if (m.radius<=0.f || m.radius>5.f || displacement>m.radius*.48f ||
+            !std::isfinite(m.abrasion) || m.abrasion<0.f || m.abrasion>1.f ||
+            !std::isfinite(m.travel.x) || !std::isfinite(m.travel.y) || !std::isfinite(m.travel.z))
+            throw std::invalid_argument("Invalid surface mark radius, offset or abrasion");
+        padding+=displacement;
+    }
+    ranges.push_back({unsigned(texels.size()),padding,stamp});
+    texels.push_back({float(marks.size()),0.f,0.f,0.f});
+    for (const auto& m:marks) {
+        const auto travel=normalized(m.travel);
+        texels.push_back({m.center.x,m.center.y,m.center.z,m.radius});
+        texels.push_back({m.offset.x,m.offset.y,m.offset.z,m.abrasion});
+        texels.push_back({travel.x,travel.y,travel.z,0.f});
+    }
+    return {unsigned(ranges.size())};
 }
 void Renderer::submit(const Draw &draw) {
     auto &i = *impl;
@@ -621,6 +657,9 @@ void Renderer::submit(const Draw &draw) {
     if (!std::isfinite(tireRadius) || !std::isfinite(tireCompression) || tireRadius<0.f ||
         tireCompression<0.f || tireCompression>tireRadius*.25f)
         throw std::invalid_argument("Invalid tire contact dimensions");
+    if (draw.surfaceDamage.marks.value>i.surfaceDamageRanges.size() ||
+        (draw.surfaceDamage.marks.value && tireRadius>0.f))
+        throw std::invalid_argument("Invalid frame-local surface damage handle or conflicting tire deformation");
     const float ior=draw.material.glassIOR;
     if (!std::isfinite(ior) || (ior!=0.f && (ior<1.f || ior>2.6f || draw.material.alphaMode!=AlphaMode::Blend)))
         throw std::invalid_argument("Glass IOR requires a blended material and a value between 1 and 2.6");

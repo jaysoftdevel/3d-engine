@@ -233,6 +233,8 @@ void Renderer::Impl::vector(unsigned p, const char *name, V3 value) {
 void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     gl.UseProgram(p);
     matrix(p, "vp", m);
+    // Only the vertex and shadow stages read this buffer.
+    bind(p,"panelMarks",surfaceDamageTexture,16,0x8C2A);
     if (p == shadowProgram || p == reactiveProgram) {
         scalar(p, "windTime", environment.atmosphere.time);
         vector(p, "eye", camera.position);
@@ -515,21 +517,30 @@ void Renderer::Impl::prepareCommands() {
         const auto &geometry=mesh->second;
         const bool hasHistory=historyValid && c.objectId && old!=motionLookup.end();
         const auto extent=geometry.halfExtent;
+        const unsigned mark=c.surfaceDamage.marks.value;
+        const DamageRange damage=mark?surfaceDamageRanges[mark-1]:DamageRange{};
         // The vertex shader applies wind in world X/Z, after the affine model transform.
         const float sway=std::abs(c.material.windStrength)*geometry.maxAbsV*geometry.maxAbsV;
         const auto support=[&](int row) {
-            return std::abs(x.m[row])*extent.x+std::abs(x.m[row+4])*extent.y+
-                   std::abs(x.m[row+8])*extent.z+c.tireContact.compression+.003f;
+            return std::abs(x.m[row])*(extent.x+damage.padding)+std::abs(x.m[row+4])*(extent.y+damage.padding)+
+                   std::abs(x.m[row+8])*(extent.z+damage.padding)+c.tireContact.compression+.003f;
         };
         const float waves=c.material.waveStrength*(c.material.waterMotion==WaterMotion::Swell?.127f:
             c.material.waterMotion==WaterMotion::Ripple?.0037f:0.f);
         const DrawBounds bounds{transformPoint(x,geometry.center),{support(0)+sway,support(1)+waves,support(2)+sway}};
-        prepared[index] = 
+        GpuInstance instance{x,hasHistory?old->second.model:x,c.material.albedo,c.tireContact,
+                             hasHistory?old->second.tireCompression:c.tireContact.compression};
+        if (mark) {
+            // Negative values mark a buffer range. Positive values are tire radii.
+            instance.normal[3]=-float(damage.first+1u);
+            instance.normal[7]=c.surfaceDamage.brittle?1.f:0.f;
+            instance.normal[11]=0.f;
+        }
+        prepared[index] =
             {&c, &mesh->second,
-             GpuInstance{x, hasHistory?old->second.model:x, c.material.albedo, c.tireContact,
-                         hasHistory?old->second.tireCompression:c.tireContact.compression},
+             instance,
              key(c), bounds, bounds.distanceSquared(camera.position),
-             dot(bounds.center-camera.position,camera.direction)};
+             dot(bounds.center-camera.position,camera.direction),damage.stamp};
       }
     };
     stats.preparationWorkers = jobs.parallelFor(commands.size(), 2048, prepare);
@@ -778,6 +789,11 @@ void Renderer::Impl::pipeline() {
     const int colorCount=compactScene?1:sceneDirect?6:5;
     stats.sceneColorAttachments=unsigned(colorCount);
     prepareCommands();
+    if (!surfaceDamageTexels.empty()) {
+        gl.BindBuffer(0x8C2A,surfaceDamageBuffer);
+        gl.BufferData(0x8C2A,surfaceDamageTexels.size()*sizeof(surfaceDamageTexels.front()),
+            surfaceDamageTexels.data(),GL_STREAM_DRAW);
+    }
     invProjection = inverse(projection);
     stats.msaaSamples = allocatedSamples;
     stats.shadowResolution = shadowSize;
