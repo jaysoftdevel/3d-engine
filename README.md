@@ -1,4 +1,4 @@
-# JSD Game Engine 0.5.53
+# JSD Game Engine 0.5.55
 
 An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
 

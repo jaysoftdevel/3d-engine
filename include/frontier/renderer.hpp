@@ -11,7 +11,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.53";
+inline constexpr const char *Version = "0.5.55";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -268,7 +268,7 @@ struct ProceduralScatter {
     std::array<AABB,2> exclusions{};
 };
 
-enum class ParticleStyle { Dust, Steam, Spark, Sand, Light, Chip };
+enum class ParticleStyle { Dust, Steam, Spark, Sand, Light, Chip, WaterDrop, WaterMist };
 struct ParticleSprite {
     V3 position{}, velocity{};
     Color color{};

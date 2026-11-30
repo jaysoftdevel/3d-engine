@@ -49,7 +49,7 @@ void main(){
  uv=corners[gl_VertexID];float a=properties.x;
  vec2 q=mat2(cos(a),-sin(a),sin(a),cos(a))*uv;
  vec3 along=right,across=up;float extent=1.,size=centerSize.w;
- if(properties.w>3.5){
+ if(properties.w>3.5 && properties.w<4.5){
   // Resolve a lamp core and soft edge even when the fixture is smaller than one pixel.
   float z=-(view*vec4(centerSize.xyz,1)).z;
   size=max(size,2.45*z/projectionHeight);
@@ -74,7 +74,14 @@ if(style==4){float core=1.-smoothstep(.11,.48,radius),halo=exp(-radius*radius*4.
 }
 float alpha=exp(-radius*radius*3.2)*(1.-smoothstep(.72,1.,radius));if(style<2){vec3 q=vec3(uv*1.15+world.xz*.017,options.z*.19);float noise=texture(noiseVolume,q*.46).g*.6+texture(noiseVolume,q*1.4).r*.4;alpha*=smoothstep(.16,.76,noise);if(style==1)alpha*=1.4;}if(style==2)alpha=(1.-smoothstep(.05,1.,abs(uv.y)))*(1.-smoothstep(.35,1.,abs(uv.x)));if(style==3)alpha=(1.-smoothstep(.35,1.,radius));
 if(style==5){float width=.69*(.90-uv.y)/1.58;float edge=min(width-abs(uv.x+uv.y*.14),uv.y+.68);alpha=smoothstep(-.045,.045,edge);}
+if(style==6)alpha=(1.-smoothstep(.20,1.,abs(uv.x)))*(1.-smoothstep(.17,.79,abs(uv.y)));
+if(style==7){vec3 q=vec3(uv*.74+world.xz*.052,options.z*.24);alpha*=smoothstep(.20,.72,texture(noiseVolume,q*.74).g);}
 alpha*=fade;if(alpha<.002)discard;vec3 radiance=tint.rgb;if(style<2){float phase=.12+.4*pow(max(dot(normalize(world-eye),sun),0.),8.);radiance*=skyColor*.8+sunColor*sunIntensity*phase;}
+if(style>=6){
+ float forwardPhase=max(dot(normalize(world-eye),sun),0.);
+ float scatter=forwardPhase*forwardPhase;
+ radiance*=skyColor*.78+sunColor*sunIntensity*(.15+.52*scatter*scatter);
+}
 if(style==5)radiance*=.44+.63*smoothstep(-.10,.2,uv.x+uv.y*.36);
 color=vec4(radiance*alpha,style==2?0.:alpha);reactive=vec4(0,0,0,1);}
 )GLSL";

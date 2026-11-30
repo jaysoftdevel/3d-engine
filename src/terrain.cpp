@@ -22,12 +22,16 @@ TileData generate(TileKey key, int divisions, bool hardware, unsigned seed,float
     };
     if (hardware) {
         for (int z = 0; z < 4; z++)
-            for (int x = 0; x < 4; x++)
-                for (auto [vx, vz] : {std::pair{x * 8.f, z * 8.f},
-                                      {(x + 1) * 8.f, z * 8.f},
-                                      {(x + 1) * 8.f, (z + 1) * 8.f},
-                                      {x * 8.f, (z + 1) * 8.f}})
+            for (int x = 0; x < 4; x++) {
+                const std::pair<float, float> corners[] = {
+                    {x * 8.f, z * 8.f},
+                    {(x + 1) * 8.f, z * 8.f},
+                    {(x + 1) * 8.f, (z + 1) * 8.f},
+                    {x * 8.f, (z + 1) * 8.f},
+                };
+                for (const auto& [vx, vz] : corners)
                     data.vertices.push_back(point(vx, vz));
+            }
         for (int z = 0; z <= 64; z++)
             for (int x = 0; x <= 64; x++)
                 data.heights.push_back(height(ox + x * .5f, oz + z * .5f));
