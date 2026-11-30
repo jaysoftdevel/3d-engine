@@ -1,53 +1,91 @@
 #include "jsd/audio.hpp"
+#include "jsd/pcm_audio.hpp"
+#include <bit>
 #include <cstring>
 #include <fstream>
 namespace jsd {
-std::shared_ptr<AudioClip> loadWav(const std::filesystem::path &path) {
-    std::ifstream f(path, std::ios::binary);
-    std::vector<unsigned char> b((std::istreambuf_iterator<char>(f)), {});
-    if (b.size() < 44 || b.size() > 128 * 1024 * 1024 || std::memcmp(b.data(), "RIFF", 4) ||
-        std::memcmp(b.data() + 8, "WAVE", 4))
+namespace {
+struct Wave {
+    std::vector<unsigned char> bytes;
+    std::size_t offset{},frames{},bytesPerSample{};
+    unsigned channels{},rate{},format{};
+
+    unsigned u16(std::size_t p) const { return unsigned(bytes[p]) | (unsigned(bytes[p+1])<<8); }
+    std::uint32_t u32(std::size_t p) const { return u16(p) | (std::uint32_t(u16(p+2))<<16); }
+    float sample(std::size_t p) const {
+        if (format==1) return float(std::bit_cast<std::int16_t>(std::uint16_t(u16(p))))*(1.f/32768.f);
+        const float value=std::bit_cast<float>(u32(p));
+        if (!std::isfinite(value)) throw std::runtime_error("nonfinite WAV sample");
+        return std::clamp(value,-1.f,1.f);
+    }
+};
+
+Wave readWave(const std::filesystem::path& path) {
+    std::ifstream file(path,std::ios::binary|std::ios::ate);
+    const auto size=file.tellg();
+    if (size<44 || size>128*1024*1024) throw std::runtime_error("invalid WAV size");
+    Wave wave;
+    wave.bytes.resize(std::size_t(size));
+    file.seekg(0);
+    auto* bytes=wave.bytes.data();
+    if (!file.read(reinterpret_cast<char*>(bytes),std::streamsize(wave.bytes.size())) ||
+        std::memcmp(bytes,"RIFF",4) || std::memcmp(bytes+8,"WAVE",4))
         throw std::runtime_error("invalid WAV");
-    auto u16 = [&](size_t p) { return unsigned(b.at(p)) | (unsigned(b.at(p + 1)) << 8); };
-    auto u32 = [&](size_t p) { return u16(p) | (u16(p + 2) << 16); };
-    unsigned format = 0, channels = 0, rate = 0, bits = 0;
-    size_t offset = 0, count = 0;
-    for (size_t p = 12; p + 8 <= b.size();) {
-        unsigned size = u32(p + 4);
-        if (size > b.size() - p - 8)
-            throw std::runtime_error("truncated WAV chunk");
-        if (!std::memcmp(b.data() + p, "fmt ", 4)) {
-            if (size < 16)
-                throw std::runtime_error("short WAV format");
-            format = u16(p + 8);
-            channels = u16(p + 10);
-            rate = u32(p + 12);
-            bits = u16(p + 22);
+    const std::size_t end=std::size_t(wave.u32(4))+8;
+    if (end<44 || end>wave.bytes.size()) throw std::runtime_error("truncated WAV");
+    unsigned bits=0,align=0;
+    std::size_t count=0;
+    for (std::size_t p=12;p+8<=end;) {
+        const std::size_t bytesInChunk=wave.u32(p+4),data=p+8;
+        if (bytesInChunk>end-data) throw std::runtime_error("truncated WAV chunk");
+        if (!std::memcmp(bytes+p,"fmt ",4)) {
+            if (bytesInChunk<16) throw std::runtime_error("short WAV format");
+            wave.format=wave.u16(data);
+            wave.channels=wave.u16(data+2);
+            wave.rate=wave.u32(data+4);
+            align=wave.u16(data+12);
+            bits=wave.u16(data+14);
+        } else if (!std::memcmp(bytes+p,"data",4)) {
+            wave.offset=data;
+            count=bytesInChunk;
         }
-        if (!std::memcmp(b.data() + p, "data", 4)) {
-            offset = p + 8;
-            count = size;
-        }
-        p += 8 + size + (size & 1);
+        p=data+bytesInChunk+(bytesInChunk&1);
     }
-    if ((format != 1 && format != 3) || (channels != 1 && channels != 2) || rate < 8000 || rate > 192000 ||
-        (format == 1 && bits != 16) || (format == 3 && bits != 32) || !count)
-        throw std::runtime_error("WAV requires PCM16 or float32 mono/stereo");
-    auto out = std::make_shared<AudioClip>();
-    out->sampleRate = rate;
-    out->channels = channels;
-    size_t step = bits / 8;
-    for (size_t p = offset; p + step <= offset + count; p += step) {
-        float sample;
-        if (format == 1)
-            sample = int16_t(u16(p)) / 32768.f;
-        else
-            std::memcpy(&sample, b.data() + p, 4);
-        if (!std::isfinite(sample))
-            throw std::runtime_error("nonfinite WAV sample");
-        out->samples.push_back(rf::clamp(sample, -1, 1));
-    }
+    wave.bytesPerSample=bits/8;
+    if ((wave.format!=1 && wave.format!=3) || (wave.channels!=1 && wave.channels!=2) ||
+        wave.rate<8000 || wave.rate>192000 || (wave.format==1 && bits!=16) || (wave.format==3 && bits!=32) ||
+        !count || align!=wave.channels*wave.bytesPerSample || count%align)
+        throw std::runtime_error("WAV requires aligned PCM16 or float32 mono/stereo");
+    wave.frames=count/align;
+    return wave;
+}
+}
+
+std::shared_ptr<AudioClip> loadWav(const std::filesystem::path& path) {
+    const auto wave=readWave(path);
+    auto out=std::make_shared<AudioClip>();
+    out->sampleRate=wave.rate;
+    out->channels=wave.channels;
+    out->samples.resize(wave.frames*wave.channels);
+    for (std::size_t i=0;i<out->samples.size();++i)
+        out->samples[i]=wave.sample(wave.offset+i*wave.bytesPerSample);
     return out;
+}
+
+audio::PcmBuffer audio::loadMonoPcm(const std::filesystem::path& path) {
+    const auto wave=readWave(path);
+    PcmBuffer pcm{wave.rate,std::vector<std::int16_t>(wave.frames)};
+    for (std::size_t i=0;i<wave.frames;++i) {
+        const auto at=wave.offset+i*wave.bytesPerSample*wave.channels;
+        if (wave.format==1 && wave.channels==1) {
+            pcm.samples[i]=std::bit_cast<std::int16_t>(std::uint16_t(wave.u16(at)));
+            continue;
+        }
+        float sample=wave.sample(at);
+        if (wave.channels==2) sample=.5f*(sample+wave.sample(at+wave.bytesPerSample));
+        pcm.samples[i]=std::int16_t(std::clamp(std::lround(sample*32768.f),-32768l,32767l));
+    }
+    return pcm;
 }
 Sound AudioMixer::play(std::shared_ptr<const AudioClip> clip, V3 p, float gain, bool loop, bool spatial) {
     if (!clip || clip->samples.empty() || (clip->channels != 1 && clip->channels != 2) ||

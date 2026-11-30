@@ -1,8 +1,12 @@
-# JSD Game Engine 0.5.48
+# JSD Game Engine 0.5.49
 
 An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
 
 **No compiled executables, libraries, object files, Gradle wrapper JARs or build caches are distributed.** All engine, SDL2 and Jolt code is built locally; cgltf/stb/SMAA source is compiled as part of the engine. Images, meshes and audio are runtime input data.
+
+Version 0.5.49 adds signed 16-bit mono WAV loading, linear PCM voice playback and a one-pole filter in `jsd/pcm_audio.hpp`. Load assets before starting an audio device. Keep PCM buffers immutable during playback and use one voice per playback cursor. Hosts can use these primitives from a raw audio callback with no allocation or locking.
+
+Set `WorldSettings::collectContactMotion` to read the latest step's estimated normal contact impulses and tangential sliding speeds through `PhysicsWorld::contactMotion()`. The view belongs to the physics thread and stays valid until the next step.
 
 Version 0.5.48 bounds linear opaque reflectance and adds directional diffuse wrap for thin foliage and skin. Low ambient occlusion samples four nearby depths in the ambient lighting pass. The same pass applies distance haze to the combined direct and indirect result. Grounded vehicle render bases can blend towards an existing support plane, while exponential damping uses elapsed time for movement and camera transitions.
 

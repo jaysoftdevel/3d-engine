@@ -7,6 +7,8 @@
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/EstimateCollisionResponse.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
@@ -74,17 +76,55 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
     JPH::PhysicsSystem system;JPH::TempAllocatorImplWithMallocFallback temporary;
     JPH::JobSystemThreadPool jobs;std::map<uint32_t,Record> bodies;
     std::mutex mutex;std::vector<Contact> events;double accumulator=0;
+    std::vector<ContactMotion> motions;
+    static constexpr std::size_t maxContactMotions=128;
     PhysicsStatistics stats;
     explicit Impl(const WorldSettings &c):config(c),temporary(16*1024*1024),
         jobs(JPH::cMaxPhysicsJobs,JPH::cMaxPhysicsBarriers,c.workers?std::min(c.workers,256u):std::clamp(rf::availableHardwareThreads()-1,1u,8u)){
         system.Init(c.maxBodies,0,c.maxBodies*4,c.maxBodies*2,broad,objects,pairs);
         system.SetGravity(vec(c.gravityMps2));system.SetContactListener(this);
+        if(c.collectContactMotion) motions.reserve(maxContactMotions);
     }
-    void OnContactAdded(const JPH::Body &a,const JPH::Body &b,const JPH::ContactManifold &m,JPH::ContactSettings &)override{
+    ContactMotion sampleContact(const JPH::Body& a,const JPH::Body& b,const JPH::ContactManifold& manifold,
+        const JPH::ContactSettings& settings,bool began) const {
+        if (!config.collectContactMotion || settings.mIsSensor)
+            return {};
+        const auto first=manifold.GetWorldSpaceContactPointOn1(0);
+        const auto second=manifold.GetWorldSpaceContactPointOn2(0);
+        const auto relative=a.GetPointVelocity(first)-b.GetPointVelocity(second);
+        const float closing=relative.Dot(manifold.mWorldSpaceNormal);
+        // Speculative contacts can resolve an imminent hit within this step. They
+        // do not count as persistent scraping until their surfaces touch.
+        const float slide=manifold.mPenetrationDepth>=-.012f?
+            (relative-closing*manifold.mWorldSpaceNormal).Length():0.f;
+        float impulse=0.f;
+        if (began && closing>.32f) {
+            JPH::CollisionEstimationResult hit;
+            JPH::EstimateCollisionResponse(a,b,manifold,hit,settings,1.f,2);
+            for (float value:hit.mContactImpulse) impulse+=value;
+        }
+        const auto position=first+(second-first)*.5f;
+        return {{a.GetID().GetIndexAndSequenceNumber()},{b.GetID().GetIndexAndSequenceNumber()},
+            {float(position.GetX()),float(position.GetY()),float(position.GetZ())},impulse,slide};
+    }
+    void appendContactMotion(const ContactMotion& motion) {
+        if ((motion.normalImpulseNs>=30.f || motion.slidingSpeedMps>=.35f) && motions.size()<maxContactMotions)
+            motions.push_back(motion);
+    }
+    void OnContactAdded(const JPH::Body &a,const JPH::Body &b,const JPH::ContactManifold &m,JPH::ContactSettings &settings)override{
+        const auto motion=sampleContact(a,b,m,settings,true);
+        const auto p=m.GetWorldSpaceContactPointOn1(0);
         std::lock_guard lock(mutex);
-        auto p=m.GetWorldSpaceContactPointOn1(0);
         events.push_back({{a.GetID().GetIndexAndSequenceNumber()},{b.GetID().GetIndexAndSequenceNumber()},true,
                           {float(p.GetX()),float(p.GetY()),float(p.GetZ())},vec(m.mWorldSpaceNormal),a.IsSensor()||b.IsSensor()});
+        appendContactMotion(motion);
+    }
+    void OnContactPersisted(const JPH::Body& a,const JPH::Body& b,const JPH::ContactManifold& m,JPH::ContactSettings& settings) override {
+        if (!config.collectContactMotion) return;
+        const auto motion=sampleContact(a,b,m,settings,false);
+        if (motion.slidingSpeedMps<.35f) return;
+        std::lock_guard lock(mutex);
+        appendContactMotion(motion);
     }
     void OnContactRemoved(const JPH::SubShapeIDPair &p)override{
         std::lock_guard lock(mutex);events.push_back({{p.GetBody1ID().GetIndexAndSequenceNumber()},{p.GetBody2ID().GetIndexAndSequenceNumber()},false,{},{},false});
@@ -277,6 +317,7 @@ double PhysicsWorld::potentialEnergyJoules(Body b)const{return -massProperties(b
 void PhysicsWorld::step(float seconds,unsigned collisionSteps){
     if(!std::isfinite(seconds)||seconds<0||seconds>.25f||collisionSteps<1||collisionSteps>8)throw std::invalid_argument("Invalid physics interval");
     if(seconds==0)return;
+    impl->motions.clear();
     unsigned count=unsigned(std::ceil(double(seconds)/impl->config.fixedStepSeconds-1e-6));count=std::max(1u,count);
     for(unsigned i=0;i<count;++i)impl->tick(seconds/count,collisionSteps);
     for(auto &[id,r]:impl->bodies)r.force=r.torque={};
@@ -293,6 +334,7 @@ AdvanceResult PhysicsWorld::advance(double seconds,const std::function<void(Phys
 void PhysicsWorld::resetClock(){impl->accumulator=0;}
 PhysicsStatistics PhysicsWorld::statistics()const{return impl->stats;}
 std::vector<Contact> PhysicsWorld::contacts(){std::lock_guard lock(impl->mutex);std::vector<Contact> result;result.swap(impl->events);return result;}
+std::span<const ContactMotion> PhysicsWorld::contactMotion() const { return impl->motions; }
 const char *PhysicsWorld::backend(){return "Jolt Physics 5.7.0 / SI rigid-body layer";}
 MovementResult KinematicMotor::moveTowards(PhysicsWorld &world,Body body,V3 goal,float seconds,const KinematicMotorSettings &s,MoveOptions options){
     positive(seconds);positive(s.maxSpeedMps);positive(s.accelerationMps2);positive(s.arrivalToleranceMetres);vectorCheck(goal);

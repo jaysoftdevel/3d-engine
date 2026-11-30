@@ -25,6 +25,11 @@ struct BodySettings {
 struct MassProperties { double massKg=0, volumeM3=0; V3 inertiaDiagonalKgM2; double inverseMassPerKg=0; };
 struct RayHit { Body body; float fraction=1; V3 position; V3 normal; };
 struct Contact { Body a,b; bool began=true; V3 position,normal; bool sensor=false; };
+struct ContactMotion {
+    Body a,b;
+    V3 position;
+    float normalImpulseNs{}, slidingSpeedMps{};
+};
 struct QueryFilter { Body ignore{}; bool includeSensors=false; };
 struct MoveOptions { bool block=true; float skinMetres=.002f; Body ignore{}; };
 struct MovementResult {
@@ -35,6 +40,7 @@ struct WorldSettings {
     V3 gravityMps2{0,-9.80665f,0}; unsigned workers=0;
     double fixedStepSeconds=1./120; unsigned maxStepsPerAdvance=32, maxBodies=8192;
     float airDensityKgM3=1.225f; V3 windMps{};
+    bool collectContactMotion=false;
 };
 struct AdvanceResult { unsigned steps=0; double simulatedSeconds=0, pendingSeconds=0; float interpolationAlpha=0; bool behind=false; };
 struct PhysicsStatistics { uint64_t simulationSteps=0; double simulatedSeconds=0; unsigned bodies=0; };
@@ -75,7 +81,10 @@ public:
     // Frame-time accumulator. The callback runs once before each fixed simulation tick.
     AdvanceResult advance(double frameSeconds,const std::function<void(PhysicsWorld &,float)> &beforeTick={});
     void resetClock(); PhysicsStatistics statistics() const;
-    std::vector<Contact> contacts(); static const char *backend();
+    std::vector<Contact> contacts();
+    // Physics-thread view of the last step. Valid until the next step or world destruction.
+    std::span<const ContactMotion> contactMotion() const;
+    static const char *backend();
 };
 struct KinematicMotorSettings { float maxSpeedMps=4, accelerationMps2=8, arrivalToleranceMetres=.001f; };
 class KinematicMotor {
