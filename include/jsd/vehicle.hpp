@@ -10,6 +10,9 @@ struct WheelSupport {
 // The caller excludes its own chassis through QueryFilter::ignore.
 std::optional<WheelSupport> wheelSupport(const PhysicsWorld&,V3 hub,V3 axle,float radius,
     const std::function<float(float,float)>& terrain={},QueryFilter filter={});
+// Pitch and roll a rigid render basis towards the previously sampled ground.
+// Preserves its hub position and projects its heading onto the blended support plane.
+Mat4 groundAlignedBasis(const Mat4& basis, V3 normal, float amount);
 class SuspensionSpring {
     double position_=0,velocity_=0;
 public:

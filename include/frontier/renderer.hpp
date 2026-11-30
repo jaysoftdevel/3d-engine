@@ -11,7 +11,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.47";
+inline constexpr const char *Version = "0.5.48";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -88,6 +88,8 @@ struct Material {
     float indirectSpecular = 1;
     // Optional sparse, repeating opaque material. Ordinary maps can provide a coarse fallback.
     VirtualTextureId virtualTexture{};
+    // Normalized diffuse wrap for thin foliage and skin under the directional light.
+    float diffuseWrap = 0;
 };
 // Screen-width, depth-tested engineering guides, composited after temporal AA.
 struct LineSegment { V3 a{},b{}; Color color{}; float width=1; };

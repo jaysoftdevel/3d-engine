@@ -9,7 +9,7 @@ uniform sampler2D source,depthMap,normalMap,surfaceMap,aoMap,albedoMap,brdfMap,d
 uniform int denoiseDirect,physicalLighting,customLighting;
 uniform samplerCube environmentMap,irradianceMap;
 uniform mat4 view,invView;uniform vec4 projectionXY;uniform vec2 depthTerms;
-uniform int aoEnabled,giSamples,reflectionSteps,iblEnabled,giMode,lightingPass;
+uniform int occlusionMode,giSamples,reflectionSteps,iblEnabled,giMode,lightingPass;
 uniform vec3 skyColor,groundColor;uniform float environmentRotation,ambientIntensity;
 uniform float fogDensity,viewDistance,storm;
 uniform samplerBuffer rayGeometry;
@@ -104,6 +104,24 @@ vec3 resolveLobe(vec3 world,vec3 ray,float rough,vec2 weights,vec4 hit,vec4 worl
  return mix(fallback,radianceAt(hit.xy,lod),confidence);
 }
 float specularOcclusion(float nv,float ao,float rough){return clamp(pow(nv+ao,exp2(-16.*rough-1.))-1.+ao,0.,1.);}
+float contactOcclusion(vec3 p,vec3 n){
+ float distance=-p.z;
+ if(distance>=32.)return 1.;
+ // Sample a small world-space neighbourhood and reject distant silhouette depth.
+ const vec2 directions[4]=vec2[4](vec2(.36,.76),vec2(-.72,.33),vec2(-.41,-.63),vec2(.74,-.32));
+ vec2 spread=projectionXY.xy*(.40/max(distance,.12));
+ float covered=0.;
+ for(int i=0;i<4;++i){
+  vec2 uv=texcoord+directions[i]*spread;
+  if(any(lessThanEqual(uv,vec2(0)))||any(greaterThanEqual(uv,vec2(1))))continue;
+  vec3 offset=position(uv,texture(depthMap,uv).r)-p;
+  float squared=dot(offset,offset);
+  float support=clamp(1.-squared*1.5625,0.,1.);
+  float hemisphere=clamp((dot(offset,n)-.032)*1.35*inversesqrt(max(squared,.0036)),0.,1.);
+  covered+=hemisphere*support;
+ }
+ return 1.-covered*.16*(1.-smoothstep(18.,32.,distance));
+}
 void main(){
  ivec2 pixel=min(ivec2(texcoord*vec2(textureSize(depthMap,0))),textureSize(depthMap,0)-1);
  float depth=texelFetch(depthMap,pixel,0).r;
@@ -111,15 +129,18 @@ void main(){
  vec4 normalSample=texelFetch(normalMap,pixel,0);
  vec3 p=position(texcoord,depth),nw=normalize(normalSample.xyz*2.-1.),n=normalize(mat3(view)*nw),v=normalize(-p);
  vec3 world=(invView*vec4(p,1)).xyz;vec4 surface=texelFetch(surfaceMap,pixel,0),albedo=texelFetch(albedoMap,pixel,0);
- float rough=surface.x,metal=surface.y,ao=aoEnabled!=0?texture(aoMap,texcoord).r:1.;
+ float rough=surface.x,metal=surface.y;
+ float ao=occlusionMode==1?texture(aoMap,texcoord).r:
+     occlusionMode==2&&lightingPass==0?contactOcclusion(p,n):1.;
  float coat=albedo.a,coatRough=clamp(normalSample.a,.06,1.);
  float indirectSpecular=unpackIndirectSpecular(surface.a);
  if(lightingPass==0){
   vec3 base=radianceAt(texcoord,0.);
+  if(customLighting!=0){outputColor=vec4(clamp(base*(.4+.6*ao),vec3(0),vec3(60000)),1);return;}
   vec3 vw=normalize(mat3(invView)*v);
   float transmission=1.-clamp(smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(p))*fogDensity,0.,1.);
-  vec3 result=customLighting!=0?base*(.4+.6*ao):base+
-   indirectLighting(albedo.rgb,nw,vw,rough,metal,world,surface.z,coat,coatRough,indirectSpecular,true)*ao*transmission;
+  vec3 indirect=indirectLighting(albedo.rgb,nw,vw,rough,metal,world,surface.z,coat,coatRough,indirectSpecular,true);
+  vec3 result=mix(mix(groundColor,skyColor,.65),base+indirect*ao,transmission);
   outputColor=vec4(clamp(result,vec3(0),vec3(60000)),1);return;
  }
  if(lightingPass==1){vec3 bounce=vec3(0);float total=0.;

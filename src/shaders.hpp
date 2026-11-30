@@ -141,13 +141,18 @@ uniform vec3 eye,sun,sunColor,skyColor,groundColor,emissive;uniform float sunInt
 uniform sampler2D albedoMap,emissiveMap;uniform samplerBuffer lightData;uniform usamplerBuffer lightGrid,lightIndices;
 uniform int textured,hasEmissive,textureProjection,alphaMode,doubleSided,localLightCount,lightGridWidth,physicalLighting;
 layout(location=0)out vec4 color;
-)GLSL") + grazingTransmission + lighting::emitterShape + R"GLSL(
+)GLSL") + grazingTransmission + lighting::reflectance + lighting::emitterShape + R"GLSL(
 vec3 safe(vec3 v,vec3 fallback){float d=dot(v,v);return d>1e-12?v*inversesqrt(d):fallback;}
 vec2 mapUV(){vec3 n=abs(N);return textureScale*(textureProjection==0?texcoord:n.y>=n.x&&n.y>=n.z?P.xz:n.x>=n.z?P.zy:P.xy);}
-vec3 shade(vec3 base,vec3 n,vec3 v,vec3 l,vec3 highlight,float pr,float pm){float nl=max(dot(n,l),0.);vec3 h=safe(v+highlight,n);float spec=pow(max(dot(n,h),0.),mix(8.,48.,1.-clamp(pr,0.,1.)));return (base*mix(.31831,.18,clamp(pm,0.,1.))+spec*(.025+.12*pm))*nl;}
+vec3 shade(vec3 base,vec3 n,vec3 v,vec3 l,vec3 highlight,float pr,float pm,float wrap){
+ float cosine=dot(n,l);
+ vec3 h=safe(v+highlight,n);
+ float spec=pow(max(dot(n,h),0.),mix(8.,48.,1.-clamp(pr,0.,1.)));
+ return base*mix(.31831,.18,clamp(pm,0.,1.))*wrappedDiffuse(cosine,wrap)+spec*(.025+.12*pm)*max(cosine,0.);
+}
 )GLSL" + proceduralSurfaceCode + R"GLSL(
-void main(){vec2 uv=mapUV();vec4 base=tint;if(textured!=0)base*=texture(albedoMap,uv);if(alphaMode==1&&base.a<alphaCutoff)discard;vec3 n=safe(N,vec3(0,1,0));if(doubleSided!=0&&!gl_FrontFacing)n=-n;float pr=roughness,pm=metallic;if(surfaceKind!=0)proceduralSurface(base.rgb,n,pr,pm);vec3 v=safe(eye-P,n),sunRay=safe(sun,n);vec3 lit=base.rgb*(physicalLighting!=0?vec3(0):mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.5)+shade(base.rgb,n,v,sunRay,sunRay,pr,pm)*sunColor*sunIntensity;
-if(localLightCount>0){ivec2 tile=ivec2(gl_FragCoord.xy)/16;uvec2 range=texelFetch(lightGrid,tile.y*lightGridWidth+tile.x).rg;for(uint i=0u;i<128u;i++){if(i>=range.y)break;int index=int(texelFetch(lightIndices,int(range.x+i)).r)*lightTexels;vec4 a=texelFetch(lightData,index),b=texelFetch(lightData,index+1),c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);vec3 delta=a.xyz-P;float dd=dot(delta,delta);if(dd>=a.w*a.w||dd<.000001)continue;float dist=sqrt(dd);vec3 l=delta/dist;float q=dd/(a.w*a.w),fall=max(1.-q*q,0.);float attenuation=d.z>.5?1./max(dd,d.w*d.w):fall*fall/(dd+1.);if(spotEmitter(d.y))attenuation*=smoothstep(c.w,d.x,dot(-l,safe(c.xyz,vec3(0,-1,0))));vec3 highlight=safe(emitterAlongRay(index,d.y,delta,reflect(-v,n)),l);lit+=shade(base.rgb,n,v,l,highlight,pr,pm)*b.rgb*b.w*attenuation;}}
+void main(){vec2 uv=mapUV();vec4 base=tint;if(textured!=0)base*=texture(albedoMap,uv);if(alphaMode==1&&base.a<alphaCutoff)discard;vec3 n=safe(N,vec3(0,1,0));if(doubleSided!=0&&!gl_FrontFacing)n=-n;float pr=roughness,pm=metallic;if(surfaceKind!=0)proceduralSurface(base.rgb,n,pr,pm);base.rgb=physicalReflectance(base.rgb,alphaMode);vec3 v=safe(eye-P,n),sunRay=safe(sun,n);vec3 lit=base.rgb*(physicalLighting!=0?vec3(0):mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.5)+shade(base.rgb,n,v,sunRay,sunRay,pr,pm,diffuseWrap)*sunColor*sunIntensity;
+if(localLightCount>0){ivec2 tile=ivec2(gl_FragCoord.xy)/16;uvec2 range=texelFetch(lightGrid,tile.y*lightGridWidth+tile.x).rg;for(uint i=0u;i<128u;i++){if(i>=range.y)break;int index=int(texelFetch(lightIndices,int(range.x+i)).r)*lightTexels;vec4 a=texelFetch(lightData,index),b=texelFetch(lightData,index+1),c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);vec3 delta=a.xyz-P;float dd=dot(delta,delta);if(dd>=a.w*a.w||dd<.000001)continue;float dist=sqrt(dd);vec3 l=delta/dist;float q=dd/(a.w*a.w),fall=max(1.-q*q,0.);float attenuation=d.z>.5?1./max(dd,d.w*d.w):fall*fall/(dd+1.);if(spotEmitter(d.y))attenuation*=smoothstep(c.w,d.x,dot(-l,safe(c.xyz,vec3(0,-1,0))));vec3 highlight=safe(emitterAlongRay(index,d.y,delta,reflect(-v,n)),l);lit+=shade(base.rgb,n,v,l,highlight,pr,pm,0.)*b.rgb*b.w*attenuation;}}
 vec3 e=emissive*surfaceEmission();if(hasEmissive!=0)e*=texture(emissiveMap,uv).rgb;lit+=e;
 float opacity=glassAlpha(base.a,alphaMode,n,v);
 if(thinGlass(alphaMode)){
@@ -182,7 +187,7 @@ vec4 mapped(sampler2D map){
  }
  return texture(map,P.zy*textureScale)*w.x+texture(map,P.xz*textureScale)*w.y+texture(map,P.xy*textureScale)*w.z;
 }
-)GLSL" + virtualTextureCode + proceduralSurfaceCode + lighting::shadows + lighting::probes + lighting::ambient + lighting::surfaceFlags + lighting::layers + lighting::emitterShape + lighting::direct + R"GLSL(
+)GLSL" + virtualTextureCode + proceduralSurfaceCode + lighting::shadows + lighting::probes + lighting::ambient + lighting::surfaceFlags + lighting::reflectance + lighting::layers + lighting::emitterShape + lighting::direct + R"GLSL(
 void applyMicroDetail(inout vec3 base,inout vec3 n,inout float rough){
  if(detailCellsPerMetre==0.)return;
  vec3 point=surfaceUV!=0?vec3(texcoord,0):surfaceWorld!=0?P:L;
@@ -265,6 +270,7 @@ float r=clamp(sqrt(pow(roughness*orm.g,2.)+variance*.52),.06,1.),metal=clamp(met
 if(surfaceKind!=0)proceduralSurface(base,n,r,metal);
 applyMicroDetail(base,n,r);
 materialLayers(base,r,metal,n,orm.a,variance);
+base=physicalReflectance(base,alphaMode);
 // Pixel-sized changes in curvature can turn a specular lobe into an on/off highlight.
 vec3 nx=dFdx(n),ny=dFdy(n);
 float footprint=min(.082,(dot(nx,nx)+dot(ny,ny))*.23);
@@ -277,11 +283,11 @@ vec3 lit=glass?base*mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.38:
  deferIndirect!=0?vec3(0):indirectLighting(base,n,v,r,metal,P,orm.r,coatAmount,coatRoughness,indirectSpecular,false);
 if(sunIntensity!=0.){
  vec3 l=normalize(sun);
- if(dot(n,l)>0.){
+ if(dot(n,l)>-diffuseWrap){
   float visibility=shadow(geometricNormal);
   if(receiveShadow!=0 && shadowQuality==2 && visibility>.98 && linearDepths.y<16. && dot(geometricNormal,l)>.19)
    visibility=mix(contactVisibility(geometricNormal,l,.20,5),visibility,smoothstep(7.,16.,linearDepths.y));
-  lit+=layeredBrdf(base,n,v,l,r,metal)*sunColor*sunIntensity*visibility;
+  lit+=layeredBrdf(base,n,v,l,r,metal,diffuseWrap)*sunColor*sunIntensity*visibility;
  }
 }
 vec3 local=localLighting(base,n,v,r,metal);direct=vec4(clamp(local,vec3(0),vec3(60000)),1);lit+=local;
@@ -292,7 +298,11 @@ if(glass){
  vec3 reflected=probeSpecular(backgroundSpecular(ray,r),P,ray,r,probeWeights(P,true));
  lit=thinGlassColor(lit,reflected,clamp(baseColor.a,0.,1.),thinGlassReflection(geometricNormal,v),opacity);
 }
-float fog=smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(P-eye))*fogDensity;lit=mix(lit,mix(groundColor,skyColor,.65),clamp(fog,0.,1.));color=vec4(clamp(lit,vec3(0),vec3(60000)),alphaMode>=2?surfaceAlpha(opacity):1.);normal=vec4(n*.5+.5,coatRoughness);albedo=vec4(base,coatAmount);surface=vec4(r,metal,orm.r,packSurfaceFlags(indirectSpecular,reactive!=0||alphaMode>=2));motion=vec4(currentClip.xy/currentClip.w*.5-previousClip.xy/previousClip.w*.5,linearDepths);}
+if(deferIndirect==0 && fogDensity>0.){
+ float fog=smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(P-eye))*fogDensity;
+ lit=mix(lit,mix(groundColor,skyColor,.65),clamp(fog,0.,1.));
+}
+color=vec4(clamp(lit,vec3(0),vec3(60000)),alphaMode>=2?surfaceAlpha(opacity):1.);normal=vec4(n*.5+.5,coatRoughness);albedo=vec4(base,coatAmount);surface=vec4(r,metal,orm.r,packSurfaceFlags(indirectSpecular,reactive!=0||alphaMode>=2));motion=vec4(currentClip.xy/currentClip.w*.5-previousClip.xy/previousClip.w*.5,linearDepths);}
 )GLSL";
 inline const char *shadowFragment = R"GLSL(#version 330 core
 in vec2 texcoord;in vec4 tint;uniform sampler2D albedoMap;uniform int alphaMode,textured;uniform float alphaCutoff;

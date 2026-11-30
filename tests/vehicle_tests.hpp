@@ -29,6 +29,19 @@ template <class Check> void vehicleTests(Check check) {
     wheel.advance({2, 3, 0}, right, up, 1);
     check(wheel.angle() == 0, "suspension movement and sideways drift do not spin grounded wheels");
     V3 normal = rf::normalized({0, 1, -.5f});
+    const auto bank=rf::normalized({.21f,1,-.36f});
+    const V3 hub{1.5f,.4f,23.f};
+    const auto aligned=groundAlignedBasis(rf::compose(hub),bank,1.f);
+    check(rf::distance(rf::transformPoint(aligned,{}),hub)<1e-6f &&
+          rf::distance(rf::transformVector(aligned,{0,1,0}),bank)<1e-6f &&
+          std::abs(rf::dot(rf::transformVector(aligned,{0,0,1}),bank))<1e-6f,
+          "wheel banks into the ground plane without moving its hub");
+    const float single=rf::dampingWeight(8.5f,.14f);
+    float partitioned=0.f;
+    for (float dt:{.012f,.020f,.077f,.031f})
+        partitioned=rf::mix(partitioned,1.f,rf::dampingWeight(8.5f,dt));
+    check(std::abs(single-partitioned)<1e-6f && rf::dampingWeight(8.5f,0.f)==0.f,
+          "exponential response depends on elapsed time instead of the frame partition");
     wheel.reset({}, right, normal);
     wheel.advance({0, 2, 4}, right, normal, 1);
     check(std::abs(wheel.signedDistance() - std::sqrt(20.)) < 1e-6,

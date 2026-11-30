@@ -106,8 +106,8 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
         schedule(tessShadowProgram,tessellated,shader::tessVertex, "#version 400 core\nvoid main(){}",
                                     shader::tessControl, shader::tessEvaluation);
     }
-    schedule(aoProgram,settings().ambientOcclusion!=Quality::Off,shader::fullscreen, shader::aoFragment);
-    schedule(aoBlurProgram,settings().ambientOcclusion!=Quality::Off,shader::fullscreen, shader::aoBlur);
+    schedule(aoProgram,settings().ambientOcclusion>=Quality::Medium,shader::fullscreen, shader::aoFragment);
+    schedule(aoBlurProgram,settings().ambientOcclusion>=Quality::Medium,shader::fullscreen, shader::aoBlur);
     schedule(lightingProgram,!minimalFrame(),shader::fullscreen, shader::hybridLightingFragment);
     schedule(dofProgram,settings().depthOfField!=Quality::Off ||
         (warmup==ShaderWarmup::Driving && !minimalFrame()),shader::fullscreen,shader::dofFragment);
@@ -406,6 +406,7 @@ SettingsReport Renderer::setSettings(GraphicsSettings s) {
             old.antiAliasing != next.effective.antiAliasing ||
             old.msaaSamples != next.effective.msaaSamples || old.shadows != next.effective.shadows ||
             (old.ambientOcclusion == Quality::Off) != (next.effective.ambientOcclusion == Quality::Off) ||
+            (old.ambientOcclusion >= Quality::Medium) != (next.effective.ambientOcclusion >= Quality::Medium) ||
             (old.depthOfField == Quality::Off) != (next.effective.depthOfField == Quality::Off) ||
             (old.volumetricFog == Quality::Off) != (next.effective.volumetricFog == Quality::Off) ||
             (old.motionBlur == Quality::Off) != (next.effective.motionBlur == Quality::Off) ||
@@ -611,7 +612,7 @@ void Renderer::submit(const Draw &draw) {
         if (!std::isfinite(f))
             throw std::invalid_argument("Nonfinite draw state");
     for(float f:{draw.material.wetness,draw.material.dust,draw.material.sheen,draw.material.wetnessVariation,
-                 draw.material.grazingOpacity,draw.material.glassReflectance,draw.material.indirectSpecular})
+                 draw.material.grazingOpacity,draw.material.glassReflectance,draw.material.indirectSpecular,draw.material.diffuseWrap})
         if(!std::isfinite(f)||f<0||f>1)throw std::invalid_argument("Invalid material layer weight");
     if (unsigned(draw.material.waterMotion)>unsigned(WaterMotion::Ripple) ||
         !std::isfinite(draw.material.waveStrength) || draw.material.waveStrength<0.f || draw.material.waveStrength>4.f)

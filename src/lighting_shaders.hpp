@@ -2,6 +2,17 @@
 #include <string>
 #include "sky_shader.hpp"
 namespace rf::gfx::lighting {
+inline const char* reflectance=R"REFLECTANCE(
+uniform float diffuseWrap;
+vec3 physicalReflectance(vec3 base,int mode){
+ // ORM and light emission are separate from linear color reflectance.
+ return mode<2?clamp(base,vec3(.008),vec3(.88)):base;
+}
+float wrappedDiffuse(float cosine,float wrap){
+ float normalization=1.+wrap;
+ return max(cosine+wrap,0.)/(normalization*normalization);
+}
+)REFLECTANCE";
 inline const char* probes=R"PROBE(
 uniform samplerCube localProbe,localIrradiance;
 uniform vec3 probePosition,probeExtent;
@@ -273,7 +284,7 @@ vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
    if(reach>=.08)visibility=contactVisibility(geometricNormal,delta/dist,min(dist,reach),shadowQuality>=3?12:7);
   }
  }
- return layeredBrdf(base,n,v,delta/dist,r,metal)*b.rgb*b.w*attenuation*visibility;
+ return layeredBrdf(base,n,v,delta/dist,r,metal,0.)*b.rgb*b.w*attenuation*visibility;
 }
 vec3 localLighting(vec3 base,vec3 n,vec3 v,float r,float metal){
  if(localLightCount==0)return vec3(0);
@@ -313,8 +324,8 @@ void layerFrame(vec3 n){
  vec3 dp1=dFdx(P),dp2=dFdy(P);vec2 uv1=dFdx(texcoord),uv2=dFdy(texcoord);vec3 flow=dp2*uv1.x-dp1*uv2.x;
  layerTangent=safeNormal(flow-n*dot(n,flow),fallback);
 }
-vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal){
- vec3 specularL=emitterRadius>0.?emitterSpecular:l,h=safeNormal(v+specularL,n);float nl=max(dot(n,l),0.),specularNl=max(dot(n,specularL),0.),nv=clamp(dot(n,v),.001,1.),nh=clamp(dot(n,h),0.,1.),vh=clamp(dot(v,h),0.,1.);
+vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal,float wrap){
+ vec3 specularL=emitterRadius>0.?emitterSpecular:l,h=safeNormal(v+specularL,n);float cosine=dot(n,l),nl=max(cosine,0.),specularNl=max(dot(n,specularL),0.),nv=clamp(dot(n,v),.001,1.),nh=clamp(dot(n,h),0.,1.),vh=clamp(dot(v,h),0.,1.);
  float a=min(1.,max(r*r,.0036)+emitterRadius/max(2.*emitterDistance,.001)),a2=a*a,denom=nh*nh*(a2-1.)+1.;
  float D=a2/max(3.14159265*denom*denom,1.e-10);
  if(abs(anisotropy)>.001){vec3 t=layerTangent,b=cross(n,t);
@@ -324,7 +335,8 @@ vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal){
  float k=pow(r+1.,2.)/8.,G=nv/(nv*(1.-k)+k)*specularNl/max(specularNl*(1.-k)+k,.001);
  vec3 f0=mix(vec3(.04),base,metal),F=f0+(1.-f0)*pow(1.-vh,5.);
  float coatF=.04+.96*pow(1.-vh,5.);
- vec3 value=((1.-F)*(1.-metal)*base/3.14159265*nl+D*G*F/max(4.*nv,.001))*(1.-coatAmount*coatF);
+ float diffuse=wrappedDiffuse(cosine,wrap);
+ vec3 value=((1.-F)*(1.-metal)*base/3.14159265*diffuse+D*G*F/max(4.*nv,.001))*(1.-coatAmount*coatF);
  if(coatAmount>0.){
   float coatAlpha=min(1.,coatRoughness*coatRoughness+emitterRadius/max(2.*emitterDistance,.001));
   value+=brdf(vec3(.04),n,v,specularL,sqrt(coatAlpha),1.)*coatAmount;

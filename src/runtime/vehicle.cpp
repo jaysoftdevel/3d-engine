@@ -15,6 +15,15 @@ V3 tangent(V3 center, V3 axle, V3 normal) {
     return rf::normalized(result);
 }
 }
+Mat4 groundAlignedBasis(const Mat4& basis, V3 normal, float amount) {
+    if (amount <= 0.f) return basis;
+    const auto up=rf::normalized(rf::mix(rf::transformVector(basis,{0,1,0}),normal,rf::clamp(amount)));
+    const auto forward=rf::normalized(rf::projectOnPlane(rf::transformVector(basis,{0,0,1}),up));
+    if (rf::dot(up,up)<.5f || rf::dot(forward,forward)<.5f) return basis;
+    const auto right=rf::cross(up,forward);
+    return {{right.x,right.y,right.z,0,up.x,up.y,up.z,0,forward.x,forward.y,forward.z,0,
+             basis.m[12],basis.m[13],basis.m[14],1}};
+}
 void SuspensionSpring::update(double target,double seconds,double hz){
  if(!std::isfinite(target+seconds+hz)||seconds<=0||seconds>.25||hz<=0)
   throw std::invalid_argument("Invalid suspension spring step");
@@ -26,7 +35,7 @@ std::optional<WheelSupport> wheelSupport(const PhysicsWorld&world,V3 hub,V3 axle
  const std::function<float(float,float)>&terrain,QueryFilter filter){
  if(!finite(hub)||!finite(axle)||!std::isfinite(radius)||radius<=0||rf::length(axle)<.1f)
   throw std::invalid_argument("Invalid wheel support probe");
- axle=rf::normalized(axle);V3 up=rf::normalized(V3{0,1,0}-axle*axle.y);
+ axle=rf::normalized(axle);V3 up=rf::normalized(rf::projectOnPlane({0,1,0},axle));
  if(up.y<.1f)throw std::invalid_argument("Wheel axle too vertical for suspension probe");
  V3 forward=rf::normalized(rf::cross(axle,up));
  struct Sample {float offset=0;std::optional<WheelSupport> contact;};

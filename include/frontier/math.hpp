@@ -48,6 +48,14 @@ inline float mix(float a, float b, float t) {
 inline V3 mix(V3 a, V3 b, float t) {
     return a + (b - a) * t;
 }
+// The rate is in inverse seconds. Use the elapsed step, including fractional frames.
+inline float dampingWeight(float rate, float seconds) {
+    return -std::expm1(-std::max(0.f, rate) * std::max(0.f, seconds));
+}
+// The caller supplies a unit normal.
+inline V3 projectOnPlane(V3 value, V3 unitNormal) {
+    return value - unitNormal * dot(value, unitNormal);
+}
 inline V3 forward(float yaw, float pitch = 0) {
     return {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
 }

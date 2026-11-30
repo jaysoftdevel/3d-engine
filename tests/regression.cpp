@@ -114,6 +114,52 @@ int main(int argc, char **argv) {
         if (argc > 1 && std::string(argv[1]) == "--graphics") {
             Platform platform(true, 640, 360);
             {
+                auto settings=GraphicsSettings::legacy();
+                settings.globalIllumination=GlobalIllumination::AmbientProbe;
+                Renderer ground(platform,settings);
+                const Camera eye{{1.8f,1.15f,-2.2f},normalized(V3{-1.8f,-.65f,5.4f}),50,.06f,std::nullopt};
+                Environment room;
+                room.sunIntensity=0.f;
+                room.ambientIntensity=.88f;
+                room.fogDensity=0.f;
+                const auto render=[&](bool contact) {
+                    settings.ambientOcclusion=contact?Quality::Low:Quality::Off;
+                    ground.setSettings(settings);
+                    ground.begin(eye,room);
+                    ground.primitive(Primitive::Box,{{0,-.15f,4},{7,.30f,7},0},{{.54f,.49f,.41f,1}});
+                    ground.primitive(Primitive::Box,{{0,.82f,3.4f},{1.6f,1.64f,1.55f},0},{{.46f,.41f,.36f,1}});
+                    ground.end();
+                    ground.check();
+                    std::ostringstream image;
+                    ground.screenshot(image);
+                    return image.str();
+                };
+                const auto unoccluded=render(false);
+                const auto before=ground.statistics();
+                const auto occluded=render(true);
+                test(unoccluded!=occluded && ground.statistics().postPasses==before.postPasses &&
+                     ground.statistics().drawCalls==before.drawCalls,
+                     "contact occlusion grounds objects in the existing lighting pass");
+
+                room.ambientIntensity=0.f;
+                room.sunIntensity=2.f;
+                room.sunDirection={.94f,0,.34f};
+                const auto leaf=[&](float wrap) {
+                    ground.begin({{0,0,-3},{0,0,1},50,.06f,std::nullopt},room);
+                    Material material{{.26f,.45f,.11f,1}};
+                    material.diffuseWrap=wrap;
+                    ground.primitive(Primitive::Box,{{0,0,2},{2,2,1},0},material);
+                    ground.end();
+                    ground.check();
+                    std::ostringstream image;
+                    ground.screenshot(image);
+                    const auto bytes=image.str();
+                    const auto midpoint=(platform.height/2*platform.width+platform.width/2)*3;
+                    return static_cast<unsigned char>(bytes[bytes.size()-platform.width*platform.height*3+midpoint+1]);
+                };
+                test(leaf(.56f)>leaf(0.f),"directional diffuse wrap softly lights the back of foliage");
+            }
+            {
                 const auto render = [](Renderer& active) {
                     const std::array<Vertex,3> triangle{{
                         {{-.7f,-.7f,0},{0,0,-1}},{{0,.7f,0},{0,0,-1}},{{.7f,-.7f,0},{0,0,-1}}

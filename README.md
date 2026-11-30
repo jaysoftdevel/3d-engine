@@ -1,8 +1,12 @@
-# JSD Game Engine 0.5.47
+# JSD Game Engine 0.5.48
 
 An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
 
 **No compiled executables, libraries, object files, Gradle wrapper JARs or build caches are distributed.** All engine, SDL2 and Jolt code is built locally; cgltf/stb/SMAA source is compiled as part of the engine. Images, meshes and audio are runtime input data.
+
+Version 0.5.48 bounds linear opaque reflectance and adds directional diffuse wrap for thin foliage and skin. Low ambient occlusion samples four nearby depths in the ambient lighting pass. The same pass applies distance haze to the combined direct and indirect result. Grounded vehicle render bases can blend towards an existing support plane, while exponential damping uses elapsed time for movement and camera transitions.
+
+Use the green channel of an existing ORM map for local roughness variation, red for material occlusion and blue for metalness. Alpha can carry retained water. Author diffuse wrap as `Material::diffuseWrap` or the optional `engine.diffuseWrap` value in a JSD project material. Zero selects Lambertian cosine weighting. A value around 0.3 works for thin leaf material with the light behind it.
 
 Version 0.5.47 adds a Windows platform option for a Mesa OpenGL driver backed by Direct3D 12. Indexed and non-indexed mesh draws share instance buffer storage on drivers that support base-instance draws. Render profiles can track instance uploads and buffer allocations. Combined Apex Relay updates include a native Windows build and rollback verifier.
 

@@ -269,7 +269,7 @@ struct Renderer::Impl {
     void drawParticles();
     void drawImages();
     std::vector<Draw> commands;
-    using BatchKey = std::array<unsigned, 44>;
+    using BatchKey = std::array<unsigned, 45>;
     struct PreparedDraw {
         const Draw *source;
         const GpuMesh *mesh;

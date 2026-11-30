@@ -144,7 +144,7 @@ void Renderer::Impl::allocate() {
         if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
             throw std::runtime_error("Incomplete shadow framebuffer");
     }
-    if (settings().ambientOcclusion != Quality::Off) {
+    if (settings().ambientOcclusion >= Quality::Medium) {
         aoRaw = target(0x822D, 0x1903);
         aoA = target(0x822D, 0x1903);
         aoB = target(0x822D, 0x1903);
@@ -312,6 +312,7 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
     scalar(p,"grazingOpacity",m.grazingOpacity);
     scalar(p,"glassIOR",m.glassIOR);
     scalar(p,"glassReflectance",m.glassReflectance);
+    scalar(p,"diffuseWrap",m.diffuseWrap);
     if(p==minimalProgram){scalar(p,"normalScale",m.normalScale);scalar(p,"windStrength",m.windStrength);scalar(p,"alphaCutoff",m.alphaCutoff);integer(p,"alphaMode",int(m.alphaMode));integer(p,"doubleSided",m.doubleSided);integer(p,"textureProjection",int(m.projection));scalar(p,"textureScale",m.textureScale);scalar(p,"roughness",std::clamp(m.roughness*(procedural?1:constantOrm.y),.06f,1.f));scalar(p,"metallic",std::clamp(m.metallic*(procedural?1:constantOrm.z),0.f,1.f));vector(p,"emissive",{m.emissive.r,m.emissive.g,m.emissive.b});auto a=textures.find(m.albedoTexture.value),e=textures.find(m.emissiveTexture.value);integer(p,"textured",!procedural&&a!=textures.end());integer(p,"hasEmissive",e!=textures.end());sampler(p,"albedoMap",a==textures.end()?0:a->second.object,0);sampler(p,"emissiveMap",e==textures.end()?0:e->second.object,1);return;}
     scalar(p,"wetness",m.wetness);scalar(p,"dust",m.dust);scalar(p,"sheen",m.sheen);scalar(p,"anisotropy",m.anisotropy);
     const bool lowest=settings().textureQuality==TextureQuality::Lowest;
@@ -498,7 +499,7 @@ void Renderer::Impl::prepareCommands() {
                         bits(a.occlusionStrength),unsigned(a.surface),a.surfaceSeed,unsigned(a.surfaceWorld),bits(a.wetness),bits(a.dust),bits(a.sheen),bits(a.anisotropy),unsigned(a.surfaceUV),
                         bits(a.detail.cellsPerMetre),bits(a.detail.color),bits(a.detail.relief),bits(a.detail.roughness),
                         bits(a.wetnessVariation),bits(a.grazingOpacity),bits(a.glassIOR),bits(a.glassReflectance),
-                        unsigned(a.waterMotion),bits(a.waveStrength),bits(a.indirectSpecular)};
+                        unsigned(a.waterMotion),bits(a.waveStrength),bits(a.indirectSpecular),bits(a.diffuseWrap)};
     };
     const auto &meshLookup = std::as_const(meshes);
     const auto &motionLookup = std::as_const(previousModels);
@@ -937,7 +938,8 @@ void Renderer::Impl::pipeline() {
     integer(lightingProgram,"hybridReflection",settings().reflections!=Quality::Off);integer(lightingProgram,"physicalLighting",physicalLighting);integer(lightingProgram,"customLighting",customMaterialShader);
     vector(lightingProgram,"groundColor",{environment.groundColor.r,environment.groundColor.g,environment.groundColor.b});
     integer(lightingProgram,"giMode",int(settings().globalIllumination));
-    integer(lightingProgram, "aoEnabled", aoB.fbo != 0);
+    const int occlusionMode=aoB.fbo?1:settings().ambientOcclusion==Quality::Low?2:0;
+    integer(lightingProgram, "occlusionMode", occlusionMode);
     integer(lightingProgram, "giSamples",
             (settings().globalIllumination == GlobalIllumination::ScreenSpace||settings().globalIllumination==GlobalIllumination::Hybrid)
                 ? effectSamples(std::array{0,8,12,24,32}[int(settings().illuminationQuality)],7)
