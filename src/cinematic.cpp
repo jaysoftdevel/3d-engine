@@ -2,6 +2,7 @@
 #include "internal.hpp"
 #include "shaders.hpp"
 #include <cstddef>
+#include <numeric>
 #include <stdexcept>
 namespace rf::gfx {
 using namespace vl;
@@ -82,13 +83,18 @@ void Renderer::Impl::drawParticles() {
     gl.DepthMask(0);
     gl.Enable(GL_BLEND);
     gl.BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    std::stable_sort(particleCommands.begin(), particleCommands.end(), [&](auto &a, auto &b) {
-        return dot(a.position - camera.position, camera.direction) >
-               dot(b.position - camera.position, camera.direction);
-    });
+    // Compute each sprite's depth once; the comparator below would otherwise redo this per comparison.
+    std::vector<float> depths(particleCommands.size());
+    for (std::size_t n = 0; n < particleCommands.size(); n++)
+        depths[n] = dot(particleCommands[n].position - camera.position, camera.direction);
+    std::vector<std::size_t> order(particleCommands.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::stable_sort(order.begin(), order.end(),
+                     [&](std::size_t a, std::size_t b) { return depths[a] > depths[b]; });
     std::vector<std::array<float, 16>> gpu;
     gpu.reserve(particleCommands.size());
-    for (auto &p : particleCommands) {
+    for (auto index : order) {
+        auto &p = particleCommands[index];
         gpu.push_back({p.position.x, p.position.y, p.position.z, p.size, p.velocity.x, p.velocity.y,
                        p.velocity.z, p.stretch, p.color.r, p.color.g, p.color.b, p.color.a, p.rotation,
                        p.softness, p.age, float(p.style)});

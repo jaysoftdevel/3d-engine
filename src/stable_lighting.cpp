@@ -178,6 +178,22 @@ void Renderer::Impl::resolveLighting() {
         const bool timed=beginProfile(profile);
         gl.UseProgram(lightingProgram);
         integer(lightingProgram,"lightingPass",pass);
+        const bool feedback=pass==1 && settings().multiBounceIllumination && historyValid;
+        sampler(lightingProgram,"bounceHistory",feedback?state.filtered[previous].texture:0,16);
+        integer(lightingProgram,"useBounceHistory",feedback);
+        if (pass==1) stats.multiBounceIllumination=feedback;
+        const bool world=pass==1 && worldGiActive() && giValid;
+        integer(lightingProgram,"worldGI",world);
+        if (world) {
+            bind(lightingProgram,"giVolume",giVolume[giCurrent],17,0x806F);
+            vector(lightingProgram,"giOrigin",giOrigin);
+            scalar(lightingProgram,"giVoxel",giVoxel);
+            const int rays=std::clamp(effectSamples(std::array{0,8,12,24,32}[int(settings().illuminationQuality)],7)/3,2,10);
+            integer(lightingProgram,"giRays",rays);
+            integer(lightingProgram,"giSteps",settings().illuminationQuality>=Quality::High?16:12);
+            integer(lightingProgram,"giFrame",int(frameIndex&1023u));
+            stats.worldIllumination=true;
+        }
         // The resolve draws bind different inputs to these texture units.
         sampler(lightingProgram,"source",lit.texture,0);
         sampler(lightingProgram,"depthMap",sceneDepth,1);

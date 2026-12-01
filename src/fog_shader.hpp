@@ -4,21 +4,44 @@ namespace rf::gfx::lighting {
 inline const char* volumeFog=R"GLSL(#version 330 core
 in vec2 texcoord;out vec4 color;uniform sampler2D depthMap,shadowMap;
 uniform mat4 invVP,shadowMatrices[4];uniform vec3 eye,sun,sunColor,ambientColor,airAlbedo;
-uniform float density,falloff,intensity,time;uniform int steps,shadows,volumeCount,lightCount;
+uniform float density,falloff,intensity,time;uniform int steps,cascadeCount,volumeCount,lightCount;
+uniform vec4 shadowSplits,shadowBlendStarts;uniform vec3 cameraForward;
 uniform float fogReferenceHeight;
 uniform vec4 volumePosition[8],volumeExtent[8],volumeColor[8],volumeEmission[8],volumeVelocity[8];
 uniform vec4 fogLightPosition[12],fogLightColor[12],fogLightDirection[12],fogLightCone[12];
-uniform mat4 localShadowMatrices[4];uniform int fogLightShadow[12];
+uniform mat4 localShadowMatrices[4];uniform int fogLightShadow[12];uniform vec4 localShadowBlend;
 float lampVisibility(int j,vec3 p){int slot=fogLightShadow[j];if(slot<0)return 1.;
  vec4 q=localShadowMatrices[slot]*vec4(p,1);vec3 uv=q.xyz/q.w*.5+.5;
  if(q.w<=0.||any(lessThan(uv,vec3(.001)))||any(greaterThan(uv,vec3(.999))))return 1.;
- vec2 tile=vec2(float(slot%2)*.5,.5+float(slot/2)*.25);return uv.z-.00025<=texture(shadowMap,tile+uv.xy*vec2(.5,.25)).r?1.:0.;
+ vec2 tile=vec2(float(slot%2)*.5,.5+float(slot/2)*.25);return uv.z-.00025<=texture(shadowMap,tile+uv.xy*vec2(.5,.25)).r?1.:1.-localShadowBlend[slot];
 }
 float hash(ivec3 p){uvec3 q=uvec3(p)*1664525u+1013904223u;q.x+=q.y*q.z;q.y+=q.z*q.x;q.z+=q.x*q.y;q^=q>>16u;return float((q.x^q.y^q.z)>>8u)/16777216.;}
 float field(vec3 p){ivec3 c=ivec3(floor(p));vec3 f=fract(p);f=f*f*(3.-2.*f);float a=mix(hash(c),hash(c+ivec3(1,0,0)),f.x),b=mix(hash(c+ivec3(0,1,0)),hash(c+ivec3(1,1,0)),f.x),d=mix(hash(c+ivec3(0,0,1)),hash(c+ivec3(1,0,1)),f.x),e=mix(hash(c+ivec3(0,1,1)),hash(c+ivec3(1,1,1)),f.x);return mix(mix(a,b,f.y),mix(d,e,f.y),f.z);}
 float phase(float cosine,float g){return (1.-g*g)/(12.56637*pow(max(.01,1.+g*g-2.*g*cosine),1.5));}
-float visibility(vec3 p){if(shadows==0)return 1.;for(int c=0;c<4;c++){vec4 q=shadowMatrices[c]*vec4(p,1);vec3 uv=q.xyz/q.w*.5+.5;
- if(all(greaterThan(uv,vec3(.003)))&&all(lessThan(uv,vec3(.997)))){vec2 tile=vec2(float(c%2)*.5,float(c/2)*.25);return uv.z-.0004<=texture(shadowMap,tile+uv.xy*vec2(.5,.25)).r?1.:.03;}}return 1.;}
+bool sunFogSample(int c,vec3 p,out float visible){
+ vec4 q=shadowMatrices[c]*vec4(p,1);vec3 uv=q.xyz/q.w*.5+.5;
+ if(any(lessThanEqual(uv,vec3(.003)))||any(greaterThanEqual(uv,vec3(.997))))return false;
+ vec2 tile=vec2(float(c%2)*.5,float(c/2)*.25);
+ visible=uv.z-.0004<=texture(shadowMap,tile+uv.xy*vec2(.5,.25)).r?1.:.03;
+ return true;
+}
+float visibility(vec3 p){
+ if(cascadeCount==0)return 1.;
+ float depth=dot(p-eye,cameraForward);
+ for(int c=0;c<cascadeCount;c++){
+  if(depth>=shadowSplits[c])continue;
+  float visible;
+  if(!sunFogSample(c,p,visible))continue;
+  float blend=smoothstep(shadowBlendStarts[c],shadowSplits[c],depth);
+  if(blend>0.){
+   if(c==cascadeCount-1)return mix(visible,1.,blend);
+   float farther;
+   if(sunFogSample(c+1,p,farther))visible=mix(visible,farther,blend);
+  }
+  return visible;
+ }
+ return 1.;
+}
 void main(){float depth=texture(depthMap,texcoord).r;vec4 q=invVP*vec4(texcoord*2.-1.,depth*2.-1.,1);
  vec3 delta=q.xyz/q.w-eye;float distance=min(length(delta),160.),stepSize=distance/float(steps);vec3 ray=normalize(delta),sum=vec3(0);float trans=1.;
  vec3 invRay=(vec3(greaterThanEqual(ray,vec3(0.)))*2.-1.)/max(abs(ray),vec3(.000001));

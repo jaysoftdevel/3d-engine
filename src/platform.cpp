@@ -6,8 +6,11 @@
 #else
 #include <dlfcn.h>
 #endif
+#include <array>
 #include <filesystem>
 #include <stdexcept>
+#include <string>
+#include <type_traits>
 
 namespace vl {
 void GL::load(const std::function<void *(const char *)> &resolve) {
@@ -30,6 +33,35 @@ void GL::load(const std::function<void *(const char *)> &resolve) {
         reinterpret_cast<decltype(DrawArraysInstancedBaseInstance)>(resolve("glDrawArraysInstancedBaseInstance"));
     DrawElementsInstancedBaseInstance =
         reinterpret_cast<decltype(DrawElementsInstancedBaseInstance)>(resolve("glDrawElementsInstancedBaseInstance"));
+    const auto optional = [&](auto &target, const char *name, const char *suffix = "") {
+        target = reinterpret_cast<std::remove_reference_t<decltype(target)>>(resolve((std::string("gl") + name).c_str()));
+        if (!target && *suffix)
+            target = reinterpret_cast<std::remove_reference_t<decltype(target)>>(
+                resolve((std::string("gl") + name + suffix).c_str()));
+    };
+    optional(BlendFunci, "BlendFunci");
+    optional(BlendFuncSeparatei, "BlendFuncSeparatei");
+    optional(ClearBufferfv, "ClearBufferfv");
+    optional(ClearBufferuiv, "ClearBufferuiv");
+    optional(FramebufferTextureLayer, "FramebufferTextureLayer");
+    optional(BindBufferBase, "BindBufferBase");
+    optional(BindBufferRange, "BindBufferRange");
+    optional(VertexAttribIPointer, "VertexAttribIPointer");
+    optional(GetIntegeri_v, "GetIntegeri_v");
+    optional(Uniform1ui, "Uniform1ui");
+    optional(DispatchCompute, "DispatchCompute");
+    optional(ClearBufferData, "ClearBufferData");
+    optional(DrawElementsIndirect, "DrawElementsIndirect");
+    optional(MultiDrawElementsIndirect, "MultiDrawElementsIndirect");
+    // Bindless entries exist only with the ARB suffix; resolvers may hand back a stub for the unsuffixed name.
+    const auto suffixed = [&](auto &target, const char *name) {
+        target = reinterpret_cast<std::remove_reference_t<decltype(target)>>(
+            resolve((std::string("gl") + name + "ARB").c_str()));
+    };
+    suffixed(GetTextureHandle, "GetTextureHandle");
+    suffixed(MakeTextureHandleResident, "MakeTextureHandleResident");
+    suffixed(MakeTextureHandleNonResident, "MakeTextureHandleNonResident");
+    suffixed(UniformHandleui64, "UniformHandleui64");
 }
 } // namespace vl
 namespace rf {
@@ -93,8 +125,6 @@ Platform::Platform(bool headless, int w, int h, bool fullscreen, const std::stri
 #endif
             SDL_GL_SetAttribute(5, 1);
             SDL_GL_SetAttribute(6, 24);
-            SDL_GL_SetAttribute(17, 4);
-            SDL_GL_SetAttribute(18, 2);
             SDL_GL_SetAttribute(21, 1);
             window = SDL_CreateWindow(title.c_str(), vl::sdl::centered, vl::sdl::centered, w, h,
                                       vl::sdl::openGL | vl::sdl::highDPI |
@@ -102,11 +132,13 @@ Platform::Platform(bool headless, int w, int h, bool fullscreen, const std::stri
             if (!window)
                 throw std::runtime_error(SDL_GetError());
             SDL_SetWindowMinimumSize(window, 960, 540);
-            sdlContext = SDL_GL_CreateContext(window);
-            if (!sdlContext) {
-                SDL_GL_SetAttribute(17, 3);
-                SDL_GL_SetAttribute(18, 3);
+            // Prefer the newest core profile so compute, indirect and bindless paths can engage.
+            for (const auto &[major, minor] : std::array<std::pair<int, int>, 4>{{{4, 6}, {4, 3}, {4, 2}, {3, 3}}}) {
+                SDL_GL_SetAttribute(17, major);
+                SDL_GL_SetAttribute(18, minor);
                 sdlContext = SDL_GL_CreateContext(window);
+                if (sdlContext)
+                    break;
             }
             if (!sdlContext)
                 throw std::runtime_error(std::string("OpenGL 3.3 required: ") + SDL_GetError());
@@ -150,11 +182,12 @@ Platform::Platform(bool headless, int w, int h, bool fullscreen, const std::stri
                                                                                                 config, pb);
     int ca[] = {0x3098, 4, 0x30FB, 2, 0x30FD, 1, 0x3038};
     const auto createContext=symbol<void *(*)(void *,void *,void *,const int *)>(eglLib,"eglCreateContext");
-    context=createContext(display,config,nullptr,ca);
-    if (!context) {
-        ca[1]=3;
-        ca[3]=3;
-        context=createContext(display,config,nullptr,ca);
+    for (const auto &[major, minor] : std::array<std::pair<int, int>, 4>{{{4, 6}, {4, 3}, {4, 2}, {3, 3}}}) {
+        ca[1] = major;
+        ca[3] = minor;
+        context = createContext(display, config, nullptr, ca);
+        if (context)
+            break;
     }
     if (!surface || !context ||
         !symbol<unsigned (*)(void *, void *, void *, void *)>(eglLib, "eglMakeCurrent")(display, surface,

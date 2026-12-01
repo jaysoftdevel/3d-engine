@@ -214,6 +214,8 @@ vec3 emitterAlongRay(int record,float flags,vec3 delta,vec3 ray){
 inline const char* direct=R"DIRECT(
 uniform sampler2D contactDepth;uniform mat4 contactVP,contactInvVP;
 uniform int contactShadows,directSamples,stochasticFrame;
+uniform int restir,restirValid,restirHistoryLimit,restirFrame;uniform sampler2D reservoirHistory;
+float localVisibility=1.;vec4 reservoirResult=vec4(0);
 uniform mat4 localShadowMatrices[4];uniform int localShadowLights[4];uniform vec4 localShadowRanges[4];
 uniform float localShadowBlend[4];
 float localDepth(float d,vec4 range){return range.x*range.y/max(range.y-d*(range.y-range.x),.0001);}
@@ -261,6 +263,7 @@ float contactVisibility(vec3 n,vec3 ray,float limit,int steps){
  }return visibility;
 }
 vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
+ localVisibility=0.;
  int record=index*lightTexels;
  vec4 a=texelFetch(lightData,record);
  vec3 delta=a.xyz-P;float dd=dot(delta,delta);
@@ -284,7 +287,65 @@ vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
    if(reach>=.08)visibility=contactVisibility(geometricNormal,delta/dist,min(dist,reach),shadowQuality>=3?12:7);
   }
  }
+ localVisibility=visibility;
  return layeredBrdf(base,n,v,delta/dist,r,metal,0.)*b.rgb*b.w*attenuation*visibility;
+}
+// Importance of one light for this receiver: its unshadowed luminance, used by both stochastic selection and ReSTIR.
+float lightWeight(int record,vec3 n,vec3 v,float r,float metal){
+ vec4 a=texelFetch(lightData,record),b=texelFetch(lightData,record+1),c=texelFetch(lightData,record+2),d=texelFetch(lightData,record+3);
+ vec3 delta=a.xyz-P;float dd=max(dot(delta,delta),.0001),dist=sqrt(dd),nl=max(dot(n,delta/dist),0.);
+ float attenuation=pow(max(1.-pow(dist/a.w,4.),0.),2.)/(d.z>.5?max(dd,d.w*d.w):dd+1.);
+ if(spotEmitter(d.y))attenuation*=smoothstep(c.w,d.x,dot(-delta/dist,normalize(c.xyz)));
+ vec3 specDirection=safeNormal(emitterAlongRay(record,d.y,delta,reflect(-v,n)),delta/dist);
+ vec3 h=safeNormal(v+specDirection,n);float nh=max(dot(n,h),0.),a2=pow(r,4.);
+ float spec=a2/max(3.141593*pow(nh*nh*(a2-1.)+1.,2.),.000001);
+ return max(.00000001,dot(b.rgb,vec3(.2126,.7152,.0722))*b.w*attenuation*nl*(.05+(1.-metal)*.31831+spec*(.04+metal)));
+}
+// Spatiotemporal reservoir resampling of the tile's lights (ReSTIR DI, Bitterli et al. 2020) without MIS weights.
+// Candidates are drawn uniformly from the tile; last frame's reservoirs at the reprojected pixel and two neighbours
+// are merged in, so cost no longer grows with the number of lights and noise falls as history accumulates.
+vec2 octahedral(vec3 n){vec2 p=n.xy/(abs(n.x)+abs(n.y)+abs(n.z));return n.z<=0.?(1.-abs(p.yx))*vec2(p.x>=0.?1.:-1.,p.y>=0.?1.:-1.):p;}
+vec3 octahedralDecode(vec2 e){vec3 n=vec3(e,1.-abs(e.x)-abs(e.y));if(n.z<0.)n.xy=(1.-abs(n.yx))*vec2(n.x>=0.?1.:-1.,n.y>=0.?1.:-1.);return normalize(n);}
+uint packNormal(vec3 n){vec2 e=clamp(octahedral(n)*.5+.5,0.,1.);return uint(e.x*65535.+.5)|(uint(e.y*65535.+.5)<<16u);}
+vec3 unpackNormal(uint bits){return octahedralDecode(vec2(float(bits&65535u),float(bits>>16u))/65535.*2.-1.);}
+vec3 restirLighting(vec3 base,vec3 n,vec3 v,float r,float metal,uvec2 range,int budget){
+ float count=float(range.y);
+ int chosen=-1;float chosenWeight=0.,sum=0.;
+ // Candidates must be independent between frames, so the frame number joins the pixel in every random draw.
+ uvec2 pixel=uvec2(gl_FragCoord.xy)+uvec2(uint(restirFrame)*40503u,uint(restirFrame)*9973u+1u);
+ for(int s=0;s<32;s++){if(s>=budget)break;
+  int pick=min(int(directHash(pixel+uvec2(97u*uint(s)+1u,131u*uint(s)+7u))*count),int(range.y)-1);
+  int light=int(texelFetch(lightIndices,int(range.x)+pick).r);
+  float importance=lightWeight(light*lightTexels,n,v,r,metal),w=importance*count;
+  sum+=w;
+  if(directHash(pixel+uvec2(3571u*uint(s)+11u,1471u))*sum<w){chosen=light;chosenWeight=importance;}
+ }
+ float confidence=float(budget);
+ if(restirValid!=0){
+  ivec2 size=textureSize(reservoirHistory,0);
+  vec2 centre=previousClip.xy/previousClip.w*.5+.5;
+  for(int k=0;k<3;k++){
+   vec2 jitter=k==0?vec2(0):(vec2(directHash(pixel+uvec2(17u*uint(k),29u)),directHash(pixel+uvec2(41u,19u*uint(k))))*2.-1.)*6.;
+   ivec2 at=ivec2((centre*vec2(size))+jitter);
+   if(any(lessThan(at,ivec2(0)))||any(greaterThanEqual(at,size)))continue;
+   vec4 old=texelFetch(reservoirHistory,at,0);
+   int oldLight=int(floor(old.r/64.))-1;float oldConfidence=mod(old.r,64.);
+   if(oldLight<0||oldLight>=localLightCount||oldConfidence<1.)continue;
+   // Reuse only reservoirs from the same surface: matching depth and orientation.
+   if(abs(old.a-linearDepths.x)>.03*linearDepths.x||dot(unpackNormal(floatBitsToUint(old.b)),n)<.9)continue;
+   float capped=min(oldConfidence,float(restirHistoryLimit));
+   // A stored weight of zero (hidden or out-of-range light) still counts as evidence: it adds confidence only.
+   float importance=lightWeight(oldLight*lightTexels,n,v,r,metal),w=importance*old.g*capped;
+   sum+=w;confidence+=capped;
+   if(directHash(pixel+uvec2(7919u*uint(k)+3u,613u))*sum<w){chosen=oldLight;chosenWeight=importance;}
+  }
+ }
+ float contribution=chosen>=0&&chosenWeight>0.?sum/(confidence*chosenWeight):0.;
+ vec3 shaded=chosen>=0?evaluateLocal(chosen,base,n,v,r,metal):vec3(0);
+ // A sample hidden from this pixel must not seed its neighbours' reservoirs.
+ float stored=chosen>=0&&localVisibility>.02?contribution:0.;
+ reservoirResult=vec4(float(chosen+1)*64.+min(confidence,63.),stored,uintBitsToFloat(packNormal(n)),linearDepths.y);
+ return shaded*contribution;
 }
 vec3 localLighting(vec3 base,vec3 n,vec3 v,float r,float metal){
  if(localLightCount==0)return vec3(0);
@@ -292,18 +353,10 @@ vec3 localLighting(vec3 base,vec3 n,vec3 v,float r,float metal){
  vec3 result=vec3(0);int budget=directSamples;
  if(budget==0||int(range.y)<=budget){for(uint i=0u;i<128u;i++){if(i>=range.y)break;
   result+=evaluateLocal(int(texelFetch(lightIndices,int(range.x+i)).r),base,n,v,r,metal);}return result;}
+ if(restir!=0)return restirLighting(base,n,v,r,metal,range,budget);
  float weights[128];float sum=0.;
  for(uint j=0u;j<128u;j++){if(j>=range.y)break;
-  int index=int(texelFetch(lightIndices,int(range.x+j)).r)*lightTexels;
-  vec4 a=texelFetch(lightData,index),b=texelFetch(lightData,index+1),c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);
-  vec3 delta=a.xyz-P;float dd=max(dot(delta,delta),.0001),dist=sqrt(dd),nl=max(dot(n,delta/dist),0.);
-  float attenuation=pow(max(1.-pow(dist/a.w,4.),0.),2.)/(d.z>.5?max(dd,d.w*d.w):dd+1.);
-  if(spotEmitter(d.y))attenuation*=smoothstep(c.w,d.x,dot(-delta/dist,normalize(c.xyz)));
-  vec3 specDirection=safeNormal(emitterAlongRay(index,d.y,delta,reflect(-v,n)),delta/dist);
-  vec3 h=safeNormal(v+specDirection,n);float nh=max(dot(n,h),0.),a2=pow(r,4.);
-  float spec=a2/max(3.141593*pow(nh*nh*(a2-1.)+1.,2.),.000001);
-  float weight=max(.00000001,dot(b.rgb,vec3(.2126,.7152,.0722))*b.w*attenuation*nl*(.05+(1.-metal)*.31831+spec*(.04+metal)));
-  sum+=weight;weights[j]=sum;
+  sum+=lightWeight(int(texelFetch(lightIndices,int(range.x+j)).r)*lightTexels,n,v,r,metal);weights[j]=sum;
  }
  float jitter=directHash(uvec2(gl_FragCoord.xy));
  for(int s=0;s<32;s++){if(s>=budget)break;float target=(float(s)+jitter)/float(budget)*sum;

@@ -11,7 +11,7 @@
 | View distance | 32–800 world units; projection, distance culling, terrain streaming and distance fog |
 | Ambient occlusion | SSAO with bilateral filtering; quality controls sampling |
 | Depth of field | Depth-based blur with focus distance, aperture strength and maximum radius |
-| Global illumination | Off, hemispherical ambient probe, screen-space one-bounce approximation; quality controls samples |
+| Global illumination | Off, hemispherical ambient probe, screen-space one-bounce approximation; quality controls samples. `multiBounceIllumination` feeds the previous bounce back for further bounces |
 | Screen-space reflections | Depth ray marching, hit refinement, edge fading, roughness/Fresnel weighting |
 | Edge fusion | Depth/normal-aware seam smoothing; independent of AA |
 | Terrain tessellation | Quality-dependent subdivision; real GL tessellation stages on supported contexts; worker-built CPU mesh fallback on GL 3.3 |
@@ -19,14 +19,14 @@
 | Temporal AA/reconstruction | Halton jitter, per-object and camera motion, neighborhood history clamping, depth disocclusion, reactive surfaces |
 | Bloom | HDR threshold extraction, downsample pyramid, separable blur and multilevel combination |
 | Exposure | Manual EV compensation, automatic log-luminance mip reduction and temporal adaptation |
-| Tone mapping | ACES approximation, Reinhard, neutral curve; SDR output |
+| Tone mapping | ACES approximation, Reinhard, neutral curve, filmic curve; SDR output |
 | Color grading | Contrast, saturation, warm/cool balance, vignette |
 | Motion blur | Depth-aware motion-vector sampling; quality-dependent sample count and strength |
 | Volumetric fog | Ray-marched exponential height density, directional scattering, shadow-map visibility; quality-dependent steps |
 | Atmosphere/clouds | Analytic sky plus animated 3D-noise ray-marched clouds, 8–32 view steps and sampled cloud self-shadowing |
 | Profiling | CPU submission time, asynchronous GPU elapsed queries, draws/triangles/post passes/light overflow |
 
-Quality selectors generally offer Off/Low/Medium/High/Ultra. `GraphicsSettings` stores requested values; `resolveSettings` reports effective values and adjustments. Presets and INI serialization cover all controls. High/Ultra opt into TAA, bloom, auto exposure and volumetric fog. Legacy keeps the additional effects disabled.
+Quality selectors generally offer Off/Low/Medium/High/Ultra. The opt-in GPU-driven, transparency, upscaling, hair, subsurface and reservoir controls are described in [MODERN-RENDERING.md](MODERN-RENDERING.md). `GraphicsSettings` stores requested values; `resolveSettings` reports effective values and adjustments. Presets and INI serialization cover all controls. High/Ultra opt into TAA, bloom, auto exposure and volumetric fog. Legacy keeps the additional effects disabled.
 
 ## Materials, lighting and geometry
 
@@ -71,6 +71,6 @@ Simulation is CPU based, not GPU compute. Renderer accepts up to 131,072 billboa
 
 ## Future backend and production work
 
-`Capabilities.hardwareRayTracing`, `vulkanBackend`, `vendorUpscaling` and `frameGeneration` are false. No placeholder switch silently enables these. Vulkan/DX12 ray tracing, ReSTIR/path tracing, neural radiance caching, FSR/DLSS/XeSS SDK integration, mesh shaders, virtualized geometry/texturing, GPU-driven occlusion, GPU simulation/skinning, hair/cloth, robust character controller/navigation, multiplayer/rollback, streaming asset database, editor/cooker, console support, HDR10 display output and large-world precision remain future work. Current Linux OpenGL functionality is implemented and exercised; Windows portability has not been validated for this SDK.
+`Capabilities.hardwareRayTracing`, `vulkanBackend`, `vendorUpscaling`, `frameGeneration` and `meshShaders` are false. No placeholder switch silently enables these. Vulkan/DX12 ray tracing, path tracing, ReSTIR GI, neural radiance caching, FSR/DLSS/XeSS SDK integration, mesh shaders, deferred shading from the visibility buffer, sparse virtual shadow maps with residency feedback, hierarchical virtualized geometry, signed-distance-field or surface-cache GI, GPU-driven occlusion with a depth pyramid, GPU simulation/skinning, cloth, robust character controller/navigation, multiplayer/rollback, streaming asset database, editor/cooker, console support, HDR10 display output and large-world precision remain future work. Compute-driven culling, meshlet culling, bindless materials, order-independent transparency, spatial upscaling, strand hair, subsurface scattering, reservoir light sampling, ray-traced sun shadows, multi-bounce and world-volume indirect light, screen-space glass refraction, a visibility buffer with picking, and paged sun shadows are implemented as opt-in paths; see [MODERN-RENDERING.md](MODERN-RENDERING.md). Current Linux OpenGL functionality is implemented and exercised; Windows portability has not been validated for this SDK.
 
-Physical camera/photometry are opt-in: metre-based lens FOV/DoF, shutter blur, photographic exposure, lumens/candela point/spot lights and sun lux. CPU Fresnel/Snell/absorption helpers do not imply raster transmission. See [OPTICS.md](OPTICS.md).
+Physical camera/photometry are opt-in: metre-based lens FOV/DoF, shutter blur, photographic exposure, lumens/candela point/spot lights and sun lux. CPU Fresnel/Snell/absorption helpers do not imply raster transmission; `GraphicsSettings::screenSpaceRefraction` is a separate screen-space approximation for blended glass. See [OPTICS.md](OPTICS.md).

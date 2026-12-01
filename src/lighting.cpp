@@ -84,7 +84,8 @@ void Renderer::Impl::bindProbe(unsigned p){
 }
 void Renderer::Impl::drawShadows(){
  const int previousCount=cascadeCount;
- cascadeCount=0;if(!shadowFbo)return;
+ cascadeCount=0;
+ if(!shadowFbo || environment.sunIntensity<=0.f){sunShadowsValid=false;return;}
  const bool low=settings().shadows==Quality::Low;
  cascadeCount=low?2:4;stats.shadowCascades=unsigned(cascadeCount);
  float far=environment.shadowDistance>0?std::clamp(environment.shadowDistance,16.f,250.f):std::min(settings().viewDistance*.7f,180.f);
@@ -94,11 +95,13 @@ void Renderer::Impl::drawShadows(){
  float begin=camera.nearPlane, previousEnd=begin;
  V3 f=normalized(camera.direction),sun=normalized(environment.sunDirection);if(length(sun)<.1f)sun={.3f,.8f,.2f};
  const auto previousMatrices = shadowMatrices;
- const bool sunLit = environment.sunIntensity > 0;
+ const bool paged = pagedShadowsActive();
+ pagedCasters.clear();
  for(int c=0;c<cascadeCount;c++){
   const float end=far*(low?lowFractions[c]:fractions[c]);
   shadowSplits[c]=end;
   shadowBlendStarts[c]=end-(end-previousEnd)*(c==cascadeCount-1?.26f:.28f);
+  if(paged)shadowMatrices[c]=pagedCascadeMatrix(c,end,casterReach,sun);else{
   V3 center=camera.position+f*((begin+end)*.5f);
   float h=end*std::tan(camera.fovDegrees*pi/360),w=h*float(outputWidth)/outputHeight;
   const float extent=std::ceil((std::sqrt(h*h+w*w+std::pow((end-begin)*.5f,2.f))+2.15f)*16.f)/16.f;
@@ -106,6 +109,7 @@ void Renderer::Impl::drawShadows(){
   float texel=2*extent/std::max(1,shadowSize/2);
   lv.m[12]+=std::round(origin.x/texel)*texel-origin.x;lv.m[13]+=std::round(origin.y/texel)*texel-origin.y;
   shadowMatrices[c]=orthographic(-extent,extent,-extent,extent,.1f,2*(extent+casterReach))*lv;
+  }
   begin=std::max(camera.nearPlane,shadowBlendStarts[c]-1.20f);
   previousEnd=end;
  }
@@ -114,10 +118,10 @@ void Renderer::Impl::drawShadows(){
  // The upper atlas belongs to the sun. Reuse it only when the exact projection
  // and every input to the mesh depth pass match. Streaming terrain and GPU
  // scatter have independent mesh lifetimes, so they always render here.
- const bool cacheable = !sunLit || (!terrainRequested && scatterCommands.empty());
+ const bool cacheable = !terrainRequested && scatterCommands.empty();
  bool animated = false;
  sunShadowCasters.clear();
- if(cacheable && sunLit){
+ if(cacheable){
      for(size_t index:opaqueOrder){
          const auto &draw = prepared[index];
          const auto &material = draw.source->material;
@@ -131,9 +135,16 @@ void Renderer::Impl::drawShadows(){
              texture==textures.end()?0u:texture->second.object,texture==textures.end()?-1:texture->second.residentMip,
              material.alphaMode, masked ? material.alphaCutoff : 0.f,
              masked ? material.albedo.a : 0.f, material.windStrength, material.waveStrength,
-             material.waterMotion, draw.instance.model.m,draw.damageStamp});
+             material.waterMotion, draw.instance.model.m,draw.damageStamp,
+             draw.source->tireContact.radius,draw.source->tireContact.compression});
+         if(paged&&draw.distanceSquared<=settings().viewDistance*settings().viewDistance)
+             pagedCasters.push_back({pagedCasterHash(sunShadowCasters.back(),lodLevel(*draw.mesh,draw.instance)),draw.bounds,
+                 material.windStrength!=0||material.waterMotion!=WaterMotion::Still});
      }
  }
+ if(paged && cacheable){renderPagedShadows(previousCount);return;}
+ // Every other route redraws the whole sun atlas, so no clipmap page survives it.
+ pagedCascades={};
  const std::array shadowView{camera.position.x, camera.position.y, camera.position.z,
      camera.fovDegrees, camera.nearPlane, settings().viewDistance,
      animated ? environment.atmosphere.time : 0.f};
@@ -145,7 +156,7 @@ void Renderer::Impl::drawShadows(){
  sunShadowsValid = false;
  gl.BindFramebuffer(GL_FRAMEBUFFER,shadowFbo);
  gl.Enable(0x0C11);gl.Scissor(0,0,shadowSize,shadowSize);gl.Clear(0x100);gl.Disable(0x0C11);
- if(sunLit){
+ {
      gl.Enable(0x8037);gl.PolygonOffset(.92f,1.75f);
      for(int c=0;c<cascadeCount;c++){
          lightVP=shadowMatrices[c];
@@ -223,7 +234,7 @@ void Renderer::Impl::updateProbe(){
   p.raw=cube(size,mips);p.specular=cube(size,mips);p.irradiance=cube(16,1);p.pendingSpecular=cube(size,mips);p.pendingIrradiance=cube(16,1);
   gl.GenFramebuffers(1,&p.fbo);gl.GenRenderbuffers(1,&p.depth);gl.BindRenderbuffer(0x8D41,p.depth);gl.RenderbufferStorage(0x8D41,0x81A6,size,size);
  }
- auto savedCamera=camera;auto savedView=view,savedProjection=projection,savedVP=vp,savedInv=invProjection;
+ auto savedCamera=camera;auto savedView=view,savedProjection=projection,savedVP=vp,savedInvVp=invVp,savedInv=invProjection;
  auto savedPreviousVP=previousVP,savedPreviousView=previousView;int savedWidth=width,savedHeight=height;
  bool savedCount=countDraws;countDraws=false;probeCapture=true;depthPrepassed=false;
  camera.position=spec.position;camera.fovDegrees=90;camera.nearPlane=.08f;width=height=size;
@@ -231,7 +242,7 @@ void Renderer::Impl::updateProbe(){
  gl.BindFramebuffer(GL_FRAMEBUFFER,p.fbo);gl.FramebufferRenderbuffer(GL_FRAMEBUFFER,0x8D00,0x8D41,p.depth);gl.DrawBuffer(GL_COLOR_ATTACHMENT0);
  unsigned faceBudget=1;
  for(unsigned update=0;update<faceBudget&&p.nextFace<6;update++,p.nextFace++){
-  int face=int(p.nextFace);view=cubeView(camera.position,face);vp=projection*view;previousVP=vp;previousView=view;
+  int face=int(p.nextFace);view=cubeView(camera.position,face);vp=projection*view;invVp=inverse(vp);previousVP=vp;previousView=view;
   camera.direction={-view.m[2],-view.m[6],-view.m[10]};uploadLights();
   gl.BindFramebuffer(GL_FRAMEBUFFER,p.fbo);gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,0x8515+face,p.raw,0);gl.Viewport(0,0,size,size);
   if(gl.CheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)throw std::runtime_error("Reflection capture incomplete");
@@ -258,7 +269,7 @@ void Renderer::Impl::updateProbe(){
    recordLighting(p);
   }
  }
- camera=savedCamera;view=savedView;projection=savedProjection;vp=savedVP;invProjection=savedInv;previousVP=savedPreviousVP;previousView=savedPreviousView;
+ camera=savedCamera;view=savedView;projection=savedProjection;vp=savedVP;invVp=savedInvVp;invProjection=savedInv;previousVP=savedPreviousVP;previousView=savedPreviousView;
  width=savedWidth;height=savedHeight;countDraws=savedCount;probeCapture=false;
  gl.Viewport(0,0,width,height);
 }

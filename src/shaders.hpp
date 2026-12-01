@@ -3,6 +3,7 @@
 #include "procedural_shader.hpp"
 #include "lighting_shaders.hpp"
 #include "virtual_texture_shader.hpp"
+#include "refraction_shader.hpp"
 namespace rf::gfx::shader {
 inline const char *vertexWater = R"GLSL(
 uniform int waterMotion;
@@ -167,7 +168,7 @@ inline const std::string shadowVertex = std::string(R"GLSL(#version 330 core
 layout(location=0)in vec3 position;layout(location=2)in vec4 color;layout(location=3)in vec2 uv;
 layout(location=4)in mat4 model;layout(location=12)in vec4 instanceColor;
 layout(location=13)in vec4 normalX;layout(location=14)in vec4 normalY;
-invariant gl_Position;uniform mat4 vp;uniform float windStrength,windTime;out vec2 texcoord;out vec4 tint;
+invariant gl_Position;uniform mat4 vp;uniform float windStrength,windTime;out vec2 texcoord;out vec4 tint;flat out int instanceIndex;
 )GLSL") + vertexWater + vertexTire + vertexPanelMarks + R"GLSL(
 void main() {
     vec3 positionLocal=position,unusedNormal=vec3(0,1,0);
@@ -184,6 +185,7 @@ void main() {
     }
     gl_Position=vp*world;
     tint=color*instanceColor;
+    instanceIndex=gl_InstanceID;
 }
 )GLSL";
 inline const char *grazingTransmission = R"GLSL(
@@ -241,8 +243,12 @@ uniform samplerBuffer lightData;uniform usamplerBuffer lightGrid,lightIndices;
 uniform int physicalLighting,deferIndirect;
 uniform int textured,hasNormal,hasOrm,hasEmissive,alphaMode,doubleSided,shadowQuality,receiveShadow,giMode,iblEnabled,localLightCount,lightGridWidth,reactive;
 uniform mat4 lightVP,view;
-layout(location=0)out vec4 color;layout(location=1)out vec4 normal;layout(location=2)out vec4 surface;layout(location=3)out vec4 motion;layout(location=4)out vec4 albedo;layout(location=5)out vec4 direct;
-)GLSL") + grazingTransmission + R"GLSL(
+#ifdef JSD_OIT
+layout(location=0)out vec4 color;layout(location=1)out float reveal;vec4 normal,surface,motion,albedo,direct,reservoir;
+#else
+layout(location=0)out vec4 color;layout(location=1)out vec4 normal;layout(location=2)out vec4 surface;layout(location=3)out vec4 motion;layout(location=4)out vec4 albedo;layout(location=5)out vec4 direct;layout(location=6)out vec4 reservoir;
+#endif
+)GLSL") + grazingTransmission + lighting::refractedBackground + R"GLSL(
 vec3 safeNormal(vec3 a,vec3 fallback){float len=dot(a,a);return len>1e-12?a*inversesqrt(len):fallback;}
 vec3 brdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal){vec3 h=safeNormal(v+l,n);float nl=clamp(dot(n,l),0.,1.),nv=clamp(dot(n,v),.001,1.),nh=clamp(dot(n,h),0.,1.),vh=clamp(dot(v,h),0.,1.);float a=r*r,a2=a*a,d=nh*nh*(a2-1.)+1.,D=a2/max(3.14159265*d*d,1.e-10),k=(r+1.)*(r+1.)/8.;float G=nv/(nv*(1.-k)+k)*nl/max(nl*(1.-k)+k,.001);vec3 f0=mix(vec3(.04),base,metal),F=f0+(1.-f0)*pow(1.-vh,5.);return ((1.-F)*(1.-metal)*base/3.14159265+D*G*F/max(4.*nv*nl,.001))*nl;}
 vec3 environmentDirection(vec3 d){float c=cos(-environmentRotation),s=sin(-environmentRotation);return vec3(c*d.x+s*d.z,d.y,-s*d.x+c*d.z);}
@@ -257,6 +263,17 @@ vec4 mapped(sampler2D map){
  return texture(map,P.zy*textureScale)*w.x+texture(map,P.xz*textureScale)*w.y+texture(map,P.xy*textureScale)*w.z;
 }
 )GLSL" + virtualTextureCode + proceduralSurfaceCode + lighting::shadows + lighting::probes + lighting::ambient + lighting::surfaceFlags + lighting::reflectance + lighting::layers + lighting::emitterShape + lighting::direct + panelScratches + R"GLSL(
+uniform float subsurface,subsurfaceRadius;uniform vec3 subsurfaceColor;
+uniform int rtShadows;uniform sampler2D rtShadowMask;
+// Distance in metres from this point to the sun-facing blocker in the shadow map, or zero when none is found.
+float sunThickness(vec3 n){
+ if(shadowQuality==0||receiveShadow==0||cascadeCount==0)return 0.;
+ float z=-(view*vec4(P,1.)).z;
+ if(z>=shadowSplits[cascadeCount-1])return 0.;
+ int cascade=min(int(z>shadowSplits.x)+int(z>shadowSplits.y)+int(z>shadowSplits.z),cascadeCount-1);
+ SunSample s=sunSample(n,cascade,vec2(textureSize(shadowPcf,0)));
+ return s.visible?blockerDepth(s,s.texel*2.):0.;
+}
 void applyMicroDetail(inout vec3 base,inout vec3 n,inout float rough){
  if(detailCellsPerMetre==0.)return;
  vec3 point=surfaceUV!=0?vec3(texcoord,0):surfaceWorld!=0?P:L;
@@ -353,26 +370,62 @@ vec3 lit=glass?base*mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.38:
  deferIndirect!=0?vec3(0):indirectLighting(base,n,v,r,metal,P,orm.r,coatAmount,coatRoughness,indirectSpecular,false);
 if(sunIntensity!=0.){
  vec3 l=normalize(sun);
+ float sunVisibility=0.;
+
  if(dot(n,l)>-diffuseWrap){
   float visibility=shadow(geometricNormal);
   if(receiveShadow!=0 && shadowQuality==2 && visibility>.98 && linearDepths.y<16. && dot(geometricNormal,l)>.19)
    visibility=mix(contactVisibility(geometricNormal,l,.20,5),visibility,smoothstep(7.,16.,linearDepths.y));
+  // Both paths describe visibility of the same emitter. Retain the darker estimate in their transition.
+  if(rtShadows!=0 && receiveShadow!=0)
+   visibility=min(visibility,texelFetch(rtShadowMask,ivec2(gl_FragCoord.xy),0).r);
   lit+=layeredBrdf(base,n,v,l,r,metal,diffuseWrap)*sunColor*sunIntensity*visibility;
+  sunVisibility=visibility;
+ }
+ if(subsurface>0.){
+  float facing=dot(n,l);
+  // Wrap energy past the Lambert cutoff takes on the scattering tint; shadowed parts keep their terminator.
+  float wrapped=max(0.,(facing+.35)/1.35)-max(facing,0.);
+  vec3 scattered=subsurfaceColor*wrapped*max(sunVisibility,.15*step(.001,wrapped));
+  // Light crossing a thin part leaves through the far side, attenuated more strongly in the shorter wavelengths.
+  vec3 transmitted=vec3(0);
+  if(facing<.2){
+   float thickness=max(sunThickness(n),.004);
+   transmitted=subsurfaceColor*exp(-thickness/(subsurfaceRadius*vec3(1.6,.9,.55)))*clamp(.2-facing,0.,1.);
+  }
+  lit+=base/3.14159265*(scattered+transmitted)*sunColor*sunIntensity*subsurface;
  }
 }
-vec3 local=localLighting(base,n,v,r,metal);direct=vec4(clamp(local,vec3(0),vec3(60000)),1);lit+=local;
+vec3 local=localLighting(base,n,v,r,metal);
+ // Pack the screen-space scattering parameters in the otherwise unused direct-light alpha: strength and radius, 5 bits each.
+ float scatterCode=0.;
+ if(subsurface>0.){float q=floor(clamp(subsurface,0.,1.)*31.+.5);if(q>0.)scatterCode=q*32.+floor(clamp(subsurfaceRadius/.25,0.,1.)*31.+.5);}
+ direct=vec4(clamp(local,vec3(0),vec3(60000)),scatterCode);lit+=local;reservoir=reservoirResult;
 vec3 e=emissive*surfaceEmission();if(hasEmissive!=0)e*=mapped(emissiveMap).rgb;lit+=e;
 float opacity=glassAlpha(baseColor.a,alphaMode,geometricNormal,v);
+vec3 refractedLight=vec3(0);bool refracted=false;
 if(glass){
  vec3 ray=reflect(-v,n);
  vec3 reflected=probeSpecular(backgroundSpecular(ray,r),P,ray,r,probeWeights(P,true));
  lit=thinGlassColor(lit,reflected,clamp(baseColor.a,0.,1.),thinGlassReflection(geometricNormal,v),opacity);
+ if(refraction!=0){refractedLight=refractedBackground(n,v,r);refracted=true;}
 }
 if(deferIndirect==0 && fogDensity>0.){
  float fog=smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(P-eye))*fogDensity;
  lit=mix(lit,mix(groundColor,skyColor,.65),clamp(fog,0.,1.));
 }
-color=vec4(clamp(lit,vec3(0),vec3(60000)),alphaMode>=2?surfaceAlpha(opacity):1.);normal=vec4(n*.5+.5,coatRoughness);albedo=vec4(base,coatAmount);surface=vec4(r,metal,orm.r,packSurfaceFlags(indirectSpecular,reactive!=0||alphaMode>=2));motion=vec4(currentClip.xy/currentClip.w*.5-previousClip.xy/previousClip.w*.5,linearDepths);}
+// The snapshot already holds the scene the pane covers, so the pane replaces it instead of blending over it.
+if(refracted)lit=lit*opacity+refractedLight*(1.-opacity);
+color=vec4(clamp(lit,vec3(0),vec3(60000)),refracted?1.:alphaMode>=2?surfaceAlpha(opacity):1.);normal=vec4(n*.5+.5,coatRoughness);albedo=vec4(base,coatAmount);surface=vec4(r,metal,orm.r,packSurfaceFlags(indirectSpecular,reactive!=0||alphaMode>=2));motion=vec4(currentClip.xy/currentClip.w*.5-previousClip.xy/previousClip.w*.5,linearDepths);
+#ifdef JSD_OIT
+ {
+  // Weighted blended OIT (McGuire and Bavoil 2013): depth-weighted premultiplied colour plus coverage.
+  float a=clamp(color.a,0.,1.),z=max(linearDepths.y,.01);
+  float weight=a*clamp(1./(1.e-5+pow(z/5.,2.)+pow(z/200.,6.)),1.e-3,30.);
+  color=vec4(min(color.rgb,vec3(1024.))*a,a)*weight;reveal=a;
+ }
+#endif
+}
 )GLSL";
 inline const char *shadowFragment = R"GLSL(#version 330 core
 in vec2 texcoord;in vec4 tint;uniform sampler2D albedoMap;uniform int alphaMode,textured;uniform float alphaCutoff;
@@ -445,7 +498,8 @@ void main() {
 })GLSL";
 inline const char *tonemapFragment = R"GLSL(#version 330 core
 in vec2 texcoord;out vec4 outputColor;uniform sampler2D source,depthMap,normalMap,bloomMap,exposureMap,luminanceMap;uniform vec2 pixel;uniform float fusion,bloomStrength,exposureEV,contrast,saturation,temperature,vignette,localExposure;uniform int toneMapper,autoExposure;
-vec3 tonemap(vec3 x){if(toneMapper==1)return x/(1.+x);if(toneMapper==2){float start=.76,desaturation=.15;float mn=min(x.r,min(x.g,x.b)),offset=mn<.08?mn-6.25*mn*mn:.04;x-=offset;float peak=max(x.r,max(x.g,x.b));if(peak<start)return x;float d=1.-start,newPeak=1.-d*d/(peak+d-start);x*=newPeak/peak;float g=1.-1./(desaturation*(peak-newPeak)+1.);return mix(x,vec3(newPeak),g);}return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
+vec3 filmicCurve(vec3 x){const float A=.15,B=.50,C=.10,D=.20,E=.02,F=.30;return ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F))-E/F;}
+vec3 tonemap(vec3 x){if(toneMapper==3){const float whitePoint=11.2;return clamp(filmicCurve(x*2.)/filmicCurve(vec3(whitePoint)),0.,1.);}if(toneMapper==1)return x/(1.+x);if(toneMapper==2){float start=.76,desaturation=.15;float mn=min(x.r,min(x.g,x.b)),offset=mn<.08?mn-6.25*mn*mn:.04;x-=offset;float peak=max(x.r,max(x.g,x.b));if(peak<start)return x;float d=1.-start,newPeak=1.-d*d/(peak+d-start);x*=newPeak/peak;float g=1.-1./(desaturation*(peak-newPeak)+1.);return mix(x,vec3(newPeak),g);}return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
 void main(){vec3 color=texture(source,texcoord).rgb;if(fusion>0.){float d=texture(depthMap,texcoord).r;vec3 n=texture(normalMap,texcoord).xyz*2.-1.;vec3 sum=color;float weights=1.;for(int i=0;i<4;i++){vec2 uv=texcoord+vec2(i==0?1:i==1?-1:0,i==2?1:i==3?-1:0)*pixel;float delta=abs(texture(depthMap,uv).r-d);vec3 nn=texture(normalMap,uv).xyz*2.-1.;float w=clamp(1.-dot(n,nn),0.,1.)*exp(-delta*4000.)*fusion;sum+=texture(source,uv).rgb*w;weights+=w;}color=sum/weights;}
 if(bloomStrength>0.)color+=texture(bloomMap,texcoord).rgb*bloomStrength;float exposure=exp2(exposureEV)*(autoExposure!=0?texture(exposureMap,vec2(.5)).r:1.);if(localExposure>0.){
  vec2 globalMeter=textureLod(luminanceMap,vec2(.5),7.).rg;float globalLog=globalMeter.x/max(globalMeter.y,.00001),localLog=0.,weights=0.;

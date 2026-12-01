@@ -9,7 +9,12 @@ uniform sampler2D source,depthMap,normalMap,surfaceMap,aoMap,albedoMap,brdfMap,d
 uniform int denoiseDirect,physicalLighting,customLighting;
 uniform samplerCube environmentMap,irradianceMap;
 uniform mat4 view,invView;uniform vec4 projectionXY;uniform vec2 depthTerms;
-uniform int occlusionMode,giSamples,reflectionSteps,iblEnabled,giMode,lightingPass;
+uniform int occlusionMode,giSamples,reflectionSteps,iblEnabled,giMode,lightingPass,useBounceHistory;
+#ifdef JSD_EXTRA_UNITS
+uniform sampler2D bounceHistory;
+uniform sampler3D giVolume;
+uniform int worldGI,giRays,giSteps,giFrame;uniform vec3 giOrigin;uniform float giVoxel;
+#endif
 uniform vec3 skyColor,groundColor;uniform float environmentRotation,ambientIntensity;
 uniform float fogDensity,viewDistance,storm;
 uniform samplerBuffer rayGeometry;
@@ -103,6 +108,34 @@ vec3 resolveLobe(vec3 world,vec3 ray,float rough,vec2 weights,vec4 hit,vec4 worl
  float lod=clamp(log2(1.+rough*rough*hit.z),0.,7.);
  return mix(fallback,radianceAt(hit.xy,lod),confidence);
 }
+#ifdef JSD_EXTRA_UNITS
+// Diffuse light gathered by marching cosine-distributed rays through the world radiance volume. A voxel holds
+// premultiplied radiance and occupancy, so a ray accumulates what it passes until something blocks it.
+vec3 worldBounce(vec3 world,vec3 n,ivec2 pixel){
+ vec3 up=abs(n.y)<.99?vec3(0,1,0):vec3(1,0,0);
+ vec3 tangent=normalize(cross(up,n)),bitangent=cross(n,tangent);
+ float jitter=fract(52.9829189*fract(dot(vec2(pixel),vec2(.06711056,.00583715))+float(giFrame)*.61803399));
+ vec3 start=world+n*giVoxel*1.5;
+ vec3 sum=vec3(0);
+ for(int i=0;i<12;i++){if(i>=giRays)break;
+  float u=(float(i)+jitter)/float(giRays),angle=6.2831853*fract(float(i)*.618034+jitter*3.7),radius=sqrt(u);
+  vec3 direction=normalize(tangent*cos(angle)*radius+bitangent*sin(angle)*radius+n*sqrt(max(1.-u,0.)));
+  float travel=giVoxel*1.2,stride=giVoxel*.9,transmittance=1.;
+  vec3 gathered=vec3(0);
+  for(int s=0;s<24;s++){if(s>=giSteps)break;
+   vec3 uvw=(start+direction*travel-giOrigin)/(giVoxel*64.);
+   if(any(lessThan(uvw,vec3(0)))||any(greaterThan(uvw,vec3(1))))break;
+   vec4 voxel=textureLod(giVolume,uvw,0.);
+   gathered+=transmittance*voxel.rgb;
+   transmittance*=1.-voxel.a;
+   if(transmittance<.03)break;
+   travel+=stride;stride*=1.22;
+  }
+  sum+=gathered;
+ }
+ return sum/float(giRays);
+}
+#endif
 float specularOcclusion(float nv,float ao,float rough){return clamp(pow(nv+ao,exp2(-16.*rough-1.))-1.+ao,0.,1.);}
 float contactOcclusion(vec3 p,vec3 n){
  float distance=-p.z;
@@ -144,6 +177,9 @@ void main(){
   outputColor=vec4(clamp(result,vec3(0),vec3(60000)),1);return;
  }
  if(lightingPass==1){vec3 bounce=vec3(0);float total=0.;
+#ifdef JSD_EXTRA_UNITS
+  if(worldGI!=0){outputColor=vec4(worldBounce(world,nw,pixel)*albedo.rgb*(1.-metal),0);return;}
+#endif
   for(int i=0;i<32;i++){if(i>=giSamples)break;float a=float(i)*2.399963,scale=sqrt((float(i)+.5)/float(giSamples));
    vec2 uv=texcoord+vec2(cos(a),sin(a))*.14*scale/max(1.,-p.z*.045);
    if(any(lessThan(uv,vec2(0)))||any(greaterThan(uv,vec2(1))))continue;
@@ -152,7 +188,12 @@ void main(){
    vec3 qn=normalize(mat3(view)*(texture(normalMap,uv).xyz*2.-1.));
    float edge=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
    float weight=max(dot(n,direction),0.)*max(dot(qn,-direction),0.)*exp(-distance*.4)*smoothstep(0.,.06,edge);
-   bounce+=min(radianceAt(uv,1.),vec3(12))*weight;total+=weight;
+   vec3 radiance=radianceAt(uv,1.);
+#ifdef JSD_EXTRA_UNITS
+   // Light the sampled surface itself received last frame is what a further bounce carries toward this pixel.
+   if(useBounceHistory!=0)radiance+=textureLod(bounceHistory,uv,0.).rgb;
+#endif
+   bounce+=min(radiance,vec3(12))*weight;total+=weight;
   }
   outputColor=vec4(bounce/max(total,1.)*albedo.rgb*(1.-metal)*.32,0);return;
  }
@@ -184,4 +225,11 @@ void main(){
  }
  outputColor=vec4(clamp(result*indirectSpecular,vec3(0),vec3(60000)),response);
 })GLSL";
+// The extra texture units hold the bounce history and the world radiance volume; a context without them skips both.
+inline std::string hybridLighting(bool extraUnits) {
+    auto source = hybridLightingFragment;
+    if (extraUnits)
+        source.insert(source.find("#define BLEND_LOCAL_PROBES"), "#define JSD_EXTRA_UNITS\n");
+    return source;
+}
 }

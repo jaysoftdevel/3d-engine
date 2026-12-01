@@ -3,6 +3,8 @@
 namespace rf::gfx {
 void Renderer::Impl::uploadLights() {
     stats.lightTileReferences=0;
+    // Reservoir resampling never walks a tile's whole list, so it can afford a longer one.
+    const unsigned tileCapacity = restirActive() ? 512u : 128u;
     lightGridWidth = (width + 15) / 16;
     int rows = (height + 15) / 16;
     lightRanges.assign(lightGridWidth * rows, {0, 0});
@@ -36,7 +38,7 @@ void Renderer::Impl::uploadLights() {
         for (int y = y0; y <= y1; y++)
             for (int x = x0; x <= x1; x++) {
                 auto &count = lightRanges[y * lightGridWidth + x][1];
-                if (count < 128)
+                if (count < tileCapacity)
                     count++;
                 else
                     stats.lightTileOverflows++;
@@ -55,7 +57,7 @@ void Renderer::Impl::uploadLights() {
         for (int y = rect.y0; y <= rect.y1; y++)
             for (int x = rect.x0; x <= rect.x1; x++) {
                 auto &range = lightRanges[y * lightGridWidth + x];
-                if (range[1] < 128)
+                if (range[1] < tileCapacity)
                     lightIndices[range[0] + range[1]++] = rect.light;
             }
     auto &ranges = lightRanges;

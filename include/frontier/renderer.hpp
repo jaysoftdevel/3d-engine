@@ -11,7 +11,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.55";
+inline constexpr const char *Version = "0.5.58";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -81,6 +81,8 @@ struct Material {
     float glassIOR = 0;
     // Additional normal-incidence reflectance of a coated pane. Zero retains the dielectric value.
     float glassReflectance = 0;
+    // Slab thickness in metres for GraphicsSettings::screenSpaceRefraction. Zero keeps ordinary blending.
+    float glassThickness = .04f;
     // World-space displacement for horizontal water meshes. Strength scales built-in wave height.
     WaterMotion waterMotion = WaterMotion::Still;
     float waveStrength = 0;
@@ -90,6 +92,40 @@ struct Material {
     VirtualTextureId virtualTexture{};
     // Normalized diffuse wrap for thin foliage and skin under the directional light.
     float diffuseWrap = 0;
+    // Subsurface scattering for skin, wax and leaves. Strength is 0 to 1, radius is the mean scattering distance in
+    // metres (up to 0.25) and the colour tints light that wraps past the terminator and passes through thin parts.
+    float subsurface = 0, subsurfaceRadius = .04f;
+    Color subsurfaceColor{.9f, .35f, .25f, 1};
+};
+// Result of Renderer::pick: what the visibility buffer holds at one pixel, with the triangle's attributes rebuilt
+// analytically from the pixel ray. Displacement applied by the vertex shader (wind, water, tires, panel damage) is not
+// reproduced, so positions on displaced meshes are approximate.
+struct VisibilityHit {
+    std::uint64_t objectId = 0;
+    // Index into the frame's submitted draws.
+    unsigned drawIndex = 0;
+    MeshId mesh;
+    // 0 for the full-detail mesh, n for the nth generated LOD that was drawn; triangle indexes into that level.
+    unsigned meshLevel = 0, triangle = 0;
+    V3 barycentric{}, position{}, normal{};
+    float u = 0, v = 0;
+    Color color{};
+    float distance = 0;
+};
+// Strand hair or fur: independent curves drawn as camera-facing ribbons and shaded with Marschner-style
+// R/TT/TRT lobes by the sun and tiled local lights. Strands are lit, shadowed and temporally resolved with the
+// scene, and indirect light arrives through the deferred ambient pass.
+struct HairStrands {
+    // Every strand's points in one array, root to tip, in the local space of the model matrix.
+    std::span<const V3> points;
+    // Index of each strand's first point; a strand ends where the next begins and the last ends at points.size().
+    std::span<const unsigned> starts;
+    float rootWidth = .0015f, tipWidth = .0004f; // metres; ribbons never draw thinner than a pixel
+    Color rootColor{.16f, .09f, .05f, 1}, tipColor{.26f, .16f, .08f, 1};
+    float roughness = .35f;    // longitudinal width of the three highlights
+    float cuticleShift = .07f; // radians of cuticle tilt that offsets the highlights along the strand
+    float specular = 1.f;      // scales highlight energy
+    float scatter = .6f;       // 0 to 1 diffuse fill standing in for multiple scattering
 };
 // Screen-width, depth-tested engineering guides, composited after temporal AA.
 struct LineSegment { V3 a{},b{}; Color color{}; float width=1; };
@@ -117,6 +153,8 @@ struct Draw {
     uint64_t shadowLightId = 0;
     TireContact tireContact{};
     SurfaceDamage surfaceDamage{};
+    // Opt into meshlet backface cones when the mesh is a closed, consistently outward-wound shell.
+    bool closedMesh = false;
 };
 struct MeshPreview { std::span<const Draw> parts; };
 enum class Primitive { Box, Rock, Cylinder };
@@ -307,6 +345,36 @@ struct Statistics {
     double geometryMilliseconds = 0, shadowMilliseconds = 0, baseLightingMilliseconds = 0, postMilliseconds = 0;
     unsigned gpuBudgetLevel = 0;
     bool worldReflectionTracing = false;
+    // Weighted blended transparency: whether the frame used it and how many blended draws it accumulated.
+    bool orderIndependentTransparency = false;
+    unsigned orderIndependentDraws = 0;
+    // Spatial upscaling ran this frame; interpolatedFrames counts presentInterpolated calls since begin().
+    bool spatialUpscaling = false;
+    unsigned interpolatedFrames = 0;
+    bool atrousDenoiser = false;
+    bool subsurfaceScattering = false;
+    bool reservoirLighting = false;
+    // GPU-driven submission: culling batches and instances this frame, culling passes run, and indirect draws issued.
+    unsigned gpuDrivenBatches = 0, gpuDrivenInstances = 0, gpuDrivenPasses = 0, indirectDraws = 0;
+    // Hair grooms, strand segments and ribbons drawn this frame.
+    unsigned hairGrooms = 0, hairSegments = 0;
+    // Material batches drawn with 64-bit texture handles instead of bound texture units.
+    unsigned bindlessBatches = 0;
+    // The sun was traced against the reflection proxies this frame.
+    bool rayTracedShadows = false;
+    // True when the screen-space gather fed last frame's bounce back this frame.
+    bool multiBounceIllumination = false;
+    // The indirect gather marched the world radiance volume; voxels holding light at the end of the frame.
+    bool worldIllumination = false;
+    // Glass batches that sampled a refracted snapshot of the scene behind them.
+    unsigned refractedGlassBatches = 0;
+    // Camera-centred clipmap pages the sun shadow redrew and kept this frame (terrain and scatter redraw everything).
+    unsigned shadowPagesRendered = 0, shadowPagesReused = 0;
+    bool pagedShadows = false;
+    // Opaque draws written to the visibility buffer this frame, in how many batches.
+    unsigned visibilityDraws = 0, visibilityBatches = 0;
+    // Meshlet batches, instance-meshlet pairs tested, and (with gpuProfiling) pairs the GPU culled.
+    unsigned meshletBatches = 0, meshletsTested = 0, meshletsCulled = 0;
 };
 
 struct SceneObserver {
@@ -375,6 +443,8 @@ class Renderer {
     MeshId createLodMesh(std::span<const Vertex> vertices, float pixelError = 1.5f);
     // Instanced, depth-faded HDR billboards. Positions/sizes use world units; color is linear.
     void particles(std::span<const ParticleSprite>);
+    // Draws strand hair this frame. Give moving or deforming grooms a stable objectId so motion vectors follow them.
+    void hair(const HairStrands &, const Mat4 &model = Mat4::identity(), std::uint64_t objectId = 0);
 
     void observe(SceneObserver *);
     void resetHistory();
@@ -400,6 +470,17 @@ class Renderer {
     void text(float x, float y, std::string_view, float scale = 2, Color color = {.86f, .91f, .93f, 1});
     // UI uses a stable 1280x720 logical canvas and is drawn after all effects.
     void end();
+    // Presents a frame synthesised between the two most recent rendered frames at fraction t (0 to 1 exclusive)
+    // from their motion vectors, then redraws the queued UI. Returns false until two consecutive frames with
+    // GraphicsSettings::frameInterpolation exist. The synthesised frame lacks new-surface information, so
+    // surfaces revealed this frame fall back to the latest image.
+    bool presentInterpolated(float t);
+    // Restores the latest real scene and its UI after presenting an interpolated frame.
+    bool presentLatest();
+    // Reads the visibility buffer at a pixel of the last finished frame (origin top-left, output resolution) and
+    // rebuilds the hit triangle. Returns nothing over sky, terrain, scatter, hair, blended or alpha-masked surfaces.
+    // Needs GraphicsSettings::visibilityBuffer; the buffer covers opaque submitted draws only.
+    std::optional<VisibilityHit> pick(int x, int y);
     void screenshot(std::ostream &ppm);
     void screenshot(const std::string &ppmPath);
     void screenshot(const std::filesystem::path &ppmPath);

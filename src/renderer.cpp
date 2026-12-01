@@ -4,6 +4,7 @@
 #include "reflection_shader.hpp"
 #include "smaa_area.hpp"
 #include "smaa_shader.hpp"
+#include "oit_shader.hpp"
 #include <bit>
 #include <cstddef>
 #include <fstream>
@@ -42,6 +43,7 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     if (caps.major < 3 || (caps.major == 3 && caps.minor < 3))
         throw std::runtime_error("Frontier requires desktop OpenGL 3.3 or newer");
     gl.GetIntegerv(0x0D33, &caps.maxTextureSize);
+    gl.GetIntegerv(0x8872, &caps.maxFragmentTextureUnits);
     gl.GetIntegerv(0x8D57, &caps.maxSamples);
     int colorSamples = 1, depthSamples = 1;
     gl.GetIntegerv(0x910E, &colorSamples);
@@ -51,6 +53,7 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     gl.GetIntegerv(0x821D, &extensions);
     const bool gl42 = caps.major > 4 || (caps.major == 4 && caps.minor >= 2);
     bool baseInstance = gl42;
+    bool computeExtension = false, storageExtension = false, multiDrawExtension = false, bindlessExtension = false;
     for (int i = 0; i < extensions; i++) {
         std::string e = reinterpret_cast<const char *>(gl.GetStringi(0x1F03, i));
         if (e == "GL_EXT_texture_filter_anisotropic" || e == "GL_ARB_texture_filter_anisotropic")
@@ -61,7 +64,21 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
             bc1Srgb=true;
         if (e=="GL_ARB_base_instance")
             baseInstance=true;
+        computeExtension |= e == "GL_ARB_compute_shader";
+        storageExtension |= e == "GL_ARB_shader_storage_buffer_object";
+        multiDrawExtension |= e == "GL_ARB_multi_draw_indirect" || e == "GL_ARB_draw_indirect";
+        bindlessExtension |= e == "GL_ARB_bindless_texture";
+        caps.meshShaderExtension |= e == "GL_NV_mesh_shader" || e == "GL_EXT_mesh_shader";
+        caps.rayTracingExtension |= e == "GL_NV_ray_tracing" || e == "GL_EXT_ray_tracing";
     }
+    const bool gl43 = caps.major > 4 || (caps.major == 4 && caps.minor >= 3);
+    caps.computeShaders = (gl43 || computeExtension) && gl.DispatchCompute && gl.ImageMemoryBarrier;
+    caps.shaderStorage = (gl43 || storageExtension) && gl.BindBufferBase && gl.BindBufferRange;
+    caps.indirectDraw = (gl43 || multiDrawExtension) && gl.DrawElementsIndirect && gl.MultiDrawElementsIndirect;
+    caps.bindlessTextures = bindlessExtension && gl.GetTextureHandle && gl.MakeTextureHandleResident &&
+                            gl.MakeTextureHandleNonResident && gl.UniformHandleui64;
+    caps.perAttachmentBlend = caps.major >= 4 && gl.BlendFunci && gl.BlendFuncSeparatei;
+    caps.volumeTargets = gl.FramebufferTextureLayer != nullptr;
     if (caps.anisotropicFiltering)
         gl.GetFloatv(0x84FF, &caps.maxAnisotropy);
     caps.hardwareTessellation = (caps.major >= 4) && gl.PatchParameteri;
@@ -96,6 +113,12 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
                  variant(shader::meshVertex,""),variant(shader::sceneFragment,"#define JSD_VIRTUAL_MATERIAL\n"));
     }
     schedule(minimalProgram,minimalFrame(),shader::meshVertex, shader::minimalFragment);
+    if (caps.perAttachmentBlend) {
+        std::string oitSource = shader::sceneFragment;
+        oitSource.insert(oitSource.find('\n') + 1, "#define JSD_OIT\n");
+        schedule(oitSceneProgram, false, shader::meshVertex, std::move(oitSource));
+        schedule(oitCompositeProgram, false, shader::fullscreen, shader::oitComposite);
+    }
     schedule(shadowProgram,!minimalFrame(),shader::shadowVertex, shader::shadowFragment);
     if (caps.hardwareTessellation) {
         const bool tessellated=settings().terrainTessellation!=Quality::Off &&
@@ -108,7 +131,7 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     }
     schedule(aoProgram,settings().ambientOcclusion>=Quality::Medium,shader::fullscreen, shader::aoFragment);
     schedule(aoBlurProgram,settings().ambientOcclusion>=Quality::Medium,shader::fullscreen, shader::aoBlur);
-    schedule(lightingProgram,!minimalFrame(),shader::fullscreen, shader::hybridLightingFragment);
+    schedule(lightingProgram,!minimalFrame(),shader::fullscreen, shader::hybridLighting(caps.maxFragmentTextureUnits >= 18));
     schedule(dofProgram,settings().depthOfField!=Quality::Off ||
         (warmup==ShaderWarmup::Driving && !minimalFrame()),shader::fullscreen,shader::dofFragment);
     schedule(tonemapProgram,true,shader::fullscreen, shader::tonemapFragment);
@@ -130,11 +153,25 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     initializeLighting();
     initializeStableLighting();
     initializeCinematic();
+    initializeUpscale();
+    initializeDenoise();
+    initializeSubsurface();
+    initializeGpuDriven();
+    initializeMeshlets();
+    initializeHair();
+    initializeBindless();
+    initializeRtShadows();
+    initializeRefraction();
+    initializeVisibility();
+    initializeWorldGi();
     programCache->beginWarmup(static_cast<unsigned>(startupPrograms.size()));
     for (const auto* pass:startupPrograms) static_cast<void>(static_cast<unsigned>(*pass));
     startupPrograms.clear();
 }
 Renderer::Impl::~Impl() {
+    releaseHair();
+    releaseMeshlets();
+    releaseGpuDriven();
     releaseVirtualCache();
     releaseReflectionGeometry();
     releaseLines();
@@ -153,8 +190,10 @@ Renderer::Impl::~Impl() {
     }
     for (auto &[id, t] : textures) {
         (void)id;
+        releaseBindless(t);
         gl.DeleteTextures(1, &t.object);
     }
+    releaseBindlessTable();
     gl.DeleteTextures(1, &smaaArea);
     gl.DeleteTextures(1, &smaaSearch);
     gl.DeleteFramebuffers(1,&previewFramebuffer);
@@ -171,6 +210,37 @@ void Renderer::Impl::schedule(ShaderProgram& pass,bool active,std::string vertex
         return program(vertex,fragment,control,evaluation);
     });
     if (active || warmup==ShaderWarmup::All) startupPrograms.push_back(&pass);
+}
+void Renderer::Impl::scheduleCompute(ShaderProgram& pass,std::string source) {
+    // Compute programs are few and cheap to build, so they link on first use and bypass the binary cache.
+    pass.prepare(gl,[this,source=std::move(source)] { return linkCompute(source); });
+}
+unsigned Renderer::Impl::linkCompute(const std::string& source) {
+    const unsigned shader = gl.CreateShader(0x91B9);
+    const char* text = source.c_str();
+    gl.ShaderSource(shader, 1, &text, nullptr);
+    gl.CompileShader(shader);
+    int ok = 0;
+    gl.GetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char message[8192]{};
+        gl.GetShaderInfoLog(shader, sizeof(message), nullptr, message);
+        gl.DeleteShader(shader);
+        throw std::runtime_error(std::string("Compute shader compile: ") + message);
+    }
+    const unsigned p = gl.CreateProgram();
+    gl.AttachShader(p, shader);
+    gl.LinkProgram(p);
+    gl.DeleteShader(shader);
+    gl.GetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char message[8192]{};
+        gl.GetProgramInfoLog(p, sizeof(message), nullptr, message);
+        gl.DeleteProgram(p);
+        throw std::runtime_error(std::string("Compute shader link: ") + message);
+    }
+    uniforms.erase(p);
+    return p;
 }
 unsigned Renderer::Impl::program(const std::string &vs, const std::string &fs, const char *tcs,
                                  const char *tes) {
@@ -223,6 +293,41 @@ unsigned Renderer::Impl::linkProgram(const std::string& vs,const std::string& fs
         throw;
     }
 }
+// Vertex layout and per-instance attributes of the bound vertex array; shared by meshes and meshlet-ordered copies.
+void Renderer::Impl::describeVertexArray(unsigned vbo) {
+    gl.BindBuffer(GL_ARRAY_BUFFER, vbo);
+    size_t offsets[] = {offsetof(Vertex, p), offsetof(Vertex, n), offsetof(Vertex, c), offsetof(Vertex, u)};
+    for (unsigned i = 0; i < 4; i++) {
+        gl.EnableVertexAttribArray(i);
+        gl.VertexAttribPointer(i,
+                               i == 2   ? 4
+                               : i == 3 ? 2
+                                        : 3,
+                               GL_FLOAT, 0, sizeof(Vertex), reinterpret_cast<void *>(offsets[i]));
+    }
+    gl.BindBuffer(GL_ARRAY_BUFFER, instanceBuffer);
+    for (unsigned col = 0; col < 4; col++)
+        for (unsigned kind = 0; kind < 2; kind++) {
+            unsigned attribute = 4 + kind * 4 + col;
+            gl.EnableVertexAttribArray(attribute);
+            gl.VertexAttribPointer(attribute, 4, GL_FLOAT, 0, sizeof(GpuInstance),
+                                   reinterpret_cast<void *>((kind ? offsetof(GpuInstance, previous)
+                                                                  : offsetof(GpuInstance, model)) +
+                                                            col * 4 * sizeof(float)));
+            gl.VertexAttribDivisor(attribute, 1);
+        }
+    gl.EnableVertexAttribArray(12);
+    gl.VertexAttribPointer(12, 4, GL_FLOAT, 0, sizeof(GpuInstance),
+                           reinterpret_cast<void *>(offsetof(GpuInstance, color)));
+    gl.VertexAttribDivisor(12, 1);
+    for (unsigned col = 0; col < 3; col++) {
+        gl.EnableVertexAttribArray(13 + col);
+        gl.VertexAttribPointer(
+            13 + col, 4, GL_FLOAT, 0, sizeof(GpuInstance),
+            reinterpret_cast<void *>(offsetof(GpuInstance, normal) + col * 4 * sizeof(float)));
+        gl.VertexAttribDivisor(13 + col, 1);
+    }
+}
 GpuMesh Renderer::Impl::upload(std::span<const Vertex> v) {
     GpuMesh m;
     m.count = v.size();
@@ -264,37 +369,7 @@ GpuMesh Renderer::Impl::upload(std::span<const Vertex> v) {
         gl.BindBuffer(0x8893, m.ibo);
         gl.BufferData(0x8893, indices.size() * sizeof(unsigned), indices.data(), 0x88E4);
     }
-    size_t offsets[] = {offsetof(Vertex, p), offsetof(Vertex, n), offsetof(Vertex, c), offsetof(Vertex, u)};
-    for (unsigned i = 0; i < 4; i++) {
-        gl.EnableVertexAttribArray(i);
-        gl.VertexAttribPointer(i,
-                               i == 2   ? 4
-                               : i == 3 ? 2
-                                        : 3,
-                               GL_FLOAT, 0, sizeof(Vertex), reinterpret_cast<void *>(offsets[i]));
-    }
-    gl.BindBuffer(GL_ARRAY_BUFFER, instanceBuffer);
-    for (unsigned col = 0; col < 4; col++)
-        for (unsigned kind = 0; kind < 2; kind++) {
-            unsigned attribute = 4 + kind * 4 + col;
-            gl.EnableVertexAttribArray(attribute);
-            gl.VertexAttribPointer(attribute, 4, GL_FLOAT, 0, sizeof(GpuInstance),
-                                   reinterpret_cast<void *>((kind ? offsetof(GpuInstance, previous)
-                                                                  : offsetof(GpuInstance, model)) +
-                                                            col * 4 * sizeof(float)));
-            gl.VertexAttribDivisor(attribute, 1);
-        }
-    gl.EnableVertexAttribArray(12);
-    gl.VertexAttribPointer(12, 4, GL_FLOAT, 0, sizeof(GpuInstance),
-                           reinterpret_cast<void *>(offsetof(GpuInstance, color)));
-    gl.VertexAttribDivisor(12, 1);
-    for (unsigned col = 0; col < 3; col++) {
-        gl.EnableVertexAttribArray(13 + col);
-        gl.VertexAttribPointer(
-            13 + col, 4, GL_FLOAT, 0, sizeof(GpuInstance),
-            reinterpret_cast<void *>(offsetof(GpuInstance, normal) + col * 4 * sizeof(float)));
-        gl.VertexAttribDivisor(13 + col, 1);
-    }
+    describeVertexArray(m.vbo);
     if (!v.empty()) {
         V3 lo = v[0].p, hi = lo;
         for (auto &p : v) {
@@ -312,6 +387,12 @@ GpuMesh Renderer::Impl::upload(std::span<const Vertex> v) {
 }
 void Renderer::Impl::destroy(GpuMesh &m) {
     for(auto &lod:m.lods)destroy(lod);
+    if (m.meshletBuffer)
+        gl.DeleteBuffers(1, &m.meshletBuffer);
+    if (m.meshletIbo)
+        gl.DeleteBuffers(1, &m.meshletIbo);
+    if (m.meshletVao)
+        gl.DeleteVertexArrays(1, &m.meshletVao);
     if (m.ibo)
         gl.DeleteBuffers(1, &m.ibo);
     if (m.vbo)
@@ -417,7 +498,16 @@ SettingsReport Renderer::setSettings(GraphicsSettings s) {
             (old.reflections == Quality::Off) != (next.effective.reflections == Quality::Off) ||
             old.globalIllumination != next.effective.globalIllumination ||
             (old.illuminationQuality == Quality::Off) != (next.effective.illuminationQuality == Quality::Off) ||
-            old.bloom != next.effective.bloom || old.stochasticLighting!=next.effective.stochasticLighting;
+            old.bloom != next.effective.bloom || old.stochasticLighting!=next.effective.stochasticLighting ||
+            old.orderIndependentTransparency != next.effective.orderIndependentTransparency ||
+            old.upscaler != next.effective.upscaler || old.frameInterpolation != next.effective.frameInterpolation ||
+            old.denoiser != next.effective.denoiser || old.reservoirLighting != next.effective.reservoirLighting ||
+            old.worldRayShadows != next.effective.worldRayShadows ||
+            old.screenSpaceRefraction != next.effective.screenSpaceRefraction ||
+            old.visibilityBuffer != next.effective.visibilityBuffer ||
+            old.worldIllumination != next.effective.worldIllumination ||
+            old.pagedShadows != next.effective.pagedShadows ||
+            (old.subsurfaceScattering == Quality::Off) != (next.effective.subsurfaceScattering == Quality::Off);
         if (old.autoFocus != next.effective.autoFocus || old.depthOfField != next.effective.depthOfField)
             impl->focusValid = false;
         impl->historyValid = false;impl->directHistoryValid=false;
@@ -485,6 +575,7 @@ void Renderer::destroyTexture(TextureId id) {
     auto it = impl->textures.find(id.value);
     if (it != impl->textures.end()) {
         impl->sunShadowsValid = false;
+        impl->releaseBindless(it->second);
         impl->gl.DeleteTextures(1, &it->second.object);
         impl->textures.erase(it);
     }
@@ -563,6 +654,7 @@ void Renderer::begin(const Camera &camera, const Environment &environment) {
     i.lights.clear();
     i.physicalLighting = environment.sunIlluminanceLux.has_value() || (camera.optics && camera.optics->physicalExposure);
     i.particleCommands.clear();
+    i.hairCommands.clear();
     i.uiImages.clear();
     i.ui.clear();
     i.uiBackground.reset();
@@ -663,6 +755,8 @@ void Renderer::submit(const Draw &draw) {
     const float ior=draw.material.glassIOR;
     if (!std::isfinite(ior) || (ior!=0.f && (ior<1.f || ior>2.6f || draw.material.alphaMode!=AlphaMode::Blend)))
         throw std::invalid_argument("Glass IOR requires a blended material and a value between 1 and 2.6");
+    if (!std::isfinite(draw.material.glassThickness) || draw.material.glassThickness<0.f || draw.material.glassThickness>10.f)
+        throw std::invalid_argument("Glass thickness must be between 0 and 10 metres");
     const auto& detail=draw.material.detail;
     if (!std::isfinite(detail.cellsPerMetre) || detail.cellsPerMetre<0 || detail.cellsPerMetre>1024)
         throw std::invalid_argument("Invalid material detail scale");
@@ -679,6 +773,15 @@ void Renderer::submit(const Draw &draw) {
         draw.material.clearcoatRoughness < 0 || draw.material.clearcoatRoughness > 1 ||
         int(draw.material.projection) < 0 || int(draw.material.projection) > 1)
         throw std::invalid_argument("Invalid material mapping/coating");
+    {
+        const auto &m = draw.material;
+        const auto invalidChannel = [](float v) { return !std::isfinite(v) || v < 0; };
+        if (!std::isfinite(m.subsurface) || m.subsurface < 0 || m.subsurface > 1 ||
+            !std::isfinite(m.subsurfaceRadius) || m.subsurfaceRadius <= 0 || m.subsurfaceRadius > .25f ||
+            invalidChannel(m.subsurfaceColor.r) || invalidChannel(m.subsurfaceColor.g) ||
+            invalidChannel(m.subsurfaceColor.b))
+            throw std::invalid_argument("Invalid subsurface scattering");
+    }
     if (t.scale.x <= 0 || t.scale.y <= 0 || t.scale.z <= 0)
         throw std::invalid_argument("Scale must be positive");
     for (auto id : {draw.material.normalTexture, draw.material.ormTexture, draw.material.emissiveTexture})

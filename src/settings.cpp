@@ -70,8 +70,16 @@ const char *name(TessellationBackend q) {
     return n[std::clamp(int(q), 0, 2)];
 }
 const char *name(ToneMapper q) {
-    static const char *n[] = {"aces", "reinhard", "neutral"};
-    return n[std::clamp(int(q), 0, 2)];
+    static const char *n[] = {"aces", "reinhard", "neutral", "filmic"};
+    return n[std::clamp(int(q), 0, 3)];
+}
+const char *name(Upscaler q) {
+    static const char *n[] = {"off", "spatial"};
+    return n[std::clamp(int(q), 0, 1)];
+}
+const char *name(Denoiser q) {
+    static const char *n[] = {"basic", "a-trous"};
+    return n[std::clamp(int(q), 0, 1)];
 }
 int textureEdgeLimit(TextureQuality q){return std::array{512,1024,2048,4096,64}[std::clamp(int(q),0,4)];}
 GraphicsSettings GraphicsSettings::legacy() {
@@ -142,7 +150,8 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
         q = Quality(v);
     };
     for (auto *q : {&s.shadows, &s.ambientOcclusion, &s.depthOfField, &s.illuminationQuality, &s.reflections,
-                    &s.edgeFusion, &s.terrainTessellation, &s.bloom, &s.motionBlur, &s.volumetricFog})
+                    &s.edgeFusion, &s.terrainTessellation, &s.bloom, &s.motionBlur, &s.volumetricFog,
+                    &s.subsurfaceScattering})
         quality(*q);
     s.antiAliasing = AntiAliasing(std::clamp(int(s.antiAliasing), 0, 4));
     s.textureQuality = TextureQuality(std::clamp(int(s.textureQuality), 0, 4));
@@ -186,11 +195,84 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
         s.worldRayReflections=false;
         note("World rays use the reflection pass and require reflections to be enabled");
     }
+    if (s.orderIndependentTransparency && !c.perAttachmentBlend) {
+        s.orderIndependentTransparency=false;
+        note("Order-independent transparency needs per-attachment blending; sorted blending selected");
+    }
+    if (s.worldRayShadows && c.maxFragmentTextureUnits < 19) {
+        s.worldRayShadows = false;
+        note("Ray-traced sun shadows need nineteen fragment texture units; shadow maps only");
+    }
+    if (s.multiBounceIllumination) {
+        const bool gather = s.globalIllumination == GlobalIllumination::ScreenSpace ||
+                            s.globalIllumination == GlobalIllumination::Hybrid;
+        const char *reason = !gather ? "Multi-bounce feedback needs the screen-space gather (ScreenSpace or Hybrid)"
+                             : s.illuminationQuality == Quality::Off ? "Multi-bounce feedback needs a nonzero illumination quality"
+                             : c.maxFragmentTextureUnits < 18 ? "Multi-bounce feedback needs eighteen fragment texture units"
+                                                              : nullptr;
+        if (reason) {
+            s.multiBounceIllumination = false;
+            note(std::string(reason) + "; single-bounce gather selected");
+        }
+    }
+    if (s.worldIllumination) {
+        const bool gather = s.globalIllumination == GlobalIllumination::ScreenSpace ||
+                            s.globalIllumination == GlobalIllumination::Hybrid;
+        const char *reason = !gather ? "The world radiance volume replaces the screen-space gather (ScreenSpace or Hybrid)"
+                             : s.illuminationQuality == Quality::Off ? "The world radiance volume needs a nonzero illumination quality"
+                             : !c.volumeTargets ? "The world radiance volume needs 3D texture slices as render targets"
+                             : c.maxFragmentTextureUnits < 18 ? "The world radiance volume needs eighteen fragment texture units"
+                                                              : nullptr;
+        if (reason) {
+            s.worldIllumination = false;
+            note(std::string(reason) + "; the screen-space gather is used");
+        }
+    }
+    if (s.worldIllumination && s.multiBounceIllumination) {
+        s.multiBounceIllumination=false;
+        note("The world radiance volume supplies its own multi-bounce feedback");
+    }
+    if (s.denoiser==Denoiser::ATrous && !s.stochasticLighting) {
+        s.denoiser=Denoiser::Basic;
+        note("The à-trous denoiser requires stochastic direct lighting");
+    }
+    if (s.screenSpaceRefraction && c.maxFragmentTextureUnits < 20) {
+        s.screenSpaceRefraction = false;
+        note("Refraction needs twenty fragment texture units; glass keeps plain blending");
+    }
+    if (s.visibilityBuffer && s.antiAliasing == AntiAliasing::MSAA) {
+        s.visibilityBuffer = false;
+        note("Identifier textures cannot be resolved per MSAA sample; no visibility buffer is written");
+    }
+    if (s.bindlessTextures && !c.bindlessTextures) {
+        s.bindlessTextures = false;
+        note("Bindless textures need ARB_bindless_texture; bound texture units selected");
+    }
+    if (s.gpuDrivenRendering && !(c.computeShaders && c.shaderStorage && c.indirectDraw && c.instanceStreaming)) {
+        s.gpuDrivenRendering = false;
+        note("GPU-driven rendering needs compute shaders, storage buffers, indirect draws and base instances; CPU culling selected");
+    }
+    if (s.meshletCulling && !s.gpuDrivenRendering) {
+        s.meshletCulling = false;
+        note("Meshlet culling runs inside GPU-driven rendering, which is off; whole-mesh culling selected");
+    }
+    if (s.reservoirLighting) {
+        const char *reason = !s.stochasticLighting ? "Reservoir lighting resamples the stochastic light selection"
+                             : s.antiAliasing == AntiAliasing::MSAA ? "Reservoir records cannot be stored per MSAA sample"
+                             : c.maxFragmentTextureUnits < 18 ? "Reservoir reuse needs eighteen fragment texture units"
+                                                              : nullptr;
+        if (reason) {
+            s.reservoirLighting = false;
+            note(std::string(reason) + "; per-pixel light sampling selected");
+        }
+    }
     number(s.contrast, .1f, 3, 1);
     number(s.saturation, 0, 3, 1);
     number(s.temperature, -1, 1, 0);
     number(s.vignette, 0, 1, 0);
-    s.toneMapper = ToneMapper(std::clamp(int(s.toneMapper), 0, 2));
+    s.toneMapper = ToneMapper(std::clamp(int(s.toneMapper), 0, 3));
+    s.upscaler = Upscaler(std::clamp(int(s.upscaler), 0, 1));
+    s.denoiser = Denoiser(std::clamp(int(s.denoiser), 0, 1));
     number(s.viewDistance, 32, 800, 200);
     number(s.focusDistance, .2f, 800, 12);
     number(s.focusAdaptation, .1f, 30, 6);
@@ -223,6 +305,66 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
             c.hardwareTessellation ? TessellationBackend::Hardware : TessellationBackend::Mesh;
     return r;
 }
+namespace {
+// Settings added after version 1 share one table so a new key needs a single line here.
+struct Toggle { const char *key; bool GraphicsSettings::*member; };
+struct Level { const char *key; Quality GraphicsSettings::*member; };
+constexpr std::array toggles{
+    Toggle{"order_independent_transparency", &GraphicsSettings::orderIndependentTransparency},
+    Toggle{"frame_interpolation", &GraphicsSettings::frameInterpolation},
+    Toggle{"reservoir_lighting", &GraphicsSettings::reservoirLighting},
+    Toggle{"gpu_driven_rendering", &GraphicsSettings::gpuDrivenRendering},
+    Toggle{"meshlet_culling", &GraphicsSettings::meshletCulling},
+    Toggle{"bindless_textures", &GraphicsSettings::bindlessTextures},
+    Toggle{"world_ray_shadows", &GraphicsSettings::worldRayShadows},
+    Toggle{"multi_bounce_illumination", &GraphicsSettings::multiBounceIllumination},
+    Toggle{"world_illumination", &GraphicsSettings::worldIllumination},
+    Toggle{"screen_space_refraction", &GraphicsSettings::screenSpaceRefraction},
+    Toggle{"visibility_buffer", &GraphicsSettings::visibilityBuffer},
+    Toggle{"paged_shadows", &GraphicsSettings::pagedShadows},
+};
+constexpr std::array levels{
+    Level{"subsurface_scattering", &GraphicsSettings::subsurfaceScattering},
+};
+template <class E> bool readChoice(const std::string &value, E &out, int last) {
+    for (int n = 0; n <= last; n++)
+        if (value == name(E(n))) {
+            out = E(n);
+            return true;
+        }
+    throw std::runtime_error("Unknown setting enum: " + value);
+}
+void writeExtended(std::ostream &o, const GraphicsSettings &s) {
+    for (const auto &t : toggles)
+        o << t.key << '=' << (s.*t.member ? 1 : 0) << '\n';
+    for (const auto &l : levels)
+        o << l.key << '=' << name(s.*l.member) << '\n';
+    o << "upscaler=" << name(s.upscaler) << "\ndenoiser=" << name(s.denoiser) << '\n';
+}
+bool readExtended(const std::string &key, const std::string &value, GraphicsSettings &s) {
+    if (key == "upscaler")
+        return readChoice(value, s.upscaler, 1);
+    if (key == "denoiser")
+        return readChoice(value, s.denoiser, 1);
+    for (const auto &t : toggles)
+        if (key == t.key) {
+            if (value != "0" && value != "1")
+                throw std::runtime_error(std::string("Invalid boolean setting: ") + t.key);
+            s.*t.member = value == "1";
+            return true;
+        }
+    for (const auto &l : levels)
+        if (key == l.key) {
+            for (int n = 0; n <= 4; n++)
+                if (value == name(Quality(n))) {
+                    s.*l.member = Quality(n);
+                    return true;
+                }
+            throw std::runtime_error("Unknown setting enum: " + value);
+        }
+    return false;
+}
+} // namespace
 void writeSettings(std::ostream &o, const GraphicsSettings &s) {
     o << std::setprecision(9) << "version=1\nanti_aliasing=" << name(s.antiAliasing)
       << "\nmsaa_samples=" << s.msaaSamples << "\ntexture_quality=" << name(s.textureQuality)
@@ -250,6 +392,7 @@ void writeSettings(std::ostream &o, const GraphicsSettings &s) {
       << "\nfog_height_falloff=" << s.fogHeightFalloff << '\n';
     o << "stochastic_lighting=" << s.stochasticLighting << "\ndirect_light_samples=" << s.directLightSamples << '\n';
     o << "auto_focus=" << s.autoFocus << "\nfocus_adaptation=" << s.focusAdaptation << '\n';
+    writeExtended(o, s);
 }
 bool saveSettings(const std::filesystem::path &p, const GraphicsSettings &s, std::string &error) {
     try {
@@ -402,7 +545,7 @@ bool readSettings(std::istream &in, GraphicsSettings &result, std::string &error
             else if(key=="max_exposure_ev")s.maxExposureEV=real(v);
             else if(key=="local_exposure")s.localExposure=real(v);
             else if (key == "tone_mapper")
-                parseEnum(v, s.toneMapper, 2);
+                parseEnum(v, s.toneMapper, 3);
             else if (key == "contrast")
                 s.contrast = real(v);
             else if (key == "saturation")
@@ -426,7 +569,8 @@ bool readSettings(std::istream &in, GraphicsSettings &result, std::string &error
                 if (b != 0 && b != 1)
                     throw std::runtime_error("Invalid boolean setting");
                 s.wireframe = b;
-            }
+            } else
+                readExtended(key, v, s);
         }
         if (in.bad())
             throw std::runtime_error("Settings read failed");

@@ -1,10 +1,16 @@
-# JSD Game Engine 0.5.55
+# JSD Game Engine 0.5.58
 
 An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
 
 **No compiled executables, libraries, object files, Gradle wrapper JARs or build caches are distributed.** All engine, SDL2 and Jolt code is built locally; cgltf/stb/SMAA source is compiled as part of the engine. Images, meshes and audio are runtime input data.
 
 Windows builds stage the source-built SDL DLL beside the engine DLL and tests for the selected configuration. Incremental builds also restore a missing runtime DLL. The Windows OpenGL loader checks invalid function addresses before trying the driver DLL's exported functions.
+
+Version 0.5.58 fixes indexed and meshlet instance placement when a pass combines CPU fallback geometry with compute-driven draws. Both paths use the same instance indices in shadow, depth, and color rendering.
+
+Version 0.5.57 reuses persistent instance data across depth, shadow, and color draws within a frame. Spotlight maps drop stale caster results when an update is deferred. Meshlet draws honor reflection and shadow participation, and clustered bounds account for shear. Sun proxy shadows fade in at the edge of mapped coverage. Volumetric fog uses the active cascades and each spotlight map's fade. Set a glass slab thickness of zero to retain ordinary blending and use `Renderer::presentLatest()` to restore the most recent real frame after interpolated presentation.
+
+Version 0.5.56 adds opt-in modern rendering paths. Each one is a graphics setting that falls back, with a recorded reason, when the context cannot support it: weighted blended transparency, a spatial upscaler with motion-vector frame interpolation, an à-trous denoiser, filmic tone mapping, subsurface scattering, reservoir light sampling, compute-driven culling with meshlet clusters, bindless materials, ray-traced sun shadows, strand hair (`Renderer::hair`), multi-bounce and world-volume indirect light, screen-space glass refraction, a visibility buffer with `Renderer::pick`, and paged sun shadows. Mesh shaders, hardware ray tracing, DLSS/XeSS and neural radiance caching are reported by `Capabilities` but not implemented. The release also removes repeated work in the shadow, fog, particle, terrain and strand code. [Modern rendering](docs/MODERN-RENDERING.md)
 
 Use `Renderer::createMeshPreviews()` between frames to render up to four groups of resident meshes into a two-column UI atlas. The renderer fits one camera to the mesh bounds so variants can be compared at the same scale. It renders directly to a texture using studio lighting and the supplied material maps. Render tiles with `imageRegion()` and release the atlas with `destroyTexture()` when it is no longer needed.
 
@@ -144,7 +150,7 @@ Use JSD::GameEngineStatic for the static engine archive. It still links the sour
 - Jolt physics, ECS/hierarchy, fixed-step simulation, input, jobs/task graph, glTF animation/CPU skinning, image/HDR/WAV loaders and stereo positional audio.
 - Indexed static geometry, streaming mesh updates, shared per-frame preparation, cached uniforms and optimized post-processing from 0.4.1.
 
-[Feature algorithms and limits](docs/FEATURES.md), [particle API](docs/PARTICLES.md), [performance](docs/PERFORMANCE.md). World reflection rays use the OpenGL fragment pipeline and a GPU buffer texture. [Lighting details](docs/MODERN-LIGHTING.md)
+[Feature algorithms and limits](docs/FEATURES.md), [modern rendering extensions](docs/MODERN-RENDERING.md), [particle API](docs/PARTICLES.md), [performance](docs/PERFORMANCE.md). World reflection rays use the OpenGL fragment pipeline and a GPU buffer texture. [Lighting details](docs/MODERN-LIGHTING.md)
 
 ## Compatibility and requirements
 

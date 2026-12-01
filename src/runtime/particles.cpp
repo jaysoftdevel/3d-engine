@@ -174,7 +174,8 @@ void VfxEmitter::clear() {
     sequence = 0;
 }
 void VfxEmitter::draw(gfx::Renderer &r, gfx::MeshId gravel) const {
-    std::vector<gfx::ParticleSprite> sprites;
+    auto &sprites = spriteScratch;
+    sprites.clear();
     sprites.reserve(particles.size());
     for (auto &p : particles) {
         float t = rf::clamp(p.age / p.lifetime);

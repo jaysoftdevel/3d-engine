@@ -7,13 +7,17 @@
 
 namespace rf::gfx {
 enum class AntiAliasing { Off, FXAA, SMAA, MSAA, TAA };
-enum class ToneMapper { ACES, Reinhard, Neutral };
+enum class ToneMapper { ACES, Reinhard, Neutral, Filmic };
 enum class Quality { Off, Low, Medium, High, Ultra };
 // Existing serialized values remain unchanged; Lowest is appended.
 enum class TextureQuality { Low, Medium, High, Ultra, Lowest };
 enum class GlobalIllumination { Off, AmbientProbe, ScreenSpace, Hybrid, ProbeLite };
 enum class TessellationBackend { Automatic, Mesh, Hardware };
 enum class GraphicsPreset { Minimal, Low, Medium, High, Max };
+// Spatial replaces the cubic reconstruction with edge-adaptive upsampling and contrast-adaptive sharpening.
+enum class Upscaler { Off, Spatial };
+// ATrous adds variance-guided wavelet filtering to the temporally accumulated stochastic direct light.
+enum class Denoiser { Basic, ATrous };
 
 struct GraphicsSettings {
     AntiAliasing antiAliasing = AntiAliasing::FXAA;
@@ -51,6 +55,39 @@ struct GraphicsSettings {
     // Zero keeps the selected sampling rates. A target tunes GPU effect samples only.
     int gpuTargetHz = 0;
     bool worldRayReflections = false;
+    // Weighted blended accumulation for AlphaMode::Blend surfaces; needs per-attachment blending (GL 4.0).
+    bool orderIndependentTransparency = false;
+    Upscaler upscaler = Upscaler::Off;
+    // Lets Renderer::presentInterpolated synthesise frames from motion vectors between rendered frames.
+    bool frameInterpolation = false;
+    Denoiser denoiser = Denoiser::Basic;
+    // Separable depth-aware blur of lit surfaces whose Material::subsurface is nonzero; quality sets the tap count.
+    Quality subsurfaceScattering = Quality::Off;
+    // Reservoir resampling replaces per-pixel light sampling in crowded tiles. It needs stochastic lighting and no MSAA.
+    bool reservoirLighting = false;
+    // Culls opaque instances and builds their indirect draw commands in a compute shader (GL 4.3+).
+    bool gpuDrivenRendering = false;
+    // Splits large opaque meshes into clusters and culls them against the frustum and backface cones on the GPU.
+    bool meshletCulling = false;
+    // Binds material maps through resident 64-bit handles (ARB_bindless_texture) instead of texture units.
+    bool bindlessTextures = false;
+    // Traces the sun against ReflectionBox proxies so shadow-map-free geometry still casts shadows.
+    bool worldRayShadows = false;
+    // Feeds the previous frame's screen-space bounce back into the gather so indirect light accumulates over several
+    // bounces. Needs ScreenSpace or Hybrid global illumination with a nonzero illuminationQuality.
+    bool multiBounceIllumination = false;
+    // Replaces the screen-space gather with rays marched through a camera-centred world radiance volume (64 voxels
+    // a side) that screen pixels feed each frame and that keeps what left the view. Needs ScreenSpace or Hybrid GI.
+    bool worldIllumination = false;
+    // Blended glass (Material::glassIOR) bends the scene behind it: the lit opaque scene is copied and sampled at a
+    // position shifted by the refracted ray. Material::roughness frosts it through the copy's mip chain.
+    bool screenSpaceRefraction = false;
+    // Writes opaque instance and triangle identifiers to an RGBA32UI target after the depth prepass, for exact picking
+    // and analytic attribute reconstruction (Renderer::pick). Shading stays forward. Needs no MSAA.
+    bool visibilityBuffer = false;
+    // Sun cascades become camera-centred pages-aligned clipmaps. Pages whose casters did not change are kept, so a
+    // moving camera or a few moving objects re-render only the pages they touch. Terrain and scatter always re-render.
+    bool pagedShadows = false;
     bool operator==(const GraphicsSettings &) const = default;
     static GraphicsSettings legacy();
     static GraphicsSettings low();
@@ -65,12 +102,23 @@ struct GraphicsSettings {
 struct Capabilities {
     std::string renderer, version;
     int major = 3, minor = 3, maxSamples = 1, maxTextureSize = 2048, maxTessellationLevel = 1;
+    // Fragment texture units; the scene shader already uses sixteen, so reservoir reuse needs at least eighteen.
+    int maxFragmentTextureUnits = 16;
     float maxAnisotropy = 1;
     bool anisotropicFiltering = false, hardwareTessellation = false;
     bool temporalAA = true, imageBasedLighting = true, localLights = true;
     bool hardwareRayTracing = false, vulkanBackend = false, vendorUpscaling = false, frameGeneration = false;
     bool gpuVirtualTexturing = false;
     bool instanceStreaming = false;
+    // Context prerequisites for the GPU-driven paths. A flag is true only when the entry points resolved.
+    bool computeShaders = false, shaderStorage = false, indirectDraw = false, bindlessTextures = false,
+         perAttachmentBlend = false;
+    // Slices of a 3D texture can be rendered to individually (FramebufferTextureLayer).
+    bool volumeTargets = false;
+    // Extensions the driver advertises for hardware the engine does not drive; reported for diagnostics only.
+    bool meshShaderExtension = false, rayTracingExtension = false;
+    // The engine has no mesh-shader path; the culling/draw path uses compute and indirect draws instead.
+    bool meshShaders = false;
 };
 struct SettingsReport {
     GraphicsSettings requested, effective;
@@ -84,6 +132,8 @@ const char *name(TextureQuality value);
 const char *name(GlobalIllumination value);
 const char *name(TessellationBackend value);
 const char *name(ToneMapper value);
+const char *name(Upscaler value);
+const char *name(Denoiser value);
 const char *name(GraphicsPreset value);
 GraphicsSettings graphicsPreset(GraphicsPreset);
 bool parseGraphicsPreset(std::string_view, GraphicsPreset &);

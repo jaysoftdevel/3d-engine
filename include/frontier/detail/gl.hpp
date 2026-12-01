@@ -196,6 +196,25 @@ struct GL {
     void (*ImageMemoryBarrier)(unsigned) = nullptr;
     void (*DrawArraysInstancedBaseInstance)(GLenum,GLint,GLsizei,GLsizei,GLuint) = nullptr;
     void (*DrawElementsInstancedBaseInstance)(GLenum,GLsizei,GLenum,const void*,GLsizei,GLuint) = nullptr;
+    // Optional GL 3.0-4.6 and ARB entries. Each stays null when the context cannot supply it.
+    void (*BlendFunci)(GLuint,GLenum,GLenum) = nullptr;
+    void (*BlendFuncSeparatei)(GLuint,GLenum,GLenum,GLenum,GLenum) = nullptr;
+    void (*ClearBufferfv)(GLenum,GLint,const float*) = nullptr;
+    void (*ClearBufferuiv)(GLenum,GLint,const unsigned*) = nullptr;
+    void (*FramebufferTextureLayer)(GLenum,GLenum,GLuint,GLint,GLint) = nullptr;
+    void (*BindBufferBase)(GLenum,GLuint,GLuint) = nullptr;
+    void (*BindBufferRange)(GLenum,GLuint,GLuint,GLintptr,GLsizeiptr) = nullptr;
+    void (*VertexAttribIPointer)(GLuint,GLint,GLenum,GLsizei,const void*) = nullptr;
+    void (*GetIntegeri_v)(GLenum,GLuint,GLint*) = nullptr;
+    void (*Uniform1ui)(GLint,unsigned) = nullptr;
+    void (*DispatchCompute)(GLuint,GLuint,GLuint) = nullptr;
+    void (*ClearBufferData)(GLenum,GLenum,GLenum,GLenum,const void*) = nullptr;
+    void (*DrawElementsIndirect)(GLenum,GLenum,const void*) = nullptr;
+    void (*MultiDrawElementsIndirect)(GLenum,GLenum,const void*,GLsizei,GLsizei) = nullptr;
+    unsigned long long (*GetTextureHandle)(GLuint) = nullptr;
+    void (*MakeTextureHandleResident)(unsigned long long) = nullptr;
+    void (*MakeTextureHandleNonResident)(unsigned long long) = nullptr;
+    void (*UniformHandleui64)(GLint,unsigned long long) = nullptr;
     void load(const std::function<void *(const char *)> &resolve);
 };
 } // namespace vl

@@ -12,8 +12,10 @@ void StrandChain::advance(float seconds,V3 root,V3 acceleration,float damping,co
  if(points_.empty()||!finite(root)||!finite(acceleration)||!std::isfinite(seconds+damping+radius)||seconds<=0||seconds>.25f||damping<0||radius<0)
   throw std::invalid_argument("Invalid strand simulation step");
  int steps=std::max(1,int(std::ceil(seconds*120)));float dt=seconds/steps;V3 oldRoot=points_[0];
+ // Reused across substeps so repeated ticks don't reallocate the scratch buffer every iteration.
+ std::vector<V3> old;old.reserve(points_.size());
  for(int tick=0;tick<steps;tick++){
-  auto old=points_;V3 pin=oldRoot+(root-oldRoot)*(float(tick+1)/steps);points_[0]=pin;
+  old=points_;V3 pin=oldRoot+(root-oldRoot)*(float(tick+1)/steps);points_[0]=pin;
   for(size_t j=1;j<points_.size();j++){velocity_[j]=(velocity_[j]+acceleration*dt)*std::exp(-damping*dt);points_[j]=points_[j]+velocity_[j]*dt;}
   for(int iteration=0;iteration<24;iteration++){
    points_[0]=pin;

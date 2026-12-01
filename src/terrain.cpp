@@ -87,21 +87,26 @@ void Renderer::Impl::streamTerrain() {
     int base = std::array{8, 16, 32, 48, 64}[int(settings().terrainTessellation)];
     stats.terrainSubdivisions = hardware ? base / 4 : base;
     stats.hardwareTessellation = hardware;
-    std::vector<TileKey> wanted;
+    struct WantedTile {
+        TileKey key;
+        float distance;
+    };
+    std::vector<WantedTile> wanted;
     for (int z = -radius; z <= radius; z++)
         for (int x = -radius; x <= radius; x++) {
             TileKey key{cx + x, cz + z};
-            if (flatDistance(camera.position, {key.first * float(span) + span*.5f, 0, key.second * float(span) + span*.5f}) <
-                settings().viewDistance + span*.75f)
-                wanted.push_back(key);
+            float distance = flatDistance(camera.position, {key.first * float(span) + span*.5f, 0, key.second * float(span) + span*.5f});
+            if (distance < settings().viewDistance + span*.75f)
+                wanted.push_back({key, distance});
         }
-    std::sort(wanted.begin(), wanted.end(), [&](auto a, auto b) {
-        return (a.first - cx) * (a.first - cx) + (a.second - cz) * (a.second - cz) <
-               (b.first - cx) * (b.first - cx) + (b.second - cz) * (b.second - cz);
+    std::sort(wanted.begin(), wanted.end(), [&](auto &a, auto &b) {
+        return (a.key.first - cx) * (a.key.first - cx) + (a.key.second - cz) * (a.key.second - cz) <
+               (b.key.first - cx) * (b.key.first - cx) + (b.key.second - cz) * (b.key.second - cz);
     });
     int added = 0;
-    for (auto key : wanted) {
-        float distance = flatDistance(camera.position, {key.first * float(span) + span*.5f, 0, key.second * float(span) + span*.5f});
+    for (auto &wantedTile : wanted) {
+        auto key = wantedTile.key;
+        float distance = wantedTile.distance;
         int divisions = compactScene? (distance>256?1:distance>160?2:distance>80?4:8) : hardware         ? base
                         : distance > 160 ? std::min(base, 8)
                         : distance > 80  ? std::min(base, 16)

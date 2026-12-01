@@ -2,6 +2,7 @@
 #include "internal.hpp"
 #include "shaders.hpp"
 #include "fog_shader.hpp"
+#include <numeric>
 #include <stdexcept>
 namespace rf::gfx {
 using namespace vl;
@@ -203,7 +204,12 @@ unsigned Renderer::Impl::postAdvanced(unsigned source) {
         scalar(fogProgram,"fogReferenceHeight",hasAerial?aerial.referenceHeightMetres:0.f);
         scalar(fogProgram,"intensity",environment.sunIntensity);scalar(fogProgram,"time",environment.atmosphere.time);
         integer(fogProgram,"steps",effectSamples(std::array{0,16,24,40,64}[int(settings().volumetricFog)],12));
-        integer(fogProgram,"shadows",shadowDepth!=0);integer(fogProgram,"volumeCount",int(fogVolumes.size()));stats.fogVolumes=fogVolumes.size();
+        integer(fogProgram,"cascadeCount",cascadeCount);
+        vector(fogProgram,"cameraForward",normalized(camera.direction));
+        gl.Uniform4fv(uniform(fogProgram,"shadowSplits"),1,shadowSplits.data());
+        gl.Uniform4fv(uniform(fogProgram,"shadowBlendStarts"),1,shadowBlendStarts.data());
+        gl.Uniform4f(uniform(fogProgram,"localShadowBlend"),localShadowWeight(0),localShadowWeight(1),
+            localShadowWeight(2),localShadowWeight(3));integer(fogProgram,"volumeCount",int(fogVolumes.size()));stats.fogVolumes=fogVolumes.size();
         auto vec4=[&](const char*name,int j,float x,float y,float z,float w){auto key=std::string(name)+"["+std::to_string(j)+"]";gl.Uniform4f(uniform(fogProgram,key.c_str()),x,y,z,w);};
         for(size_t j=0;j<fogVolumes.size();j++){auto&v=fogVolumes[j];
             vec4("volumePosition",j,v.position.x,v.position.y,v.position.z,0);
@@ -221,7 +227,15 @@ unsigned Renderer::Impl::postAdvanced(unsigned source) {
             const auto delta=l.position-camera.position;
             return l.intensity*l.fogScattering*(l.color.r+l.color.g+l.color.b)/(1.f+dot(delta,delta));
         };
-        std::stable_sort(order.begin(),order.end(),[&](size_t a,size_t b){return weight(a)>weight(b);});
+        // Precompute weights so the sort comparator (called O(n log n) times) doesn't redo this work per comparison.
+        std::vector<float> weights(order.size());
+        for(size_t j=0;j<order.size();j++)weights[j]=weight(order[j]);
+        std::vector<size_t> rank(order.size());
+        std::iota(rank.begin(),rank.end(),size_t{0});
+        std::stable_sort(rank.begin(),rank.end(),[&](size_t a,size_t b){return weights[a]>weights[b];});
+        std::vector<size_t> sortedOrder(order.size());
+        for(size_t j=0;j<rank.size();j++)sortedOrder[j]=order[rank[j]];
+        order=std::move(sortedOrder);
         int count=std::min(size_t(12),order.size());integer(fogProgram,"lightCount",count);
         for(int j=0;j<4;j++)matrix(fogProgram,("localShadowMatrices["+std::to_string(j)+"]").c_str(),localShadows[j].matrix);
         for(int j=0;j<count;j++){auto&l=lights[order[j]];auto d=normalized(l.direction);
@@ -351,11 +365,19 @@ void Renderer::Impl::temporalResolve(unsigned source) {
     gl.Viewport(0, 0, outputWidth, outputHeight);
     gl.BindVertexArray(fullscreenVao);
     gl.DrawArrays(GL_TRIANGLES, 0, 3);
-    gl.UseProgram(upscaleProgram);
-    sampler(upscaleProgram, "source", temporal[next].texture, 0);
-    gl.Uniform2f(uniform(upscaleProgram, "pixel"), 1.f / outputWidth, 1.f / outputHeight);
-    scalar(upscaleProgram, "sharpening", settings().sharpening);
-    integer(upscaleProgram, "sameSize", 1);
+    const bool spatial = spatialUpscaling();
+    unsigned finish = spatial ? unsigned(sharpenProgram) : unsigned(upscaleProgram);
+    gl.UseProgram(finish);
+    sampler(finish, "source", temporal[next].texture, 0);
+    if (spatial) {
+        // TAA already reconstructs at output resolution; only the limited-lobe sharpen is left to apply.
+        scalar(finish, "sharpness", std::clamp(settings().sharpening * 4.f, 0.f, 1.f));
+        stats.spatialUpscaling = true;
+    } else {
+        gl.Uniform2f(uniform(finish, "pixel"), 1.f / outputWidth, 1.f / outputHeight);
+        scalar(finish, "sharpening", settings().sharpening);
+        integer(finish, "sameSize", 1);
+    }
     gl.BindFramebuffer(GL_FRAMEBUFFER, outputFramebuffer());
     gl.DrawArrays(GL_TRIANGLES, 0, 3);
     stats.drawCalls += 2;
@@ -372,7 +394,8 @@ void Renderer::resetHistory(bool invalidateProbes) {
         for(auto &[id,p]:impl->probeCache){(void)id;p.ready=false;p.nextFace=0;p.filterTask=0;p.refreshing=true;}
 }
 void Renderer::light(const Light &light) {
-    if (impl->lights.size() >= 1024)
+    // Reservoir resampling does not scale with the lights in a tile, so it admits a larger scene.
+    if (impl->lights.size() >= (impl->settings().reservoirLighting ? 8192u : 1024u))
         throw std::runtime_error("local light budget exceeded");
     for (float f :
          {light.position.x, light.position.y, light.position.z, light.radius, light.intensity,

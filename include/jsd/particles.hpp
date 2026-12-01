@@ -30,6 +30,8 @@ class VfxEmitter {
     double accumulator = 0, emission = 0;
     bool enabled = true;
     std::function<float(float, float)> height;
+    // Scratch buffer reused across draw() calls to avoid a per-frame heap allocation.
+    mutable std::vector<gfx::ParticleSprite> spriteScratch;
     void tick(float);
     void spawn();
 

@@ -49,6 +49,8 @@ struct GpuMesh {
     float radius = 0, maxAbsV = 0;
     std::vector<GpuMesh> lods;
     float lodError = 0, lodPixelError = 1.5f;
+    // Meshlet-ordered copy of the index buffer with one bounding sphere and normal cone per cluster of triangles.
+    unsigned meshletVao = 0, meshletIbo = 0, meshletBuffer = 0, meshletCount = 0;
 };
 struct DrawBounds {
     V3 center, halfExtent;
@@ -61,6 +63,29 @@ struct DrawBounds {
         return dot(excess,excess);
     }
 };
+using FrustumPlanes = std::array<std::array<float, 4>, 6>;
+inline FrustumPlanes frustumPlanes(const Mat4 &matrix) {
+    FrustumPlanes planes;
+    int count = 0;
+    for (int row = 0; row < 3; row++)
+        for (float sign : {-1.f, 1.f}) {
+            V3 n{matrix.m[3] + sign * matrix.m[row], matrix.m[7] + sign * matrix.m[4 + row],
+                 matrix.m[11] + sign * matrix.m[8 + row]};
+            float inverseLength = 1.f / std::max(length(n), 1e-12f);
+            planes[count++] = {n.x * inverseLength, n.y * inverseLength, n.z * inverseLength,
+                               (matrix.m[15] + sign * matrix.m[12 + row]) * inverseLength};
+        }
+    return planes;
+}
+inline bool outsideFrustum(const DrawBounds &bounds, const FrustumPlanes &planes) {
+    for (const auto &plane : planes) {
+        const V3 normal{plane[0], plane[1], plane[2]};
+        const V3 absolute{std::abs(normal.x), std::abs(normal.y), std::abs(normal.z)};
+        if (dot(normal, bounds.center) + plane[3] < -dot(absolute, bounds.halfExtent))
+            return true;
+    }
+    return false;
+}
 struct GpuTexture {
     struct Mip {
         int width, height;
@@ -77,6 +102,11 @@ struct GpuTexture {
     int pendingMip=-1, uploadedRows=0;
     float requestDistance=0;
     std::size_t residentBytes=0;
+    // Bindless snapshot: an independent mip-mapped copy whose parameters never change once its handle exists.
+    unsigned bindlessObject=0;
+    unsigned long long bindlessHandle=0;
+    int bindlessWidth=0, bindlessHeight=0;
+    bool bindlessSrgb=true;
 };
 struct GpuInstance {
     Mat4 model = Mat4::identity(), previous = Mat4::identity();
@@ -138,6 +168,18 @@ struct Renderer::Impl {
     unsigned nextMesh = 1, nextTexture = 1;
     std::array<MeshId, 3> primitives{};
     ShaderProgram minimalProgram, sceneProgram, virtualSceneProgram, shadowProgram, tessProgram, tessShadowProgram;
+    // Bindless materials: the four material maps arrive as 64-bit handles instead of bound texture units.
+    ShaderProgram bindlessSceneProgram;
+    std::array<unsigned, 4> bindlessFallback{};
+    std::array<unsigned long long, 4> bindlessFallbackHandle{};
+    bool bindlessActive() const {
+        return settings().bindlessTextures && caps.bindlessTextures && !customMaterialShader && !compactScene;
+    }
+    unsigned long long bindlessHandleFor(GpuTexture &);
+    void releaseBindless(GpuTexture &);
+    bool bindlessEligible(const Material &);
+    void initializeBindless();
+    void releaseBindlessTable();
     bool compactScene = false;
     ShaderProgram aoProgram, aoBlurProgram, lightingProgram, dofProgram, tonemapProgram, fxaaProgram, uiProgram;
     ShaderProgram previewProgram;
@@ -148,6 +190,14 @@ struct Renderer::Impl {
     unsigned instanceBuffer = 0, fullscreenVao = 0, uiVao = 0, uiVbo = 0, shadowSampler = 0;
     std::size_t instanceCapacity = 0, instanceOffset = 0;
     unsigned sceneFbo = 0, sceneColor = 0, sceneNormal = 0, sceneSurface = 0, sceneAlbedo = 0, sceneDirect = 0, sceneDepth = 0, msaaFbo = 0;
+    // ReSTIR direct lighting: the sceneFbo writes light-reservoir records to the seventh target and a copy of last
+    // frame's records stays readable for reuse. Both exist only while the setting and its prerequisites hold.
+    unsigned sceneReservoir = 0;
+    TargetBuffer reservoirHistory;
+    int sceneColorCount() const { return compactScene ? 1 : sceneDirect ? (sceneReservoir ? 7 : 6) : 5; }
+    bool restirActive() const {
+        return sceneReservoir && reservoirHistory.fbo && !customMaterialShader && !probeCapture;
+    }
     std::array<unsigned, 7> msaaBuffers{};
     unsigned shadowFbo = 0, shadowDepth = 0;
     int shadowSize = 0;
@@ -157,7 +207,7 @@ struct Renderer::Impl {
     bool buffersDirty = true;
     Camera camera;
     Environment environment;
-    Mat4 view, projection, vp, invProjection, lightVP;
+    Mat4 view, projection, vp, invVp, invProjection, lightVP;
     std::array<Mat4,4> shadowMatrices{};
     std::array<float,4> shadowSplits{},shadowBlendStarts{};
     int cascadeCount = 0;
@@ -169,12 +219,35 @@ struct Renderer::Impl {
         WaterMotion waterMotion;
         std::array<float,16> model;
         uint64_t damageStamp{};
+        float tireRadius{},tireCompression{};
         bool operator==(const SunShadowCaster &) const = default;
     };
     std::vector<SunShadowCaster> sunShadowCasters, previousSunShadowCasters;
     // View-distance culling and mesh LODs also depend on these inputs.
     std::array<float,7> previousSunShadowView{};
     bool sunShadowsValid = false;
+    // Paged sun shadows: each cascade is a clipmap whose origin moves in whole pages (8 x 8 per cascade), so the depth
+    // of a page stays valid until a caster that touches it changes or the clipmap scrolls it out.
+    struct PagedCascade {
+        bool valid = false;
+        V3 sun{}, right{}, up{};
+        float extent = 0, axis = 0;
+        int ix = 0, iy = 0;
+    };
+    struct PagedCaster {
+        std::uint64_t hash;
+        DrawBounds bounds;
+        bool animated;
+    };
+    std::array<PagedCascade, 4> pagedCascades{}, pagedNext{};
+    std::vector<PagedCaster> pagedCasters, previousPagedCasters;
+    unsigned shadowScratch = 0, shadowScratchFbo = 0;
+    bool pagedShadowsActive() const;
+    static std::uint64_t pagedCasterHash(const SunShadowCaster &, unsigned lodLevel);
+    Mat4 pagedCascadeMatrix(int cascade, float end, float casterReach, V3 sun);
+    void renderPagedShadows(int previousCascades);
+    void allocatePagedShadows();
+    void releasePagedShadows();
     Mat4 previousVP = Mat4::identity(), previousView = Mat4::identity();
     struct DrawMotion { Mat4 model; float tireCompression; };
     std::unordered_map<uint64_t, DrawMotion> previousModels;
@@ -195,6 +268,124 @@ struct Renderer::Impl {
     std::vector<Light> lights;
     bool physicalLighting = false;
     unsigned sceneMotion = 0, transparentFbo = 0;
+    // Weighted blended transparency targets; the scene depth is shared read-only.
+    unsigned oitAccum = 0, oitReveal = 0, oitFbo = 0;
+    ShaderProgram oitSceneProgram, oitCompositeProgram;
+    // Spatial upscaling and frame interpolation share one output-resolution set of targets.
+    ShaderProgram spatialUpscaleProgram, sharpenProgram, interpolateProgram;
+    // Software ray-traced sun visibility against ReflectionBox proxies, sampled by the scene shader on unit 18.
+    ShaderProgram rtShadowProgram;
+    TargetBuffer rtShadowMask;
+    void initializeRtShadows();
+    void allocateRtShadows();
+    void releaseRtShadows();
+    bool rtShadowsActive() const;
+    void traceRtShadows();
+    // World radiance volume: premultiplied radiance and occupancy per voxel, fed from the lit screen each frame.
+    ShaderProgram giInjectProgram, giResolveProgram;
+    unsigned giAccum = 0, giAccumFbo = 0, giSliceFbo = 0;
+    std::array<unsigned, 2> giVolume{};
+    unsigned giCurrent = 0;
+    V3 giOrigin{};
+    float giVoxel = .5f;
+    bool giValid = false;
+    void initializeWorldGi();
+    void allocateWorldGi();
+    void releaseWorldGi();
+    bool worldGiActive() const;
+    void updateWorldGi();
+    // Visibility buffer: opaque instance and triangle identifiers, one RGBA32UI texel per scene pixel.
+    ShaderProgram visibilityProgram;
+    unsigned visibilityTexture = 0, visibilityFbo = 0;
+    struct VisibilityDraw {
+        unsigned index;
+        std::uint64_t objectId;
+        GpuInstance instance;
+    };
+    struct VisibilityBatch {
+        unsigned mesh, level;
+        std::vector<VisibilityDraw> draws;
+    };
+    std::vector<VisibilityBatch> visibilityBatches;
+    Mat4 visibilityInvVp = Mat4::identity();
+    V3 visibilityEye{};
+    bool visibilityValid = false;
+    void initializeVisibility();
+    void allocateVisibility();
+    void releaseVisibility();
+    bool visibilityActive() const;
+    void drawVisibility();
+    std::optional<VisibilityHit> pick(int x, int y);
+    unsigned lodLevel(const GpuMesh &, const GpuInstance &) const;
+    // Glass refraction samples a mipmapped copy of the lit opaque scene (unit 19), refreshed before each glass batch
+    // so panes see the panes behind them.
+    ShaderProgram refractionCopyProgram;
+    TargetBuffer refraction;
+    // 0 draws everything, 1 only refracting glass, 2 everything except refracting glass.
+    unsigned glassFilter = 0;
+    void initializeRefraction();
+    void allocateRefraction();
+    void releaseRefraction();
+    bool refractionActive() const;
+    void snapshotRefraction();
+    static bool refractsGlass(const Material &m) {
+        return m.glassIOR >= 1.f && m.glassThickness > 0.f && m.alphaMode == AlphaMode::Blend;
+    }
+    // Hair grooms: points with their position along the strand in w, kept one frame for motion vectors.
+    struct HairCommand {
+        Mat4 model;
+        std::uint64_t objectId = 0;
+        unsigned strandCount = 0;
+        HairStrands strands;
+        std::vector<std::array<float, 4>> points;
+    };
+    struct HairHistory {
+        std::vector<std::array<float, 4>> points;
+        Mat4 model;
+    };
+    std::vector<HairCommand> hairCommands;
+    std::unordered_map<std::uint64_t, HairHistory> hairHistory;
+    ShaderProgram hairProgram;
+    std::array<unsigned, 2> hairBuffers{}, hairTextures{};
+    void initializeHair();
+    void releaseHair();
+    bool hairActive() const;
+    void drawHair();
+    // Screen-space scattering reads its per-pixel strength and radius from the direct-light alpha channel.
+    ShaderProgram subsurfaceProgram;
+    TargetBuffer subsurfaceTemp;
+    bool subsurfaceActive() const {
+        return subsurfaceTemp.fbo && sceneDirect && !compactScene && !customMaterialShader &&
+               settings().subsurfaceScattering != Quality::Off;
+    }
+    void initializeSubsurface();
+    void allocateSubsurface();
+    void releaseSubsurface();
+    void subsurfaceBlur();
+    // Variance-guided denoiser state: history is double-buffered and indexed like directHistory.
+    ShaderProgram atrousTemporalProgram, atrousFilterProgram;
+    TargetBuffer atrousIntegrated;
+    std::array<TargetBuffer, 2> atrousHistory, atrousMoments;
+    std::array<unsigned, 2> atrousTemporalFbo{}, atrousFirstFbo{};
+    unsigned multiTarget(std::initializer_list<unsigned> textures);
+    void initializeDenoise();
+    void allocateDenoise();
+    void releaseDenoise();
+    void denoiseDirectLight();
+    TargetBuffer upscaleSource, upscaleTarget;
+    std::array<TargetBuffer, 2> frameHistory;
+    unsigned frameSlot = 0, frameCount = 0;
+    bool spatialUpscaling() const;
+    void initializeUpscale();
+    void allocateUpscale();
+    void releaseUpscale();
+    void spatialUpscale(unsigned source);
+    void captureFrame();
+    // Bit n admits AlphaMode n in drawCommands; passes narrow it to split blended and additive surfaces.
+    unsigned alphaFilter = ~0u;
+    bool orderIndependent() const {
+        return oitFbo && !compactScene && !customMaterialShader && settings().orderIndependentTransparency;
+    }
     ShaderProgram skyProgram, fogProgram, motionProgram, reactiveProgram, taaProgram, bloomProgram,
         bloomBlurProgram, exposureProgram, exposureAdaptProgram, upscaleProgram, iblProgram, brdfProgram;
     unsigned iblFbo = 0;
@@ -277,7 +468,7 @@ struct Renderer::Impl {
     void drawParticles();
     void drawImages();
     std::vector<Draw> commands;
-    using BatchKey = std::array<unsigned, 45>;
+    using BatchKey = std::array<unsigned, 51>;
     struct PreparedDraw {
         const Draw *source;
         const GpuMesh *mesh;
@@ -288,6 +479,55 @@ struct Renderer::Impl {
         uint64_t damageStamp;
     };
     std::vector<PreparedDraw> prepared;
+    std::vector<GpuInstance> preparedInstances;
+    unsigned preparedInstanceSerial = 0;
+    void uploadPreparedInstances();
+    // GPU-driven path: eligible opaque draws become batches whose instances a compute shader culls per pass.
+    struct GpuBatch {
+        const PreparedDraw *sample;
+        const GpuMesh *mesh;
+        BatchKey key;
+        unsigned first, count;
+    };
+    struct GpuItem {
+        float centre[4], extent[4];
+        unsigned info[4];
+    };
+    std::vector<GpuBatch> gpuBatches;
+    // Large opaque meshes cut into triangle clusters whose bounds a compute shader tests per instance and pass.
+    struct MeshletBatch {
+        const PreparedDraw *sample;
+        const GpuMesh *mesh;
+        BatchKey key;
+        unsigned first, count;
+        unsigned flags;
+        uint64_t shadowLight;
+    };
+    std::vector<MeshletBatch> meshletBatches;
+    ShaderProgram meshletCullProgram;
+    std::array<unsigned, 2> meshletBuffers{};
+    void initializeMeshlets();
+    void releaseMeshlets();
+    bool buildMeshlets(GpuMesh &);
+    void drawMeshlets(const MeshletBatch &, const std::array<std::array<float, 4>, 6> &planes, bool shadow,
+                      unsigned restoreProgram);
+    std::vector<GpuItem> gpuItems;
+    std::vector<GpuInstance> gpuSource;
+    std::vector<size_t> cpuOpaqueOrder;
+    unsigned gpuItemBuffer = 0, gpuSourceBuffer = 0, gpuCommandBuffer = 0;
+    ShaderProgram gpuCullProgram;
+    // The culled instances occupy one slot range of instanceBuffer; instanceSerial changes whenever it is reallocated.
+    std::size_t gpuRegion = 0, gpuRegionTotal = 0;
+    unsigned gpuRegionSerial = ~0u, instanceSerial = 0;
+    bool gpuDrivenActive() const {
+        return gpuItemBuffer && settings().gpuDrivenRendering && caps.computeShaders && caps.shaderStorage &&
+               caps.indirectDraw && caps.instanceStreaming;
+    }
+    void initializeGpuDriven();
+    void releaseGpuDriven();
+    void prepareGpuDriven();
+    void cullOnGpu(const std::array<std::array<float, 4>, 6> &planes, bool shadow, bool depthOnly,
+                   unsigned restoreProgram);
     std::vector<size_t> opaqueOrder, transparentOrder;
     std::vector<GpuInstance> instanceScratch;
     std::vector<UiVertex> ui;
@@ -305,10 +545,14 @@ struct Renderer::Impl {
     std::vector<ShaderProgram*> startupPrograms;
     void schedule(ShaderProgram&,bool active,std::string vertex,std::string fragment,
                   const char* control=nullptr,const char* evaluation=nullptr);
+    void scheduleCompute(ShaderProgram&,std::string source);
+    unsigned linkCompute(const std::string &source);
     explicit Impl(Context, GraphicsSettings, RendererStartup);
     ~Impl();
     const GraphicsSettings &settings() const { return report.effective; }
-    bool minimalFrame()const{const auto&s=settings();return !customMaterialShader&&s.textureQuality==TextureQuality::Lowest&&s.antiAliasing==AntiAliasing::Off&&s.shadows==Quality::Off&&s.ambientOcclusion==Quality::Off&&s.depthOfField==Quality::Off&&s.globalIllumination==GlobalIllumination::Off&&s.reflections==Quality::Off&&s.edgeFusion==Quality::Off&&s.terrainTessellation==Quality::Off&&s.bloom==Quality::Off&&!s.autoExposure&&s.localExposure==0&&s.motionBlur==Quality::Off&&s.volumetricFog==Quality::Off;}
+    bool minimalFrame()const{const auto&s=settings();return !customMaterialShader&&s.textureQuality==TextureQuality::Lowest&&s.antiAliasing==AntiAliasing::Off&&s.shadows==Quality::Off&&s.ambientOcclusion==Quality::Off&&s.depthOfField==Quality::Off&&s.globalIllumination==GlobalIllumination::Off&&s.reflections==Quality::Off&&s.edgeFusion==Quality::Off&&s.terrainTessellation==Quality::Off&&s.bloom==Quality::Off&&!s.autoExposure&&s.localExposure==0&&s.motionBlur==Quality::Off&&s.volumetricFog==Quality::Off&&
+        !s.orderIndependentTransparency&&!s.frameInterpolation&&!s.worldRayShadows&&!s.screenSpaceRefraction&&
+        !s.visibilityBuffer&&s.subsurfaceScattering==Quality::Off&&!s.stochasticLighting;}
     unsigned surfaceProgram()const{return compactScene?minimalProgram:sceneProgram;}
     ShaderProgram lineProgram;
     unsigned lineVao{},lineVbo{};
@@ -331,6 +575,7 @@ struct Renderer::Impl {
     void destroy(GpuMesh &);
     void destroy(Tile &);
     GpuMesh upload(std::span<const Vertex>);
+    void describeVertexArray(unsigned vbo);
     void upload(GpuTexture &);
     struct StreamMesh {
         std::vector<Vertex> vertices;
@@ -390,7 +635,8 @@ struct Renderer::Impl {
     void common(unsigned program, const Mat4 &matrix);
     void material(unsigned program, const Material &);
     void mesh(const GpuMesh &, std::span<const GpuInstance>, bool patches = false);
-    void drawInstances(const GpuMesh &, std::span<const GpuInstance>, bool patches);
+    void drawInstances(const GpuMesh &, std::span<const GpuInstance>, bool patches,
+                       std::optional<unsigned> preloaded = std::nullopt);
     void fullscreen(unsigned program, unsigned fbo,int targetWidth=0,int targetHeight=0);
     void drawCommands(unsigned program, const Mat4 &matrix, bool shadow, bool transparent = false,
                       bool depthOnly = false);
@@ -435,6 +681,7 @@ struct Renderer::Impl {
     std::array<LocalShadow,4> localShadows{};
     uint64_t localShadowDrawLight=0;
     void updateLocalShadows();
+    float localShadowWeight(unsigned slot) const;
     void bindLocalShadows(unsigned);
     struct ScatterCache{unsigned height=0,revision=~0u;V3 center{},extent{};std::vector<float> samples;};
     std::map<uint64_t,ScatterCache> scatterCache;

@@ -29,6 +29,15 @@ void Renderer::Impl::destroy(TargetBuffer &t) {
     t = {};
 }
 void Renderer::Impl::releaseTargets() {
+    releaseUpscale();
+    releaseDenoise();
+    releaseSubsurface();
+    releaseRtShadows();
+    releaseRefraction();
+    releaseVisibility();
+    releaseWorldGi();
+    releasePagedShadows();
+    destroy(reservoirHistory);
     for (auto *t : {&aoRaw, &aoA, &aoB, &lit, &dof, &display, &edges, &weights, &fogTarget, &fogScattering, &aerialTarget, &motionTarget})
         destroy(*t);
     for (auto &t : directHistory)destroy(t);directHistoryValid=false;
@@ -48,12 +57,13 @@ void Renderer::Impl::releaseTargets() {
     bloomPyramid.clear();
     bloomScratch.clear();
     for (auto *tex :
-         {&sceneColor, &sceneNormal, &sceneSurface, &sceneAlbedo, &sceneDirect, &sceneDepth, &shadowDepth, &sceneMotion, &particleDepth})
+         {&sceneColor, &sceneNormal, &sceneSurface, &sceneAlbedo, &sceneDirect, &sceneDepth, &shadowDepth, &sceneMotion, &particleDepth,
+          &oitAccum, &oitReveal, &sceneReservoir})
         if (*tex) {
             gl.DeleteTextures(1, tex);
             *tex = 0;
         }
-    for (auto *fbo : {&sceneFbo, &msaaFbo, &shadowFbo, &transparentFbo, &particleDepthFbo})
+    for (auto *fbo : {&sceneFbo, &msaaFbo, &shadowFbo, &transparentFbo, &particleDepthFbo, &oitFbo})
         if (*fbo) {
             gl.DeleteFramebuffers(1, fbo);
             *fbo = 0;
@@ -89,7 +99,8 @@ void Renderer::Impl::allocate() {
     sceneMotion = texture(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT);
     sceneSurface = texture(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
     sceneAlbedo=texture(w,h,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE);
-    if (settings().stochasticLighting) sceneDirect=texture(w,h,GL_RGBA16F,GL_RGBA,GL_FLOAT);
+    if (settings().stochasticLighting || settings().subsurfaceScattering != Quality::Off)
+        sceneDirect=texture(w,h,GL_RGBA16F,GL_RGBA,GL_FLOAT);
     }
     sceneDepth = texture(w, h, 0x81A6, 0x1902, GL_FLOAT);
     gl.BindTexture(GL_TEXTURE_2D, sceneDepth);
@@ -97,10 +108,22 @@ void Renderer::Impl::allocate() {
     gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, 0x2600);
     gl.GenFramebuffers(1, &sceneFbo);
     gl.BindFramebuffer(GL_FRAMEBUFFER, sceneFbo);
-    unsigned colorTextures[] = {sceneColor, sceneNormal, sceneSurface, sceneMotion, sceneAlbedo, sceneDirect};
+    const bool reservoirs = settings().reservoirLighting && settings().stochasticLighting && !compactScene &&
+                            samples == 1 && sceneDirect && caps.maxFragmentTextureUnits >= 18;
+    if (reservoirs) {
+        // Light index, contribution weight, packed normal and view depth per pixel; read back one frame later.
+        sceneReservoir = texture(w, h, 0x8814, GL_RGBA, GL_FLOAT);
+        reservoirHistory = target(0x8814, GL_RGBA, w, h);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, reservoirHistory.fbo);
+        gl.ClearColor(0, 0, 0, 0);
+        gl.Clear(GL_COLOR_BUFFER_BIT);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, sceneFbo);
+    }
+    unsigned colorTextures[] = {sceneColor, sceneNormal, sceneSurface, sceneMotion, sceneAlbedo, sceneDirect, sceneReservoir};
     unsigned attachments[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2,
-                              GL_COLOR_ATTACHMENT0 + 3,GL_COLOR_ATTACHMENT0 + 4,GL_COLOR_ATTACHMENT0 + 5};
-    const int colorCount=compactScene?1:sceneDirect?6:5;
+                              GL_COLOR_ATTACHMENT0 + 3,GL_COLOR_ATTACHMENT0 + 4,GL_COLOR_ATTACHMENT0 + 5,
+                              GL_COLOR_ATTACHMENT0 + 6};
+    const int colorCount=sceneColorCount();
     for (int n = 0; n < colorCount; n++)
         gl.FramebufferTexture2D(GL_FRAMEBUFFER, attachments[n], GL_TEXTURE_2D, colorTextures[n], 0);
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00, GL_TEXTURE_2D, sceneDepth, 0);
@@ -161,6 +184,19 @@ void Renderer::Impl::allocate() {
     if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         throw std::runtime_error("transparent framebuffer incomplete");
     gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + 1, GL_TEXTURE_2D, sceneSurface, 0);
+    if (!compactScene && settings().orderIndependentTransparency && caps.perAttachmentBlend) {
+        oitAccum = texture(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT);
+        oitReveal = texture(w, h, 0x822D, 0x1903, GL_FLOAT);
+        gl.GenFramebuffers(1, &oitFbo);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, oitFbo);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, oitAccum, 0);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + 1, GL_TEXTURE_2D, oitReveal, 0);
+        gl.FramebufferTexture2D(GL_FRAMEBUFFER, 0x8D00, GL_TEXTURE_2D, sceneDepth, 0);
+        const unsigned oitOutputs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1};
+        gl.DrawBuffers(2, oitOutputs);
+        if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            throw std::runtime_error("order-independent transparency framebuffer incomplete");
+    }
     particleDepth = texture(w, h, 0x81A6, 0x1902, GL_FLOAT);
     gl.GenFramebuffers(1, &particleDepthFbo);
     gl.BindFramebuffer(GL_FRAMEBUFFER, particleDepthFbo);
@@ -171,6 +207,14 @@ void Renderer::Impl::allocate() {
         throw std::runtime_error("particle depth framebuffer incomplete");
     allocateAdvanced();
     allocateLightingHistory();
+    allocateDenoise();
+    allocateSubsurface();
+    allocateRtShadows();
+    allocateRefraction();
+    allocateVisibility();
+    allocateWorldGi();
+    allocatePagedShadows();
+    allocateUpscale();
     if (settings().antiAliasing == AntiAliasing::SMAA) {
         edges = target(GL_RGBA8);
         weights = target(GL_RGBA8);
@@ -235,7 +279,7 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     matrix(p, "vp", m);
     // Only the vertex and shadow stages read this buffer.
     bind(p,"panelMarks",surfaceDamageTexture,16,0x8C2A);
-    if (p == shadowProgram || p == reactiveProgram) {
+    if (p == shadowProgram || p == reactiveProgram || p == visibilityProgram) {
         scalar(p, "windTime", environment.atmosphere.time);
         vector(p, "eye", camera.position);
         return;
@@ -273,9 +317,27 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     integer(p,"deferIndirect",!compactScene && !probeCapture && !customMaterialShader);
     integer(p,"hybridReflection",!probeCapture&&settings().reflections!=Quality::Off);
     sampler(p,"contactDepth",contactDepthValid&&!probeCapture?particleDepth:0,15);
-    matrix(p,"contactVP",vp);matrix(p,"contactInvVP",inverse(vp));
+    matrix(p,"contactVP",vp);matrix(p,"contactInvVP",invVp);
     integer(p,"contactShadows",contactDepthValid&&!probeCapture&&settings().shadows!=Quality::Off);
     integer(p,"directSamples",!probeCapture&&settings().stochasticLighting?settings().directLightSamples:0);
+    const bool reservoirs=restirActive();
+    integer(p,"restir",reservoirs);
+    integer(p,"restirValid",reservoirs&&historyValid);
+    integer(p,"restirHistoryLimit",20);
+    integer(p,"restirFrame",int(frameIndex&0x7fffffffu));
+    // Unit 18 holds the ray-traced sun mask; settings resolution guarantees the unit exists when it is active.
+    const bool rayShadows=rtShadowsActive();
+    integer(p,"rtShadows",rayShadows);
+    if(rayShadows)sampler(p,"rtShadowMask",rtShadowMask.texture,18);
+    // Unit 17 sits beyond the 16 every program already uses; the allocation gate guarantees it exists.
+    if(reservoirs)sampler(p,"reservoirHistory",reservoirHistory.texture,17);
+    // Unit 19 holds the refraction snapshot, which only exists when settings resolution found twenty units.
+    const bool refracting=refractionActive();
+    integer(p,"refraction",refracting);
+    if(refracting){
+        sampler(p,"refractionMap",refraction.texture,19);
+        gl.Uniform2f(uniform(p,"projectionScale"),projection.m[0],projection.m[5]);
+    }
     integer(p,"stochasticFrame",settings().antiAliasing==AntiAliasing::TAA?int(frameIndex%1024):0);
     if (caps.gpuVirtualTexturing && p==virtualSceneProgram)
         integer(p,"vtFeedbackPhase",vt.recording<0 || probeCapture?0:1+int((frameIndex/3u*37u)%64u));
@@ -297,7 +359,7 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
         if (textured) sampler(p,"albedoMap",texture->second.object,0);
         return;
     }
-    if (p == shadowProgram) {
+    if (p == shadowProgram || p == visibilityProgram) {
         scalar(p, "windStrength", m.windStrength);
         scalar(p, "alphaCutoff", m.alphaCutoff);
         integer(p, "alphaMode", int(m.alphaMode));
@@ -314,9 +376,15 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
     scalar(p,"grazingOpacity",m.grazingOpacity);
     scalar(p,"glassIOR",m.glassIOR);
     scalar(p,"glassReflectance",m.glassReflectance);
+    scalar(p,"glassThickness",m.glassThickness);
+    integer(p,"refraction",refractionActive() && refractsGlass(m));
     scalar(p,"diffuseWrap",m.diffuseWrap);
     if(p==minimalProgram){scalar(p,"normalScale",m.normalScale);scalar(p,"windStrength",m.windStrength);scalar(p,"alphaCutoff",m.alphaCutoff);integer(p,"alphaMode",int(m.alphaMode));integer(p,"doubleSided",m.doubleSided);integer(p,"textureProjection",int(m.projection));scalar(p,"textureScale",m.textureScale);scalar(p,"roughness",std::clamp(m.roughness*(procedural?1:constantOrm.y),.06f,1.f));scalar(p,"metallic",std::clamp(m.metallic*(procedural?1:constantOrm.z),0.f,1.f));vector(p,"emissive",{m.emissive.r,m.emissive.g,m.emissive.b});auto a=textures.find(m.albedoTexture.value),e=textures.find(m.emissiveTexture.value);integer(p,"textured",!procedural&&a!=textures.end());integer(p,"hasEmissive",e!=textures.end());sampler(p,"albedoMap",a==textures.end()?0:a->second.object,0);sampler(p,"emissiveMap",e==textures.end()?0:e->second.object,1);return;}
     scalar(p,"wetness",m.wetness);scalar(p,"dust",m.dust);scalar(p,"sheen",m.sheen);scalar(p,"anisotropy",m.anisotropy);
+    const bool scattering=settings().subsurfaceScattering!=Quality::Off && !customMaterialShader;
+    scalar(p,"subsurface",scattering?m.subsurface:0.f);
+    scalar(p,"subsurfaceRadius",m.subsurfaceRadius);
+    vector(p,"subsurfaceColor",{m.subsurfaceColor.r,m.subsurfaceColor.g,m.subsurfaceColor.b});
     const bool lowest=settings().textureQuality==TextureQuality::Lowest;
     scalar(p,"detailCellsPerMetre",lowest?0.f:m.detail.cellsPerMetre);
     vector(p,"detailStrength",{m.detail.color,m.detail.relief,m.detail.roughness});
@@ -328,8 +396,22 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
     vector(p, "emissive", {m.emissive.r, m.emissive.g, m.emissive.b});
     integer(p, "receiveShadow", m.receiveShadow);
     const bool virtualMaterial=m.virtualTexture.value && p==virtualSceneProgram;
+    const bool bindless=p==bindlessSceneProgram;
+    // A bindless material hands the shader 64-bit handles, so no texture unit is bound for any of the four maps.
+    const auto handle=[&](TextureId id,int slot) {
+        const auto found=textures.find(id.value);
+        const auto resident=found==textures.end()?0ull:bindlessHandleFor(found->second);
+        const auto value=resident?resident:bindlessFallbackHandle[slot];
+        int location;
+        const char* const names[]={"albedoMap","normalMap","ormMap","emissiveMap"};
+        if(updateUniform(p,names[slot],5,&value,sizeof(value),location))gl.UniformHandleui64(location,value);
+    };
     if (virtualMaterial) {
         bindVirtualMaterial(p,m);
+    } else if (bindless) {
+        const auto base=textures.find(m.albedoTexture.value);
+        integer(p,"textured",!procedural&&base!=textures.end());
+        handle(m.albedoTexture,0);handle(m.normalTexture,1);handle(m.ormTexture,2);
     } else {
         const auto base=textures.find(m.albedoTexture.value);
         integer(p,"textured",!procedural&&base!=textures.end());
@@ -339,7 +421,8 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
         sampler(p,"ormMap",orm==textures.end()?0:orm->second.object,2);
     }
     const auto emission=textures.find(m.emissiveTexture.value);
-    sampler(p,"emissiveMap",emission==textures.end()?0:emission->second.object,3);
+    if (bindless) handle(m.emissiveTexture,3);
+    else sampler(p,"emissiveMap",emission==textures.end()?0:emission->second.object,3);
     integer(p, "hasNormal", !procedural&&!lowest&&(virtualMaterial?m.normalScale>0.f:m.normalTexture.value!=0));
     integer(p, "hasOrm", !procedural&&!lowest&&m.ormTexture.value != 0);
     integer(p, "hasEmissive", m.emissiveTexture.value != 0);
@@ -392,17 +475,28 @@ bool Renderer::Impl::visible(const GpuMesh &m, const Transform &t, const Mat4 &m
         }
     return true;
 }
+unsigned Renderer::Impl::lodLevel(const GpuMesh &m, const GpuInstance &instance) const {
+    if (m.lods.empty())
+        return 0;
+    const float focal = height / (2 * std::tan(camera.fovDegrees * pi / 360));
+    const auto center = transformPoint(instance.model, m.center);
+    float scale = 0;
+    for (int c = 0; c < 3; c++)
+        scale = std::max(scale, length(V3{instance.model.m[c * 4], instance.model.m[c * 4 + 1], instance.model.m[c * 4 + 2]}));
+    const float distanceToSurface = std::max(camera.nearPlane, distance(center, camera.position) - m.radius * scale);
+    unsigned selected = 0;
+    for (size_t i = 0; i < m.lods.size(); i++)
+        if (m.lods[i].lodError * scale * focal / distanceToSurface <= m.lodPixelError)
+            selected = unsigned(i + 1);
+    return selected;
+}
 void Renderer::Impl::mesh(const GpuMesh &m, std::span<const GpuInstance> batch, bool patches) {
     if (batch.empty())
         return;
     if(!patches&&!m.lods.empty()){
         std::array<std::vector<GpuInstance>,4> groups;
-        float focal=height/(2*std::tan(camera.fovDegrees*pi/360));
         for(auto &instance:batch){
-            auto center=transformPoint(instance.model,m.center);float scale=0;
-            for(int c=0;c<3;c++)scale=std::max(scale,length(V3{instance.model.m[c*4],instance.model.m[c*4+1],instance.model.m[c*4+2]}));
-            float distanceToSurface=std::max(camera.nearPlane,distance(center,camera.position)-m.radius*scale);
-            unsigned selected=0;for(size_t i=0;i<m.lods.size();i++)if(m.lods[i].lodError*scale*focal/distanceToSurface<=m.lodPixelError)selected=unsigned(i+1);
+            const unsigned selected=lodLevel(m,instance);
             groups[selected].push_back(instance);
             if(countDraws&&selected){stats.lodInstances++;stats.lodTrianglesSaved+=(m.count-m.lods[selected-1].count)/3;}
         }
@@ -413,7 +507,25 @@ void Renderer::Impl::mesh(const GpuMesh &m, std::span<const GpuInstance> batch, 
     }
     drawInstances(m, batch, patches);
 }
-void Renderer::Impl::drawInstances(const GpuMesh &m, std::span<const GpuInstance> batch, bool patches) {
+void Renderer::Impl::uploadPreparedInstances() {
+    preparedInstances.clear();
+    if (!caps.instanceStreaming || prepared.size()<64 || gpuDrivenActive()) return;
+    preparedInstances.resize(prepared.size());
+    for (size_t i=0;i<prepared.size();++i)
+        if (prepared[i].source) preparedInstances[i]=prepared[i].instance;
+    instanceCapacity=std::max({std::size_t{8192},instanceCapacity,prepared.size()*2+4096});
+    gl.BindBuffer(GL_ARRAY_BUFFER,instanceBuffer);
+    gl.BufferData(GL_ARRAY_BUFFER,instanceCapacity*sizeof(GpuInstance),nullptr,GL_STREAM_DRAW);
+    const auto bytes=preparedInstances.size()*sizeof(GpuInstance);
+    gl.BufferSubData(GL_ARRAY_BUFFER,0,bytes,preparedInstances.data());
+    instanceOffset=preparedInstances.size();
+    preparedInstanceSerial=++instanceSerial;
+    ++stats.instanceBufferAllocations;
+    ++stats.instanceUploads;
+    stats.instanceUploadBytes+=bytes;
+}
+void Renderer::Impl::drawInstances(const GpuMesh &m, std::span<const GpuInstance> batch, bool patches,
+                                   std::optional<unsigned> preloaded) {
     if (batch.empty())
         return;
     constexpr GLenum unsignedInt = 0x1405, patchMode = 0x000E, patchVertices = 0x8E72;
@@ -423,24 +535,30 @@ void Renderer::Impl::drawInstances(const GpuMesh &m, std::span<const GpuInstance
     gl.BindVertexArray(m.vao);
     gl.BindBuffer(GL_ARRAY_BUFFER, instanceBuffer);
     if (caps.instanceStreaming) {
-        // Each draw owns a distinct slice until storage is orphaned at wrap or next frame.
-        if (batch.size() > instanceCapacity - instanceOffset) {
-            instanceCapacity = std::max({std::size_t{8192}, instanceCapacity, batch.size()});
-            gl.BufferData(GL_ARRAY_BUFFER, instanceCapacity * sizeof(GpuInstance), nullptr, GL_STREAM_DRAW);
-            instanceOffset = 0;
-            ++stats.instanceBufferAllocations;
+        if (!preloaded) {
+            // Each draw owns a distinct slice until storage is orphaned at wrap or next frame.
+            if (batch.size() > instanceCapacity - instanceOffset) {
+                instanceCapacity = std::max({std::size_t{8192}, instanceCapacity, batch.size()});
+                gl.BufferData(GL_ARRAY_BUFFER, instanceCapacity * sizeof(GpuInstance), nullptr, GL_STREAM_DRAW);
+                instanceOffset = 0;
+                ++instanceSerial;
+                ++stats.instanceBufferAllocations;
+            }
+            constexpr GLenum write = 0x0002, unsynchronized = 0x0020;
+            const auto offset = instanceOffset * sizeof(GpuInstance);
+            if (auto *mapped = gl.MapBufferRange(GL_ARRAY_BUFFER, offset, batch.size_bytes(), write | unsynchronized)) {
+                std::memcpy(mapped, batch.data(), batch.size_bytes());
+                if (!gl.UnmapBuffer(GL_ARRAY_BUFFER))
+                    throw std::runtime_error("Instance upload storage became invalid");
+            } else {
+                gl.BufferSubData(GL_ARRAY_BUFFER, offset, batch.size_bytes(), batch.data());
+            }
+            preloaded=static_cast<GLuint>(instanceOffset);
+            instanceOffset+=batch.size();
+            ++stats.instanceUploads;
+            stats.instanceUploadBytes+=batch.size_bytes();
         }
-        constexpr GLenum write = 0x0002, unsynchronized = 0x0020;
-        const auto offset = instanceOffset * sizeof(GpuInstance);
-        if (auto *mapped = gl.MapBufferRange(GL_ARRAY_BUFFER, offset, batch.size_bytes(), write | unsynchronized)) {
-            std::memcpy(mapped, batch.data(), batch.size_bytes());
-            if (!gl.UnmapBuffer(GL_ARRAY_BUFFER))
-                throw std::runtime_error("Instance upload storage became invalid");
-        } else {
-            gl.BufferSubData(GL_ARRAY_BUFFER, offset, batch.size_bytes(), batch.data());
-        }
-        const auto base = static_cast<GLuint>(instanceOffset);
-        instanceOffset += batch.size();
+        const auto base=*preloaded;
         if (m.ibo)
             gl.DrawElementsInstancedBaseInstance(mode, m.count, unsignedInt, nullptr, batch.size(), base);
         else
@@ -448,13 +566,13 @@ void Renderer::Impl::drawInstances(const GpuMesh &m, std::span<const GpuInstance
     } else {
         gl.BufferData(GL_ARRAY_BUFFER, batch.size_bytes(), batch.data(), GL_STREAM_DRAW);
         ++stats.instanceBufferAllocations;
+        ++stats.instanceUploads;
+        stats.instanceUploadBytes+=batch.size_bytes();
         if (m.ibo)
             gl.DrawElementsInstanced(mode, m.count, unsignedInt, nullptr, batch.size());
         else
             gl.DrawArraysInstanced(mode, 0, m.count, batch.size());
     }
-    ++stats.instanceUploads;
-    stats.instanceUploadBytes += batch.size_bytes();
     if (countDraws) {
         ++stats.drawCalls;
         stats.triangles += patches
@@ -500,8 +618,9 @@ void Renderer::Impl::prepareCommands() {
                         bits(a.windStrength),
                         bits(a.occlusionStrength),unsigned(a.surface),a.surfaceSeed,unsigned(a.surfaceWorld),bits(a.wetness),bits(a.dust),bits(a.sheen),bits(a.anisotropy),unsigned(a.surfaceUV),
                         bits(a.detail.cellsPerMetre),bits(a.detail.color),bits(a.detail.relief),bits(a.detail.roughness),
-                        bits(a.wetnessVariation),bits(a.grazingOpacity),bits(a.glassIOR),bits(a.glassReflectance),
-                        unsigned(a.waterMotion),bits(a.waveStrength),bits(a.indirectSpecular),bits(a.diffuseWrap)};
+                        bits(a.wetnessVariation),bits(a.grazingOpacity),bits(a.glassIOR),bits(a.glassReflectance),bits(a.glassThickness),
+                        unsigned(a.waterMotion),bits(a.waveStrength),bits(a.indirectSpecular),bits(a.diffuseWrap),
+                        bits(a.subsurface),bits(a.subsurfaceRadius),bits(a.subsurfaceColor.r),bits(a.subsurfaceColor.g),bits(a.subsurfaceColor.b)};
     };
     const auto &meshLookup = std::as_const(meshes);
     const auto &motionLookup = std::as_const(previousModels);
@@ -555,6 +674,13 @@ void Renderer::Impl::prepareCommands() {
     std::stable_sort(transparentOrder.begin(), transparentOrder.end(), [&](size_t a, size_t b) {
         return prepared[a].sortDepth > prepared[b].sortDepth;
     });
+    if (gpuDrivenActive())
+        prepareGpuDriven();
+    else {
+        gpuBatches.clear();
+        meshletBatches.clear();
+        cpuOpaqueOrder.clear();
+    }
     stats.preparationMilliseconds = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started).count();
 }
@@ -564,17 +690,10 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
     if (transparent) {
         integer(p,"deferIndirect",0);
         integer(p,"hybridReflection",0);
+        integer(p,"restir",0);
+        integer(p,"rtShadows",0);
     }
-    std::array<std::array<float, 4>, 6> planes;
-    int count = 0;
-    for (int row = 0; row < 3; row++)
-        for (float sign : {-1.f, 1.f}) {
-            V3 n{matrix.m[3] + sign * matrix.m[row], matrix.m[7] + sign * matrix.m[4 + row],
-                 matrix.m[11] + sign * matrix.m[8 + row]};
-            float inverseLength = 1.f / std::max(length(n), 1e-12f);
-            planes[count++] = {n.x * inverseLength, n.y * inverseLength, n.z * inverseLength,
-                               (matrix.m[15] + sign * matrix.m[12 + row]) * inverseLength};
-        }
+    std::array<std::array<float, 4>, 6> planes = frustumPlanes(matrix);
     const PreparedDraw *first = nullptr;
     instanceScratch.clear();
     // After the depth prepass, opaque surfaces only shade the visible fragment; masked ones still resolve alpha.
@@ -582,22 +701,39 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
     const bool useVirtual=!vt.sources.empty() && !transparent && !shadow && !depthOnly &&
         !customMaterialShader && p==sceneProgram && textureEdgeLimit(settings().textureQuality)>64;
     unsigned active=p;
-    bool virtualUniforms=false;
-    auto flush = [&] {
+    // Alternate programs for virtual and bindless materials initialise their shared uniforms once per pass.
+    std::array<bool, 2> alternateReady{};
+    // Eligible opaque batches are culled and compacted by a compute shader; the rest keep the CPU path.
+    const bool gpuPass = !transparent && gpuDrivenActive() && (!gpuBatches.empty() || !meshletBatches.empty());
+    const bool bindlessPass = p == sceneProgram && bindlessActive() && !shadow && !depthOnly;
+    const bool refractionPass = transparent && p == surfaceProgram() && refractionActive();
+    auto flush = [&](int command = -1, const MeshletBatch *meshlet = nullptr) {
         if (!first)
             return;
+        if (refractionPass && refractsGlass(first->source->material)) {
+            // Each glass batch sees the scene as drawn so far, including panes behind it.
+            snapshotRefraction();
+            gl.UseProgram(active);
+            if (countDraws)
+                ++stats.refractedGlassBatches;
+        }
         if (lateDepth) {
             bool opaque = first->source->material.alphaMode == AlphaMode::Opaque;
             gl.DepthFunc(opaque ? 0x0202 : 0x0201);
             gl.DepthMask(!opaque);
         }
         const auto& surface=first->source->material;
-        const unsigned shader=useVirtual && surface.virtualTexture.value?unsigned(virtualSceneProgram):p;
+        unsigned shader=useVirtual && surface.virtualTexture.value?unsigned(virtualSceneProgram):p;
+        if (shader==p && bindlessPass && bindlessEligible(surface)) {
+            shader=bindlessSceneProgram;
+            if (countDraws) ++stats.bindlessBatches;
+        }
         if (shader!=active) {
             active=shader;
-            if (shader!=p && !virtualUniforms) {
+            const int slot=shader==virtualSceneProgram?0:shader==bindlessSceneProgram?1:-1;
+            if (slot>=0 && !alternateReady[slot]) {
                 common(shader,matrix);
-                virtualUniforms=true;
+                alternateReady[slot]=true;
             } else gl.UseProgram(shader);
         }
         material(shader,surface);
@@ -605,11 +741,32 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             gl.BlendFunc(GL_SRC_ALPHA, first->source->material.alphaMode == AlphaMode::Additive
                                            ? GL_ONE
                                            : GL_ONE_MINUS_SRC_ALPHA);
-        mesh(*first->mesh, instanceScratch);
+        if (meshlet) {
+            drawMeshlets(*meshlet, planes, shadow, active);
+            return;
+        }
+        if (command >= 0) {
+            gl.BindVertexArray(first->mesh->vao);
+            gl.DrawElementsIndirect(GL_TRIANGLES, 0x1405,
+                                    reinterpret_cast<const void *>(std::uintptr_t(command) * 5 * sizeof(unsigned)));
+            if (countDraws)
+                ++stats.drawCalls;
+            ++stats.indirectDraws;
+            return;
+        }
+        if (instanceScratch.size()==1 && first->mesh->lods.empty() && !preparedInstances.empty() &&
+            preparedInstanceSerial==instanceSerial)
+            drawInstances(*first->mesh,instanceScratch,false,unsigned(first-prepared.data()));
+        else
+            mesh(*first->mesh,instanceScratch);
         instanceScratch.clear();
     };
-    for (auto index : transparent ? transparentOrder : opaqueOrder) {
+    for (auto index : transparent ? transparentOrder : gpuPass ? cpuOpaqueOrder : opaqueOrder) {
         const auto &draw = prepared[index];
+        if (!(alphaFilter & (1u << unsigned(draw.source->material.alphaMode))))
+            continue;
+        if (glassFilter && (glassFilter == 1) != (refractsGlass(draw.source->material) && refractionActive()))
+            continue;
         if (probeCapture && !draw.source->captureInReflections)
             continue;
         if (shadow) {
@@ -624,17 +781,7 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         const float range = settings().viewDistance;
         if (draw.distanceSquared > range * range)
             continue;
-        bool outside = false;
-        const auto &bounds=draw.bounds;
-        for (const auto &plane : planes) {
-            const V3 normal{plane[0],plane[1],plane[2]};
-            const V3 absolute{std::abs(normal.x),std::abs(normal.y),std::abs(normal.z)};
-            if (dot(normal,bounds.center)+plane[3]<-dot(absolute,bounds.halfExtent)) {
-                outside = true;
-                break;
-            }
-        }
-        if (outside)
+        if (outsideFrustum(draw.bounds, planes))
             continue;
         // Opaque depth draws can merge when their geometry and displacement match.
         bool same=false;
@@ -654,6 +801,22 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         instanceScratch.push_back(draw.instance);
     }
     flush();
+    if (gpuPass) {
+        // CPU fallback draws can orphan the shared instance buffer. Populate the GPU slice after those draws.
+        cullOnGpu(planes, shadow, depthOnly, active);
+        for (size_t b = 0; b < gpuBatches.size(); ++b) {
+            first = gpuBatches[b].sample;
+            flush(int(b));
+        }
+        for (const auto &batch : meshletBatches) {
+            if (probeCapture && !(batch.flags&4u)) continue;
+            if (shadow && (!(batch.flags&1u) || (localShadowDrawLight && !(batch.flags&2u)) ||
+                (batch.shadowLight && batch.shadowLight!=localShadowDrawLight))) continue;
+            first = batch.sample;
+            flush(-1, &batch);
+        }
+        first = nullptr;
+    }
     if (lateDepth) {
         gl.DepthFunc(0x0201);
         gl.DepthMask(1);
@@ -680,6 +843,7 @@ unsigned Renderer::Impl::antialias(unsigned source) {
         temporalResolve(source);
         return source;
     }
+    const bool spatial = spatialUpscaling();
 
     auto metrics = [&](unsigned p) {
         gl.UseProgram(p);
@@ -702,33 +866,44 @@ unsigned Renderer::Impl::antialias(unsigned source) {
         metrics(smaaBlendProgram);
         sampler(smaaBlendProgram, "source", source, 0);
         sampler(smaaBlendProgram, "blendTex", weights.texture, 1);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, outputFramebuffer());
-        gl.Viewport(0, 0, outputWidth, outputHeight);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, spatial ? upscaleSource.fbo : outputFramebuffer());
+        gl.Viewport(0, 0, spatial ? width : outputWidth, spatial ? height : outputHeight);
         gl.UseProgram(smaaBlendProgram);
         gl.BindVertexArray(fullscreenVao);
         gl.DrawArrays(GL_TRIANGLES, 0, 3);
         stats.drawCalls++;
         stats.postPasses++;
+        if (spatial)
+            spatialUpscale(upscaleSource.texture);
         return source;
     }
     unsigned p = settings().antiAliasing == AntiAliasing::FXAA ? fxaaProgram : upscaleProgram;
+    if (spatial && p == upscaleProgram) {
+        spatialUpscale(source);
+        return source;
+    }
+    // Spatial upscaling filters at render resolution first so edge detection sees the unscaled image.
+    const int targetWidth = spatial ? width : outputWidth, targetHeight = spatial ? height : outputHeight;
     gl.UseProgram(p);
     sampler(p, "source", source, 0);
     gl.Uniform2f(uniform(p, "pixel"), 1.f / width, 1.f / height);
     scalar(p, "sharpening", settings().sharpening);
-    integer(p, "sameSize", width == outputWidth && height == outputHeight);
-    gl.BindFramebuffer(GL_FRAMEBUFFER, outputFramebuffer());
-    gl.Viewport(0, 0, outputWidth, outputHeight);
+    integer(p, "sameSize", width == targetWidth && height == targetHeight);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, spatial ? upscaleSource.fbo : outputFramebuffer());
+    gl.Viewport(0, 0, targetWidth, targetHeight);
     gl.UseProgram(p);
     gl.BindVertexArray(fullscreenVao);
     gl.DrawArrays(GL_TRIANGLES, 0, 3);
     stats.drawCalls++;
     stats.postPasses++;
+    if (spatial)
+        spatialUpscale(upscaleSource.texture);
     return source;
 }
 void Renderer::Impl::pipeline() {
     auto cpuStart = std::chrono::steady_clock::now();
     instanceOffset = instanceCapacity;
+    gpuRegionSerial = ~0u;
     allocate();
     streamVirtualTextures();
     streamResources();
@@ -780,15 +955,18 @@ void Renderer::Impl::pipeline() {
         projection.m[9]-=2.f*jitter[1];
     }
     vp = projection * view;
+    // vp is invariant for the rest of the frame; cache its inverse instead of recomputing per drawCommands() pass.
+    invVp = inverse(vp);
     if (!historyValid) {
         previousVP = vp;
         previousView = view;
         previousJitter=jitter;
     }
     stats.lightweightRendering=compactScene;
-    const int colorCount=compactScene?1:sceneDirect?6:5;
+    const int colorCount=sceneColorCount();
     stats.sceneColorAttachments=unsigned(colorCount);
     prepareCommands();
+    uploadPreparedInstances();
     if (!surfaceDamageTexels.empty()) {
         gl.BindBuffer(0x8C2A,surfaceDamageBuffer);
         gl.BufferData(0x8C2A,surfaceDamageTexels.size()*sizeof(surfaceDamageTexels.front()),
@@ -822,7 +1000,8 @@ void Renderer::Impl::pipeline() {
     gl.BindFramebuffer(GL_FRAMEBUFFER, msaaFbo ? msaaFbo : sceneFbo);
     gl.Viewport(0, 0, width, height);
     unsigned outputs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2,
-                          GL_COLOR_ATTACHMENT0 + 3,GL_COLOR_ATTACHMENT0 + 4,GL_COLOR_ATTACHMENT0 + 5};
+                          GL_COLOR_ATTACHMENT0 + 3,GL_COLOR_ATTACHMENT0 + 4,GL_COLOR_ATTACHMENT0 + 5,
+                          GL_COLOR_ATTACHMENT0 + 6};
     gl.DrawBuffers(colorCount, outputs);
     gl.ClearColor(environment.skyColor.r * .4f, environment.skyColor.g * .4f, environment.skyColor.b * .4f,
                   1);
@@ -847,6 +1026,21 @@ void Renderer::Impl::pipeline() {
         gl.BlitFramebuffer(0,0,width,height,0,0,width,height,0x100,0x2600);
         gl.BindFramebuffer(GL_FRAMEBUFFER,msaaFbo?msaaFbo:sceneFbo);contactDepthValid=true;
     }
+    if (visibilityActive()) {
+        drawVisibility();
+        gl.BindFramebuffer(GL_FRAMEBUFFER,msaaFbo?msaaFbo:sceneFbo);
+        gl.Viewport(0, 0, width, height);
+        gl.DrawBuffers(colorCount, outputs);
+        gl.DepthFunc(0x0201);
+        gl.DepthMask(1);
+    } else
+        visibilityValid = false;
+    if (depthPrepassed && rtShadowsActive()) {
+        traceRtShadows();
+        gl.BindFramebuffer(GL_FRAMEBUFFER,msaaFbo?msaaFbo:sceneFbo);
+        gl.Viewport(0, 0, width, height);
+        gl.DrawBuffers(colorCount, outputs);
+    }
     stats.stochasticLightSamples=settings().stochasticLighting?settings().directLightSamples:0;
     beginVirtualFeedback();
     drawCommands(surfaceProgram(), vp, false);
@@ -854,6 +1048,7 @@ void Renderer::Impl::pipeline() {
     if (terrainRequested)
         drawTerrain(false);
     drawScatter(false);
+    drawHair();
     gl.PolygonMode(0x0408, 0x1B02);
     gl.Enable(0x0B71);
     gl.DepthFunc(0x0203);
@@ -878,7 +1073,10 @@ void Renderer::Impl::pipeline() {
     scalar(skyProgram, "cloudBase", environment.atmosphere.cloudBase);
     scalar(skyProgram, "cloudThickness", environment.atmosphere.cloudThickness);
     bind(skyProgram, "noiseVolume", noiseVolume, 1, 0x806F);
+    // The sky shader writes only the first four targets; keep its undefined reservoir output out of the history.
+    if (sceneReservoir) gl.ColorMaski(6, 0, 0, 0, 0);
     fullscreen(skyProgram, msaaFbo ? msaaFbo : sceneFbo);
+    if (sceneReservoir) gl.ColorMaski(6, 1, 1, 1, 1);
     gl.DepthMask(1);
     gl.DepthFunc(0x0201);
     gl.PolygonMode(0x0408, 0x1B02);
@@ -893,6 +1091,16 @@ void Renderer::Impl::pipeline() {
             gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, 0x2600);
         }
         gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, 0x100, 0x2600);
+    }
+    if (restirActive()) {
+        // This frame's reservoirs become next frame's reuse candidates.
+        gl.BindFramebuffer(0x8CA8, sceneFbo);
+        gl.ReadBuffer(GL_COLOR_ATTACHMENT0 + 6);
+        gl.BindFramebuffer(0x8CA9, reservoirHistory.fbo);
+        gl.BlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, 0x2600);
+        gl.BindFramebuffer(0x8CA8, sceneFbo);
+        gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+        stats.reservoirLighting = true;
     }
     finishProfile(ProfilePass::Geometry,timeGeometry);
     const bool timeBase=beginProfile(ProfilePass::BaseLighting);
@@ -924,15 +1132,8 @@ void Renderer::Impl::pipeline() {
         gl.Uniform2f(uniform(aoBlurProgram, "direction"), 0, 1.f / height);
         fullscreen(aoBlurProgram, aoB.fbo);
     }
-    if(!compactScene&&settings().stochasticLighting&&!customMaterialShader){
-        unsigned next=1-directIndex;gl.UseProgram(directDenoiseProgram);
-        sampler(directDenoiseProgram,"source",sceneDirect,0);sampler(directDenoiseProgram,"history",directHistory[directIndex].texture,1);
-        sampler(directDenoiseProgram,"depthMap",sceneDepth,2);sampler(directDenoiseProgram,"normalMap",sceneNormal,3);
-        sampler(directDenoiseProgram,"motionMap",sceneMotion,4);sampler(directDenoiseProgram,"surfaceMap",sceneSurface,5);sampler(directDenoiseProgram,"albedoMap",sceneAlbedo,6);
-        projectionTerms(directDenoiseProgram,false);gl.Uniform2f(uniform(directDenoiseProgram,"pixel"),1.f/width,1.f/height);
-        integer(directDenoiseProgram,"valid",historyValid&&directHistoryValid);fullscreen(directDenoiseProgram,directHistory[next].fbo);
-        directIndex=next;directHistoryValid=true;
-    }
+    if(!compactScene&&settings().stochasticLighting&&!customMaterialShader)
+        denoiseDirectLight();
     if(compactScene){gl.BindFramebuffer(0x8CA8,sceneFbo);gl.ReadBuffer(GL_COLOR_ATTACHMENT0);gl.BindFramebuffer(0x8CA9,lit.fbo);gl.DrawBuffer(GL_COLOR_ATTACHMENT0);gl.BlitFramebuffer(0,0,width,height,0,0,width,height,GL_COLOR_BUFFER_BIT,0x2600);}else{
     gl.UseProgram(lightingProgram);
     sampler(lightingProgram, "source", sceneColor, 0);
@@ -947,6 +1148,8 @@ void Renderer::Impl::pipeline() {
     matrix(lightingProgram, "view", view);matrix(lightingProgram,"invView",inverse(view));
     sampler(lightingProgram,"albedoMap",sceneAlbedo,6);
     bindAdvanced(lightingProgram);bindProbe(lightingProgram);
+    // The world radiance volume's sampler needs a unit of its own even while unused; unit 17 is beyond the sixteen above.
+    if (caps.maxFragmentTextureUnits >= 18) bind(lightingProgram, "giVolume", 0, 17, 0x806F);
     scalar(lightingProgram,"ambientIntensity",environment.ambientIntensity);
     scalar(lightingProgram,"fogDensity",environment.aerial.extinctionPerMetre>0?0.f:environment.fogDensity);
     scalar(lightingProgram,"viewDistance",settings().viewDistance);
@@ -972,6 +1175,13 @@ void Renderer::Impl::pipeline() {
            {environment.skyColor.r, environment.skyColor.g, environment.skyColor.b});
     integer(lightingProgram,"lightingPass",0);
     fullscreen(lightingProgram, lit.fbo);
+    if (subsurfaceActive() &&
+        ((terrainRequested && terrainSpec.material.subsurface>0.f) ||
+         std::any_of(scatterCommands.begin(),scatterCommands.end(),[](const auto& scatter){return scatter.material.subsurface>0.f;}) ||
+         std::any_of(opaqueOrder.begin(),opaqueOrder.end(),[&](size_t index){
+             return prepared[index].source->material.subsurface>0.f;
+         })))
+        subsurfaceBlur();
     if (reflectionHistory.raw.fbo || indirectHistory.raw.fbo) {
         gl.ActiveTexture(GL_TEXTURE0);
         gl.BindTexture(GL_TEXTURE_2D,lit.texture);
@@ -983,6 +1193,8 @@ void Renderer::Impl::pipeline() {
     finishProfile(ProfilePass::BaseLighting,timeBase);
     const bool hasLighting=reflectionHistory.raw.fbo || indirectHistory.raw.fbo;
     if (hasLighting) resolveLighting();
+    if (worldGiActive())
+        updateWorldGi();
     const bool timePost=beginProfile(ProfilePass::Post);
     if (!transparentOrder.empty()) {
         gl.BindFramebuffer(GL_FRAMEBUFFER, transparentFbo);
@@ -990,7 +1202,42 @@ void Renderer::Impl::pipeline() {
         gl.Enable(0x0B71);
         gl.DepthMask(0);
         gl.Enable(GL_BLEND);
-        drawCommands(surfaceProgram(), vp, false, true);
+        stats.orderIndependentTransparency = orderIndependent();
+        if (stats.orderIndependentTransparency) {
+            // Blended surfaces accumulate without sorting. Additive surfaces already commute and keep the plain path.
+            gl.BindFramebuffer(GL_FRAMEBUFFER, oitFbo);
+            const float cleared[4]{0, 0, 0, 0}, uncovered[4]{1, 1, 1, 1};
+            gl.ClearBufferfv(0x1800, 0, cleared);
+            gl.ClearBufferfv(0x1800, 1, uncovered);
+            gl.BlendFunci(0, GL_ONE, GL_ONE);
+            gl.BlendFunci(1, 0, 0x0301);
+            alphaFilter = 1u << unsigned(AlphaMode::Blend);
+            // Refracting glass cannot accumulate order-independently; it is drawn sorted after the other surfaces.
+            glassFilter = refractionActive() ? 2u : 0u;
+            drawCommands(oitSceneProgram, vp, false, true);
+            gl.BindFramebuffer(GL_FRAMEBUFFER, transparentFbo);
+            gl.DrawBuffer(GL_COLOR_ATTACHMENT0);
+            gl.Disable(0x0B71);
+            gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            gl.UseProgram(oitCompositeProgram);
+            sampler(oitCompositeProgram, "accum", oitAccum, 0);
+            sampler(oitCompositeProgram, "reveal", oitReveal, 1);
+            fullscreen(oitCompositeProgram, transparentFbo);
+            gl.Enable(0x0B71);
+            for (auto index : transparentOrder)
+                stats.orderIndependentDraws += prepared[index].source->material.alphaMode == AlphaMode::Blend;
+            alphaFilter = 1u << unsigned(AlphaMode::Additive);
+            glassFilter = 0;
+            drawCommands(surfaceProgram(), vp, false, true);
+            if (refractionActive()) {
+                alphaFilter = 1u << unsigned(AlphaMode::Blend);
+                glassFilter = 1;
+                drawCommands(surfaceProgram(), vp, false, true);
+                glassFilter = 0;
+            }
+            alphaFilter = ~0u;
+        } else
+            drawCommands(surfaceProgram(), vp, false, true);
         gl.Disable(GL_BLEND);
         if (settings().antiAliasing == AntiAliasing::TAA) {
             gl.BindFramebuffer(GL_FRAMEBUFFER, sceneFbo);
@@ -1074,6 +1321,8 @@ void Renderer::Impl::pipeline() {
     antialias(display.texture);
     drawLines();
     finishProfile(ProfilePass::Post,timePost);
+    // The synthesised frame must exclude UI, which is drawn after the scene and warped by nothing.
+    captureFrame();
     gl.BindSampler(13, 0);
     gl.BindFramebuffer(GL_FRAMEBUFFER, outputFramebuffer());
     gl.Viewport(0, 0, outputWidth, outputHeight);

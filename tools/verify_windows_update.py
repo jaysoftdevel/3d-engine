@@ -82,6 +82,7 @@ def verify(package, baselines, jobs, directx):
             mode = '--' + configuration.lower()
             run_batch(game / 'run.bat', mode, '--version', env=env)
             run_batch(game / 'run.bat', mode, '--verify-renderer', env=env)
+            run_batch(game / 'run.bat', mode, '--verify-loading', env=env)
             if directx:
                 run_batch(game / 'run.bat', mode, '--directx', directx, '--verify-renderer', env=env)
 

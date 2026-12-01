@@ -112,10 +112,15 @@ std::vector<Vertex> makeDetailedRock(unsigned seed, unsigned divisions) {
             p={std::round(p.x*1000000)/1000000,std::round(p.y*1000000)/1000000,std::round(p.z*1000000)/1000000};
             return Vertex{p, n, {shade, shade, shade, 1}, x + .5f, y + .5f};
         };
+        // Adjacent cells share corner vertices; compute each grid point once instead of once per adjoining cell.
+        std::vector<Vertex> grid((divisions + 1) * (divisions + 1));
+        for (unsigned y = 0; y <= divisions; y++)
+            for (unsigned x = 0; x <= divisions; x++)
+                grid[y * (divisions + 1) + x] = vertex(float(x) / divisions - .5f, float(y) / divisions - .5f);
         for (unsigned y = 0; y < divisions; y++)
             for (unsigned x = 0; x < divisions; x++) {
-                float u = float(x) / divisions - .5f, v = float(y) / divisions - .5f, u1=float(x+1)/divisions-.5f,v1=float(y+1)/divisions-.5f;
-                auto a = vertex(u, v), b = vertex(u1, v), c = vertex(u1, v1), d = vertex(u, v1);
+                const auto &a = grid[y * (divisions + 1) + x], &b = grid[y * (divisions + 1) + x + 1],
+                           &c = grid[(y + 1) * (divisions + 1) + x + 1], &d = grid[(y + 1) * (divisions + 1) + x];
                 emit(out, a, b, c);
                 emit(out, a, c, d);
             }

@@ -10,6 +10,20 @@
 #include "vehicle_tests.hpp"
 #include "optics_tests.hpp"
 #include "virtual_texture_tests.hpp"
+#include "transparency_tests.hpp"
+#include "post_processing_tests.hpp"
+#include "subsurface_tests.hpp"
+#include "reservoir_tests.hpp"
+#include "gpu_driven_tests.hpp"
+#include "hair_tests.hpp"
+#include "bindless_tests.hpp"
+#include "ray_shadow_tests.hpp"
+#include "meshlet_tests.hpp"
+#include "illumination_tests.hpp"
+#include "refraction_tests.hpp"
+#include "visibility_tests.hpp"
+#include "world_gi_tests.hpp"
+#include "paged_shadow_tests.hpp"
 #include "../src/shader_pack.hpp"
 #include <frontier/detail/sample_budget.hpp>
 #include <frontier/frontier.hpp>
@@ -79,11 +93,85 @@ int main(int argc, char **argv) {
         s.viewDistance = std::numeric_limits<float>::quiet_NaN();
         r = resolveSettings(s, caps);
         test(std::isfinite(r.effective.viewDistance), "nonfinite view distance normalized");
+        s.orderIndependentTransparency = true;
+        r = resolveSettings(s, caps);
+        test(r.requested.orderIndependentTransparency && !r.effective.orderIndependentTransparency,
+             "weighted transparency falls back to sorted blending without per-attachment blend");
+        caps.perAttachmentBlend = true;
+        test(resolveSettings(s, caps).effective.orderIndependentTransparency,
+             "weighted transparency stays enabled when blending per attachment is available");
+        s.stochasticLighting = true;
+        s.reservoirLighting = true;
+        s.antiAliasing = AntiAliasing::Off;
+        caps.maxFragmentTextureUnits = 16;
+        test(!resolveSettings(s, caps).effective.reservoirLighting,
+             "reservoir lighting needs the spare texture unit");
+        caps.maxFragmentTextureUnits = 32;
+        test(resolveSettings(s, caps).effective.reservoirLighting,
+             "reservoir lighting stays enabled with enough texture units");
+        s.stochasticLighting = false;
+        test(!resolveSettings(s, caps).effective.reservoirLighting,
+             "reservoir lighting requires the stochastic light selection");
+        s.gpuDrivenRendering = true;
+        test(!resolveSettings(s, caps).effective.gpuDrivenRendering &&
+             resolveSettings(s, caps).requested.gpuDrivenRendering,
+             "GPU-driven rendering falls back to CPU culling without compute and indirect draws");
+        caps.computeShaders = caps.shaderStorage = caps.indirectDraw = caps.instanceStreaming = true;
+        test(resolveSettings(s, caps).effective.gpuDrivenRendering,
+             "GPU-driven rendering stays enabled when its prerequisites exist");
+        s.multiBounceIllumination = true;
+        s.globalIllumination = GlobalIllumination::AmbientProbe;
+        test(!resolveSettings(s, caps).effective.multiBounceIllumination,
+             "multi-bounce feedback needs the screen-space gather");
+        s.globalIllumination = GlobalIllumination::Hybrid;
+        s.illuminationQuality = Quality::Medium;
+        caps.maxFragmentTextureUnits = 16;
+        test(!resolveSettings(s, caps).effective.multiBounceIllumination,
+             "multi-bounce feedback needs the seventeenth texture unit");
+        caps.maxFragmentTextureUnits = 32;
+        test(resolveSettings(s, caps).effective.multiBounceIllumination,
+             "multi-bounce feedback stays enabled with the gather and a spare unit");
+        s.multiBounceIllumination = false;
+        s.screenSpaceRefraction = true;
+        caps.maxFragmentTextureUnits = 19;
+        test(!resolveSettings(s, caps).effective.screenSpaceRefraction,
+             "refraction needs the twentieth texture unit");
+        caps.maxFragmentTextureUnits = 32;
+        test(resolveSettings(s, caps).effective.screenSpaceRefraction,
+             "refraction stays enabled with a spare unit");
+        s.screenSpaceRefraction = false;
+        s.visibilityBuffer = true;
+        s.antiAliasing = AntiAliasing::MSAA;
+        test(!resolveSettings(s, caps).effective.visibilityBuffer && resolveSettings(s, caps).requested.visibilityBuffer,
+             "the visibility buffer is dropped under MSAA");
+        s.antiAliasing = AntiAliasing::Off;
+        test(resolveSettings(s, caps).effective.visibilityBuffer,
+             "the visibility buffer stays enabled without MSAA");
+        s.visibilityBuffer = false;
+        s.worldIllumination = true;
+        s.globalIllumination = GlobalIllumination::AmbientProbe;
+        caps.volumeTargets = true;
+        test(!resolveSettings(s, caps).effective.worldIllumination,
+             "the world radiance volume replaces a screen-space gather that is not selected");
+        s.globalIllumination = GlobalIllumination::Hybrid;
+        s.illuminationQuality = Quality::Medium;
+        caps.maxFragmentTextureUnits = 17;
+        test(!resolveSettings(s, caps).effective.worldIllumination,
+             "the world radiance volume needs its own texture unit");
+        caps.maxFragmentTextureUnits = 32;
+        caps.volumeTargets = false;
+        test(!resolveSettings(s, caps).effective.worldIllumination,
+             "the world radiance volume needs 3D texture slices as render targets");
+        caps.volumeTargets = true;
+        test(resolveSettings(s, caps).effective.worldIllumination,
+             "the world radiance volume stays enabled when its prerequisites exist");
+        s.worldIllumination = false;
         auto path = std::filesystem::temp_directory_path() /
                     ("frontier-settings-" + std::to_string(jsdTestProcessId()) + ".ini");
         std::string error;
         s = GraphicsSettings::ultra();s.minExposureEV=-2;s.maxExposureEV=3;s.localExposure=.3f;
-        s.gpuTargetHz=90;s.worldRayReflections=true;
+        s.gpuTargetHz=90;s.worldRayReflections=true;s.orderIndependentTransparency=true;s.multiBounceIllumination=true;s.screenSpaceRefraction=true;s.visibilityBuffer=true;s.worldIllumination=true;s.pagedShadows=true;
+        s.upscaler=Upscaler::Spatial;s.denoiser=Denoiser::ATrous;s.frameInterpolation=true;s.toneMapper=ToneMapper::Filmic;
         test(saveSettings(path, s, error), "settings save");
         auto restored = GraphicsSettings::legacy();
         test(loadSettings(path, restored, error) && restored == s, "all graphics settings roundtrip");
@@ -258,6 +346,20 @@ int main(int argc, char **argv) {
             lightingGraphicsTests(renderer,test);
             antiAliasingGraphicsTests(renderer,test);
             proceduralSurfaceTests(renderer,test);
+            transparencyGraphicsTests(renderer,test);
+            postProcessingGraphicsTests(renderer,test);
+            subsurfaceGraphicsTests(renderer,test);
+            reservoirGraphicsTests(renderer,test);
+            gpuDrivenGraphicsTests(renderer,test);
+            hairGraphicsTests(renderer,test);
+            bindlessGraphicsTests(renderer,test);
+            rayShadowGraphicsTests(renderer,test);
+            meshletGraphicsTests(renderer,test);
+            illuminationGraphicsTests(renderer,test);
+            refractionGraphicsTests(renderer,test);
+            visibilityGraphicsTests(renderer,test);
+            worldIlluminationGraphicsTests(renderer,test);
+            pagedShadowGraphicsTests(renderer,test);
             std::vector<unsigned char> pixels(2048 * 1024 * 4, 180);
             auto texture = renderer.createTexture(2048, 1024, pixels);
             s = renderer.settings().requested;
