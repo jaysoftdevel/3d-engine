@@ -1,4 +1,4 @@
-import json, os, pathlib, shutil, subprocess, tempfile, unittest
+import json, os, pathlib, shutil, subprocess, tempfile, unittest, sys
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 class ShellLaunchers(unittest.TestCase):
     def test_removed_standalone_content(self):
@@ -8,23 +8,31 @@ class ShellLaunchers(unittest.TestCase):
         for target in ('jsd-showcase','jsd-graphics-lab','jsd-project-player'):
             self.assertNotIn('add_executable('+target,cmake)
     @unittest.skipUnless(os.name=='posix' and shutil.which('bash'),'requires bash')
-    def test_runner_passes_configuration_to_timed_build_driver(self):
+    def test_runner_uses_the_existing_debug_test_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=pathlib.Path(tmp); shutil.copyfile(ROOT/'test.sh',p/'test.sh')
-            (p/'tools').mkdir()
-            (p/'tools/build_project.py').write_text(
+            build=p/'custom build'
+            build.mkdir()
+            (build/'CTestTestfile.cmake').touch()
+            cmake=p/'cmake'
+            cmake.touch()
+            ctest=p/'ctest'
+            ctest.write_text(
+                '#!'+sys.executable+'\n'
                 'import json, os, sys\n'
-                'with open("invocation.json", "w") as log:\n'
-                '    json.dump([sys.argv[1:], os.environ["JSD_BUILD_DIR"]], log)\n'
+                'with open(os.environ["TEST_LOG"], "w") as log:\n'
+                '    json.dump(sys.argv[1:], log)\n'
                 'sys.exit(int(os.environ.get("FAIL", "0")))\n'
             )
-            env=dict(os.environ,JSD_BUILD_TYPE='Debug',JSD_BUILD_DIR=str(p/'custom build'))
+            cmake.chmod(0o755)
+            ctest.chmod(0o755)
+            result_path=p/'invocation.json'
+            env=dict(os.environ,JSD_BUILD_TYPE='Debug',JSD_BUILD_DIR=str(build),
+                     CMAKE=str(cmake),TEST_LOG=str(result_path))
             subprocess.run(['bash',str(p/'test.sh')],check=True,env=env)
-            arguments, directory=json.loads((p/'invocation.json').read_text())
-            version=json.loads((ROOT/'JSD_PROJECT.json').read_text())['version']
-            self.assertEqual(arguments,['--root', str(p), '--project', 'jsd.engine',
-                                        '--expected', version, '--test', '--', 'Debug'])
-            self.assertEqual(directory,str(p/'custom build'))
+            self.assertEqual(json.loads(result_path.read_text()),
+                             ['--test-dir',str(build),'-C','Debug','--output-on-failure','--no-tests=error'])
             result=subprocess.run(['bash',str(p/'test.sh')],env=dict(env,FAIL='23'))
             self.assertEqual(result.returncode,23)
+
 if __name__=='__main__': unittest.main()

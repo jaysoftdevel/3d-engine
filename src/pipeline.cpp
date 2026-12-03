@@ -900,6 +900,61 @@ unsigned Renderer::Impl::antialias(unsigned source) {
         spatialUpscale(upscaleSource.texture);
     return source;
 }
+void Renderer::Impl::uploadLensFlares(unsigned program) {
+    constexpr unsigned maxFlares = 6;
+    struct Candidate {
+        std::array<float,4> sample, appearance;
+    };
+    std::array<Candidate,maxFlares> chosen{};
+    unsigned count=0;
+    const auto smooth=[](float x) {
+        const float t=std::clamp(x,0.f,1.f);
+        return t*t*(3.f-2.f*t);
+    };
+    const float aspect=float(outputWidth)/outputHeight;
+    for (const auto& light:lights) {
+        if (light.type!=LightType::Spot || light.lensFlare<=0.f || light.intensity<=0.f) continue;
+        const V3 toEye=camera.position-light.position;
+        const float range=length(toEye);
+        const float viewDepth=-transformPoint(view,light.position).z;
+        if (range<.20f || range>=light.radius || viewDepth<=camera.nearPlane*1.1f) continue;
+        const V3 direction=toEye/range;
+        const float edge=std::cos(light.outerCone), core=std::cos(light.innerCone);
+        const float cone=smooth((dot(normalized(light.direction),direction)-edge)/std::max(.0001f,core-edge));
+        if (cone<=0.f) continue;
+        const auto clip=transformPoint(vp,light.position);
+        const float u=clip.x*.5f+.5f-jitter[0], v=clip.y*.5f+.5f-jitter[1];
+        const float screen=smooth(std::min({u,v,1.f-u,1.f-v})/.055f);
+        const float distanceFade=smooth((light.radius-range)/(light.radius*.32f));
+        const float strength=light.lensFlare*cone*screen*distanceFade/(1.f+.012f*range*range);
+        if (strength<.001f || clip.z < -1.f || clip.z>=1.f) continue;
+        const float radius=std::clamp(projection.m[5]*light.sourceRadiusMetres/(2.f*viewDepth),.003f,.040f);
+        // Keep the occlusion sample in the jittered depth space and the flare
+        // origin in display space. Bias by the physical emitter radius.
+        const V3 closer=light.position+direction*std::clamp(light.sourceRadiusMetres*.60f,.015f,.075f);
+        const float depth=transformPoint(vp,closer).z*.5f+.5f;
+        const Candidate c{{u,v,depth,radius},{light.color.r,light.color.g,light.color.b,strength}};
+        auto it=chosen.begin();
+        while (it!=chosen.begin()+count && it->appearance[3]>=strength) ++it;
+        if (it==chosen.end()) continue;
+        if (count<maxFlares) ++count;
+        std::move_backward(it,chosen.begin()+count-1,chosen.begin()+count);
+        *it=c;
+    }
+    integer(program,"lensFlareCount",int(count));
+    stats.lensFlareSources=count;
+    if (!count) return;
+    std::array<float,maxFlares*4> samples{},appearance{};
+    for (unsigned i=0;i<count;++i) {
+        std::copy(chosen[i].sample.begin(),chosen[i].sample.end(),samples.begin()+4*i);
+        std::copy(chosen[i].appearance.begin(),chosen[i].appearance.end(),appearance.begin()+4*i);
+    }
+    gl.Uniform4fv(uniform(program,"flareSamples[0]"),count,samples.data());
+    gl.Uniform4fv(uniform(program,"flareColor[0]"),count,appearance.data());
+    gl.Uniform2f(uniform(program,"flareJitter"),jitter[0],jitter[1]);
+    scalar(program,"flareAspect",aspect);
+}
+
 void Renderer::Impl::pipeline() {
     auto cpuStart = std::chrono::steady_clock::now();
     instanceOffset = instanceCapacity;
@@ -1317,6 +1372,7 @@ void Renderer::Impl::pipeline() {
     scalar(tonemapProgram, "vignette", settings().vignette);
     scalar(tonemapProgram, "fusion", std::array{0.f, .15f, .3f, .5f, .7f}[int(settings().edgeFusion)]);
     gl.Uniform2f(uniform(tonemapProgram, "pixel"), 1.f / width, 1.f / height);
+    uploadLensFlares(tonemapProgram);
     fullscreen(tonemapProgram, display.fbo);
     antialias(display.texture);
     drawLines();

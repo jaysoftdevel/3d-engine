@@ -45,6 +45,7 @@ void ProjectCapture::lightSubmitted(const gfx::Light&l){
   o->components["legacyLight"]=l.falloff==gfx::LightFalloff::Legacy;o->components["photometricCandela"]=l.falloff==gfx::LightFalloff::InverseSquare;
   o->components["castShadow"]=l.castShadow;o->components["sourceRadiusMetres"]=l.sourceRadiusMetres;
   o->components["fogScattering"]=l.fogScattering;
+  if(l.lensFlare>0.f)o->components["lensFlare"]=l.lensFlare;
   const V3 span=rf::transformVector(rf::inverse(matrix(transform)),l.sourceSpan);
   o->components["sourceSpan"]={span.x,span.y,span.z};
   o->components["intensityKeys"]=Json::array({{0,l.intensity}});o->components["colorKeys"]=Json::array({{0,c(l.color)}});

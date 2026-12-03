@@ -1,4 +1,4 @@
-"""Stream build commands and summarize the outputs for one CMake configuration."""
+"""Report compilation progress and retain complete build output in log files."""
 
 import json
 import locale
@@ -15,17 +15,44 @@ import time
 from project_guard import cache_values, no_symlinks
 
 
+def compilation_line(line):
+    """Recognize CMake/Ninja/Make/MSBuild action and diagnostic lines."""
+    text = line.strip()
+    if not text:
+        return False
+    # Match the diagnostic channel, rather than a compiler invocation containing -Werror.
+    if re.search(r'(?:^|:\s)(?:fatal error|error|warning|note)(?:\s+[A-Z]+\d+)?\s*:', text, re.I):
+        return True
+    if text.startswith(('FAILED:', 'ninja: error:', 'ninja: build stopped')) or re.search(r'make(?:\[\d+\])?: \*\*\*', text):
+        return True
+    if 'undefined reference' in text or 'unresolved external symbol' in text:
+        return True
+    action = re.sub(r'^\[\s*\d+(?:/\d+|%)?\s*\]\s*', '', text)
+    if action.startswith(('Building ', 'Built target ', 'Linking ', 'Generating ', 'Compiling ',
+                          'Copying ', 'ninja: no work to do.', 'Consolidate compiler generated dependencies')):
+        return True
+    # MSVC normally prints the source basename and the final linked product.
+    return bool(re.fullmatch(r'[^:<>|*?"=;+\/\\]+\.(?:c|cc|cpp|cxx|obj|o|rc)', text, re.I)
+                or re.fullmatch(r'.+\.(?:vcxproj|lib|dll|exe) +-> +.+', text, re.I))
+
+
 def run_stage(command, log, env=None):
     no_symlinks(log)
     display = subprocess.list2cmdline(command) if os.name == 'nt' else shlex.join(command)
-    print(f'Running: {display}', flush=True)
+    compiling = '--build' in command
+    if compiling:
+        print(f'Compiling {Path(command[command.index("--build")+1]).name}', flush=True)
+    else:
+        print(f'Running: {display}', flush=True)
     with log.open('w', encoding='utf-8', buffering=1) as handle, subprocess.Popen(
         command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         encoding=locale.getpreferredencoding(False), errors='replace',
     ) as process:
+        handle.write(f'Running: {display}\n' if compiling else '')
         for line in process.stdout:
             handle.write(line)
-            print(line, end='', flush=True)
+            if not compiling or compilation_line(line):
+                print(line, end='', flush=True)
         status = process.wait()
     if status:
         print(f'Failure log: {log}', file=sys.stderr)
@@ -282,4 +309,5 @@ class BuildReport:
                 lines.append(f'CMake output metadata unavailable: {error}')
         summary = '\n'.join(lines) + '\n'
         self.path.write_text(summary, encoding='utf-8')
-        print(f'\n{summary}Summary file: {self.path}', flush=True)
+        result = 'Failed' if exc_type else 'Built'
+        print(f'{result} {self.tag} ({self.configuration}). Summary: {self.path}', flush=True)

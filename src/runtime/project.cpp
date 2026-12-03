@@ -1,3 +1,4 @@
+#include "jsd/filesystem.hpp"
 #include "jsd/project.hpp"
 #include <fstream>
 #include <numbers>
@@ -109,9 +110,9 @@ Json Document::json()const{
 Document Document::fromJson(const Json &j){
  if(j.at("format")!="jsd-studio"||j.at("version")!=1)throw std::runtime_error("Unsupported editor project format");Document d;if(j.contains("terrain"))d.terrain=TerrainData::fromJson(j["terrain"]);d.environment=j.value("environment",Json::object());d.projectInfo=j.value("project",d.projectInfo);d.meshAssets=j.value("meshLibrary",std::map<std::string,std::string>{});d.name=j.at("name");d.nextId=j.at("nextId");d.duration=j.at("duration");d.fps=j.at("fps");d.gravity=rv(j.at("gravity"));d.sunColor=rc(j.at("sunColor"));d.skyColor=rc(j.at("skyColor"));d.sunDirection=rv(j.at("sunDirection"));d.sunIntensity=j.at("sunIntensity");d.ambient=j.at("ambient");
  for(auto &a:j.at("materials")){Surface s;s.name=a.at("name");s.color=rc(a.at("color"));s.emissive=rc(a.at("emissive"));s.roughness=a.at("roughness");s.metallic=a.at("metallic");s.emission=a.at("emission");s.clearcoat=a.at("clearcoat");s.textureScale=a.at("textureScale");s.normalScale=a.at("normalScale");s.doubleSided=a.at("doubleSided");s.triplanar=a.at("triplanar");s.alphaMode=a.at("alphaMode");s.albedo=a.at("albedo");s.normal=a.at("normal");s.orm=a.at("orm");s.emissiveMap=a.at("emissiveMap");s.engine=a.value("engine",Json::object());d.materials.push_back(s);}
- for(auto &a:j.at("objects")){Object o;o.id=a.at("id");o.parent=a.at("parent");o.name=a.at("name");o.kind=Kind(int(a.at("kind")));o.transform=rt(a.at("transform"));o.visible=a.at("visible");o.locked=a.at("locked");o.mirrorAxis=a.at("mirrorAxis");o.subdivision=a.at("subdivision");o.mesh.smooth=a.at("smooth");o.meshRef=a.value("meshRef",std::string{});o.materialOverride=a.value("materialOverride",-1);o.components=a.value("components",Json::object());if(!o.meshRef.empty()){auto path=d.meshAssets.at(o.meshRef);o.sharedMesh=readMesh(path);}
+ for(auto &a:j.at("objects")){Object o;o.id=a.at("id");o.parent=a.at("parent");o.name=a.at("name");o.kind=Kind(int(a.at("kind")));o.transform=rt(a.at("transform"));o.visible=a.at("visible");o.locked=a.at("locked");o.mirrorAxis=a.at("mirrorAxis");o.subdivision=a.at("subdivision");o.mesh.smooth=a.at("smooth");o.meshRef=a.value("meshRef",std::string{});o.materialOverride=a.value("materialOverride",-1);o.components=a.value("components",Json::object());if(!o.meshRef.empty()){auto path=d.meshAssets.at(o.meshRef);o.sharedMesh=readMesh(utf8_path(path));}
   for(auto &x:a.at("vertices"))o.mesh.vertices.push_back({rv(x.at(0)),{x.at(1).at(0),x.at(1).at(1)},rc(x.at(2)),x.size()>3?rv(x.at(3)):V3{}});for(auto &x:a.at("faces"))o.mesh.faces.push_back({x.at(0).get<std::vector<unsigned>>(),x.at(1)});
-  auto &m=a.at("motion");o.motion.relative=m.value("relative",false);o.motion.clipFile=m.value("clipFile",std::string{});if(!o.motion.clipFile.empty())o.motion.sharedKeys=readClip(o.motion.clipFile);o.motion.behavior=Behavior(int(m.at("behavior")));o.motion.axis=rv(m.at("axis"));o.motion.speedDegrees=m.at("speedDegrees");o.motion.amplitude=m.at("amplitude");o.motion.period=m.at("period");o.motion.phase=m.at("phase");for(auto &k:m.at("keys"))o.motion.keys.push_back({k.at(0),rt(k.at(1)),k.at(2)});
+  auto &m=a.at("motion");o.motion.relative=m.value("relative",false);o.motion.clipFile=m.value("clipFile",std::string{});if(!o.motion.clipFile.empty())o.motion.sharedKeys=readClip(utf8_path(o.motion.clipFile));o.motion.behavior=Behavior(int(m.at("behavior")));o.motion.axis=rv(m.at("axis"));o.motion.speedDegrees=m.at("speedDegrees");o.motion.amplitude=m.at("amplitude");o.motion.period=m.at("period");o.motion.phase=m.at("phase");for(auto &k:m.at("keys"))o.motion.keys.push_back({k.at(0),rt(k.at(1)),k.at(2)});
   auto &p=a.at("physics");o.physics={p.at("mode"),p.at("shape"),p.at("densityMode"),p.at("continuous"),p.at("mass"),p.at("density"),p.at("friction"),p.at("restitution"),p.at("damping"),p.at("angularDamping"),rv(p.at("velocity")),rv(p.at("angularVelocity"))};
   auto &l=a.at("light");o.lightColor=rc(l.at(0));o.lumens=l.at(1);o.lightRange=l.at(2);o.innerCone=l.at(3);o.outerCone=l.at(4);auto &c=a.at("camera");o.cameraFov=c.at(0);o.physicalLens=c.at(1);o.lens={c.at(2),c.at(3),c.at(4),c.at(5),c.at(6),c.at(7)};d.objects.push_back(std::move(o));
  }
@@ -119,8 +120,8 @@ Document Document::fromJson(const Json &j){
 }
 void atomicWrite(const std::filesystem::path &path,std::string_view data){auto parent=std::filesystem::absolute(path).parent_path();std::filesystem::create_directories(parent);auto temporary=path;temporary+=".tmp-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());try{std::ofstream f(temporary,std::ios::binary);if(!f||!f.write(data.data(),data.size())||!f.flush())throw std::runtime_error("Cannot write file");f.close();std::filesystem::rename(temporary,path);}catch(...){std::error_code e;std::filesystem::remove(temporary,e);throw;}}
 void Document::save(const std::filesystem::path &file){
- validate();auto scene=json();auto output=std::filesystem::absolute(file);auto assets=output.parent_path()/(output.stem().string()+".assets");
- std::map<std::string,std::string>bundled;auto bundle=[&](const std::string &name){if(name.empty())return name;if(bundled.contains(name))return bundled.at(name);std::filesystem::path from(name);if(!std::filesystem::is_regular_file(from))throw std::runtime_error("Missing project resource: "+name);std::ifstream f(from,std::ios::binary);uint64_t h=1469598103934665603ull;char buffer[65536];while(f){f.read(buffer,sizeof buffer);for(std::streamsize i=0;i<f.gcount();i++)h=(h^uint8_t(buffer[i]))*1099511628211ull;}auto to=assets/(std::to_string(h)+from.extension().string());std::filesystem::create_directories(assets);if(std::filesystem::weakly_canonical(from)!=std::filesystem::weakly_canonical(to)&&!std::filesystem::exists(to))std::filesystem::copy_file(from,to);return bundled[name]=std::filesystem::relative(to,output.parent_path()).generic_string();};
+ validate();auto scene=json();auto output=std::filesystem::absolute(file);auto assets=output.parent_path()/utf8_path(path_utf8(output.stem())+".assets");
+ std::map<std::string,std::string>bundled;auto bundle=[&](const std::string &name){if(name.empty())return name;if(bundled.contains(name))return bundled.at(name);const auto from=utf8_path(name);if(!std::filesystem::is_regular_file(from))throw std::runtime_error("Missing project resource: "+name);std::ifstream f(from,std::ios::binary);uint64_t h=1469598103934665603ull;char buffer[65536];while(f){f.read(buffer,sizeof buffer);for(std::streamsize i=0;i<f.gcount();i++)h=(h^uint8_t(buffer[i]))*1099511628211ull;}auto to=assets/utf8_path(std::to_string(h)+path_utf8(from.extension()));std::filesystem::create_directories(assets);if(std::filesystem::weakly_canonical(from)!=std::filesystem::weakly_canonical(to)&&!std::filesystem::exists(to))std::filesystem::copy_file(from,to);return bundled[name]=path_utf8(std::filesystem::relative(to,output.parent_path()));};
  for(auto &m:scene["materials"])for(auto key:{"albedo","normal","orm","emissiveMap"})m[key]=bundle(m[key]);
  for(auto &[key,value]:scene["meshLibrary"].items())value=bundle(value);
  if(scene["environment"].contains("image"))scene["environment"]["image"]=bundle(scene["environment"]["image"]);
@@ -130,7 +131,7 @@ void Document::save(const std::filesystem::path &file){
 Document Document::load(const std::filesystem::path &file){
  if(std::filesystem::file_size(file)>512*1024*1024)throw std::runtime_error("Project manifest exceeds 512 MiB");std::ifstream f(file);Json root;f>>root;Json j=root.value("format","")=="jsd-engine-project"?root.at("scene"):root;
  if(root.value("format","")=="jsd-engine-project"&&root.at("version")!=1)throw std::runtime_error("Unsupported engine project version");auto directory=std::filesystem::absolute(file).parent_path();
- auto resolve=[&](Json &value){std::filesystem::path p=value.get<std::string>();if(!p.empty()&&p.is_relative())value=(directory/p).lexically_normal().string();};for(auto&m:j.at("materials"))for(auto key:{"albedo","normal","orm","emissiveMap"})resolve(m[key]);
+ auto resolve=[&](Json &value){const auto p=utf8_path(value.get<std::string>());if(!p.empty())value=path_utf8((p.is_relative()?directory/p:p).lexically_normal());};for(auto&m:j.at("materials"))for(auto key:{"albedo","normal","orm","emissiveMap"})resolve(m[key]);
  if(j.contains("meshLibrary"))for(auto &[key,value]:j["meshLibrary"].items())resolve(value);
  if(j.contains("environment")&&j["environment"].contains("image"))resolve(j["environment"]["image"]);
  std::function<void(Json&)>resources=[&](Json&j){if(j.is_object())for(auto &[key,value]:j.items()){if(key=="file"&&value.is_string())resolve(value);else resources(value);}else if(j.is_array())for(auto&v:j)resources(v);};for(auto&o:j["objects"]){if(o.contains("components"))resources(o["components"]);if(o["motion"].contains("clipFile")&&!o["motion"]["clipFile"].get<std::string>().empty())resolve(o["motion"]["clipFile"]);}if(j.contains("project"))resources(j["project"]);
@@ -150,6 +151,52 @@ void History::cancel(){before.clear();label.clear();}
 bool History::undo(Document &d){if(undoStack.empty())return false;auto path=d.path;redoStack.push_back(d.json().dump());auto next=Document::fromJson(Json::parse(undoStack.back()));undoStack.pop_back();next.path=path;next.revision=d.revision+1;d=std::move(next);cancel();return true;}
 bool History::redo(Document &d){if(redoStack.empty())return false;auto path=d.path;undoStack.push_back(d.json().dump());auto next=Document::fromJson(Json::parse(redoStack.back()));redoStack.pop_back();next.path=path;next.revision=d.revision+1;d=std::move(next);cancel();return true;}
 void History::clear(){undoStack.clear();redoStack.clear();cancel();}
-std::optional<Pick> pick(const Document &d,const std::map<Id,Mat4> &world,Ray ray){Pick result;for(auto &o:d.objects){if(!o.visible||o.locked||o.kind!=Kind::Mesh)continue;auto inv=rf::inverse(world.at(o.id));V3 origin=rf::transformPoint(inv,ray.origin),direction=rf::transformVector(inv,ray.direction);const auto &base=geometry(o);if(base.vertices.empty())continue;auto[lo,hi]=bounds(base);float near=0,far=result.distance;for(int axis=0;axis<3;axis++){float org=axis==0?origin.x:axis==1?origin.y:origin.z,dir=axis==0?direction.x:axis==1?direction.y:direction.z,l=axis==0?lo.x:axis==1?lo.y:lo.z,h=axis==0?hi.x:axis==1?hi.y:hi.z;if(o.mirrorAxis==axis){h=std::max(std::abs(l),std::abs(h));l=-h;}if(std::abs(dir)<1e-9f){if(org<l||org>h)far=-1;}else{float a=(l-org)/dir,b=(h-org)/dir;if(a>b)std::swap(a,b);near=std::max(near,a);far=std::min(far,b);}}if(far<near)continue;std::optional<Mesh>modified;if(o.mirrorAxis>=0||o.subdivision)modified=evaluated(o);const Mesh&mesh=modified?*modified:base;for(unsigned fi=0;fi<mesh.faces.size();fi++)for(auto tri:triangulate(mesh,mesh.faces[fi])){auto a=mesh.vertices[tri[0]].position,b=mesh.vertices[tri[1]].position,c=mesh.vertices[tri[2]].position;V3 e1=b-a,e2=c-a,h=rf::cross(direction,e2);float det=rf::dot(e1,h);if(std::abs(det)<1e-8)continue;float u=rf::dot(origin-a,h)/det;if(u<0||u>1)continue;V3 q=rf::cross(origin-a,e1);float v=rf::dot(direction,q)/det;if(v<0||u+v>1)continue;float t=rf::dot(e2,q)/det;if(t>0&&t<result.distance)result={o.id,fi,t,ray.origin+ray.direction*t};}}
- return result.object?std::optional<Pick>(result):std::nullopt;}
+std::optional<Pick> pick(const Document& doc,const std::map<Id,Mat4>& world,Ray ray,float time){
+ Pick result;
+ for(const auto& object:doc.objects){
+  if(object.locked||object.kind!=Kind::Mesh||!active(doc,object,time))continue;
+  const auto& base=geometry(object);
+  if(base.vertices.empty())continue;
+  const auto inverse=rf::inverse(world.at(object.id));
+  const V3 origin=rf::transformPoint(inverse,ray.origin),direction=rf::transformVector(inverse,ray.direction);
+  const auto [low,high]=bounds(base);
+  const std::array org{origin.x,origin.y,origin.z},dir{direction.x,direction.y,direction.z},
+      lo{low.x,low.y,low.z},hi{high.x,high.y,high.z};
+  float near=0,far=result.distance;
+  for(int axis=0;axis<3;++axis){
+   float a=lo[axis],b=hi[axis];
+   if(object.mirrorAxis==axis){b=std::max(std::abs(a),std::abs(b));a=-b;}
+   if(std::abs(dir[axis])<1e-9f){
+    if(org[axis]<a||org[axis]>b)far=-1;
+   }else{
+    a=(a-org[axis])/dir[axis];b=(b-org[axis])/dir[axis];
+    if(a>b)std::swap(a,b);
+    near=std::max(near,a);far=std::min(far,b);
+   }
+  }
+  if(far<near)continue;
+  std::optional<Mesh> modified;
+  if(object.mirrorAxis>=0||object.subdivision)modified=evaluated(object);
+  const auto& mesh=modified?*modified:base;
+  for(unsigned fi=0;fi<mesh.faces.size();++fi){
+   const auto& face=mesh.faces[fi];
+   const auto intersect=[&](std::span<const unsigned> triangle){
+    const V3 a=mesh.vertices[triangle[0]].position,b=mesh.vertices[triangle[1]].position,c=mesh.vertices[triangle[2]].position;
+    const V3 e1=b-a,e2=c-a,h=rf::cross(direction,e2);
+    const float det=rf::dot(e1,h);
+    if(std::abs(det)<1e-8f)return;
+    const float u=rf::dot(origin-a,h)/det;
+    if(u<0.f||u>1.f)return;
+    const V3 q=rf::cross(origin-a,e1);
+    const float v=rf::dot(direction,q)/det;
+    if(v<0.f||u+v>1.f)return;
+    const float t=rf::dot(e2,q)/det;
+    if(t>0.f&&t<result.distance)result={object.id,fi,t,ray.origin+ray.direction*t};
+   };
+   if(face.vertices.size()==3)intersect(face.vertices);
+   else for(const auto& triangle:triangulate(mesh,face))intersect(triangle);
+  }
+ }
+ return result.object?std::optional<Pick>(result):std::nullopt;
+}
 }

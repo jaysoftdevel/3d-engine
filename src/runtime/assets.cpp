@@ -10,6 +10,8 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <stdexcept>
 namespace jsd {
 namespace {
 std::vector<unsigned char> read(const std::filesystem::path &p) {
@@ -93,6 +95,34 @@ std::vector<Mat4> worldMatrices(const SceneAsset &a, std::vector<Mat4> local) {
         visit(i);
     return local;
 }
+std::vector<gfx::Material> uploadMaterials(gfx::Renderer &renderer, const SceneAsset &asset,
+                                           std::vector<gfx::TextureId> &textures) {
+    std::map<std::pair<int, bool>, gfx::TextureId> uploaded;
+    const auto texture = [&](int index, bool srgb) {
+        if (index < 0)
+            return gfx::TextureId{};
+        const auto key = std::pair{index, srgb};
+        if (const auto it = uploaded.find(key); it != uploaded.end())
+            return it->second;
+        const auto &image = asset.images.at(index);
+        const auto id = renderer.createTexture(image.width, image.height, image.rgba, srgb);
+        textures.push_back(id);
+        uploaded.emplace(key, id);
+        return id;
+    };
+    std::vector<gfx::Material> materials;
+    materials.reserve(asset.materials.size());
+    textures.reserve(asset.images.size() * 2);
+    for (const auto &source : asset.materials) {
+        auto material = source.material;
+        material.albedoTexture = texture(source.albedo, true);
+        material.normalTexture = texture(source.normal, false);
+        material.ormTexture = texture(source.orm, false);
+        material.emissiveTexture = texture(source.emissive, true);
+        materials.push_back(material);
+    }
+    return materials;
+}
 } // namespace
 Image loadImage(const std::filesystem::path &p) {
     return decode(read(p));
@@ -115,6 +145,10 @@ HdrImage loadHdr(const std::filesystem::path &p) {
     return result;
 }
 SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::path &allowedRoot) {
+    return loadGltf(path, allowedRoot, MeshStorage::Expanded);
+}
+SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::path &allowedRoot,
+                    MeshStorage storage) {
     auto root = allowedRoot.empty() ? std::filesystem::absolute(path).parent_path()
                                     : std::filesystem::absolute(allowedRoot);
     auto full = safePath(std::filesystem::absolute(path), root);
@@ -179,6 +213,8 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
     for (size_t i = 0; i < raw->materials_count; i++) {
         auto &m = raw->materials[i];
         AssetMaterial material;
+        if (m.name)
+            material.name = m.name;
         auto &p = m.pbr_metallic_roughness;
         material.material.albedo = {p.base_color_factor[0], p.base_color_factor[1], p.base_color_factor[2],
                                     p.base_color_factor[3]};
@@ -200,6 +236,16 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
                                       : m.alpha_mode == cgltf_alpha_mode_mask ? gfx::AlphaMode::Mask
                                                                               : gfx::AlphaMode::Opaque;
         material.material.doubleSided = m.double_sided;
+        // The renderer models thin dielectric transmission as a blended pane.
+        // Textured transmission keeps the material's authored alpha fallback.
+        if (m.has_transmission && m.transmission.transmission_factor > 0 &&
+            !m.transmission.transmission_texture.texture) {
+            material.material.alphaMode = gfx::AlphaMode::Blend;
+            material.material.albedo.a *= 1.f - m.transmission.transmission_factor;
+            material.material.glassIOR = m.has_ior ? m.ior.ior : 1.5f;
+            material.material.glassThickness = m.has_volume ? m.volume.thickness_factor : .004f;
+            material.material.castShadow = false;
+        }
         material.albedo = imageIndex(p.base_color_texture);
         material.normal = imageIndex(m.normal_texture);
         material.orm = imageIndex(p.metallic_roughness_texture);
@@ -236,9 +282,22 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
                 throw std::runtime_error("invalid triangle budget");
             MeshAsset mesh;
             mesh.material = p.material ? int(p.material - raw->materials) : -1;
-            mesh.vertices.reserve(count);
-            for (size_t i = 0; i < count; i++) {
-                size_t index = p.indices ? cgltf_accessor_read_index(p.indices, i) : i;
+            const bool indexed = storage == MeshStorage::Indexed && p.indices && normal;
+            const size_t vertexCount = indexed ? position->count : count;
+            if (indexed && vertexCount > 1000000)
+                throw std::runtime_error("invalid indexed vertex budget");
+            mesh.vertices.reserve(vertexCount);
+            if (indexed) {
+                mesh.indices.reserve(count);
+                for (size_t i = 0; i < count; ++i) {
+                    const auto index = cgltf_accessor_read_index(p.indices, i);
+                    if (index >= vertexCount)
+                        throw std::runtime_error("mesh index outside position accessor");
+                    mesh.indices.push_back(static_cast<unsigned>(index));
+                }
+            }
+            for (size_t i = 0; i < vertexCount; i++) {
+                size_t index = p.indices && !indexed ? cgltf_accessor_read_index(p.indices, i) : i;
                 float v[4] = {0, 0, 0, 1};
                 if (!cgltf_accessor_read_float(position, index, v, 3))
                     throw std::runtime_error("invalid position accessor");
@@ -285,6 +344,8 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
     for (size_t i = 0; i < raw->nodes_count; i++) {
         auto &n = raw->nodes[i];
         AssetNode node;
+        if (n.name)
+            node.name = n.name;
         node.parent = n.parent ? int(n.parent - raw->nodes) : -1;
         node.skin = n.skin ? int(n.skin - raw->skins) : -1;
         node.translation = {n.translation[0], n.translation[1], n.translation[2]};
@@ -431,28 +492,25 @@ std::vector<gfx::Vertex> skinMesh(const MeshAsset &m, std::span<const Mat4> pale
 }
 GpuScene::GpuScene(gfx::Renderer &r, SceneAsset a) : asset(std::move(a)), renderer(&r) {
     try {
-        std::map<std::pair<int, bool>, gfx::TextureId> uploaded;
-        auto tex = [&](int index, bool srgb) {
-            if (index < 0)
-                return gfx::TextureId{};
-            auto key = std::pair{index, srgb};
-            auto it = uploaded.find(key);
-            if (it != uploaded.end())
-                return it->second;
-            auto &image = asset.images.at(index);
-            auto id = r.createTexture(image.width, image.height, image.rgba, srgb);
-            textures.push_back(id);
-            uploaded[key] = id;
-            return id;
-        };
-        for (auto &m : asset.materials) {
-            auto value = m.material;
-            value.albedoTexture = tex(m.albedo, true);
-            value.normalTexture = tex(m.normal, false);
-            value.ormTexture = tex(m.orm, false);
-            value.emissiveTexture = tex(m.emissive, true);
-            materials.push_back(value);
+        // Animated meshes use the dynamic triangle-stream update path.
+        for (auto &mesh : asset.meshes) {
+            if (mesh.indices.empty())
+                continue;
+            std::vector<gfx::Vertex> vertices;
+            std::vector<SkinWeight> weights;
+            vertices.reserve(mesh.indices.size());
+            if (!mesh.weights.empty())
+                weights.reserve(mesh.indices.size());
+            for (const auto index : mesh.indices) {
+                vertices.push_back(mesh.vertices.at(index));
+                if (!mesh.weights.empty())
+                    weights.push_back(mesh.weights.at(index));
+            }
+            mesh.vertices = std::move(vertices);
+            mesh.weights = std::move(weights);
+            mesh.indices.clear();
         }
+        materials = uploadMaterials(r, asset, textures);
         for (size_t node = 0; node < asset.nodes.size(); node++)
             for (auto mesh : asset.nodes[node].meshes) {
                 auto id = r.createMesh(asset.meshes.at(mesh).vertices);
@@ -494,5 +552,55 @@ void GpuScene::draw(float seconds, int animation, const Mat4 &root, uint64_t idB
         draw.modelMatrix = root * pose[record.node];
         renderer->submit(draw);
     }
+}
+GpuRigidModel::GpuRigidModel(gfx::Renderer &r, const std::filesystem::path &path,
+                             const std::filesystem::path &allowedRoot)
+    : GpuRigidModel(r,path,allowedRoot,{}) {}
+GpuRigidModel::GpuRigidModel(gfx::Renderer &r,const std::filesystem::path &path,
+                             const std::filesystem::path &allowedRoot,std::string_view deferredNodePrefix)
+    : renderer(r) {
+    auto asset = loadGltf(path, allowedRoot, MeshStorage::Indexed);
+    if (!asset.skins.empty() || !asset.animations.empty())
+        throw std::invalid_argument("Rigid glTF models require unskinned, unanimated nodes");
+    const auto pose = sampleAnimation(asset, -1, 0.f);
+    meshes.resize(asset.meshes.size());
+    std::vector<bool> deferred(asset.meshes.size(),!deferredNodePrefix.empty());
+    for (const auto& node:asset.nodes)
+        if (!node.name.starts_with(deferredNodePrefix))
+            for (const auto meshIndex:node.meshes) deferred.at(meshIndex)=false;
+    try {
+        const auto materials = uploadMaterials(renderer, asset, textures);
+        for (size_t i = 0; i < asset.nodes.size(); ++i) {
+            for (const auto meshIndex : asset.nodes[i].meshes) {
+                auto &source = asset.meshes.at(meshIndex);
+                auto &mesh = meshes.at(meshIndex);
+                if (!mesh.value) {
+                    if (deferred.at(meshIndex))
+                        mesh = source.indices.empty() ? renderer.stageMesh(std::move(source.vertices))
+                            : renderer.stageIndexedMesh(std::move(source.vertices),std::move(source.indices));
+                    else
+                        mesh = source.indices.empty() ? renderer.createMesh(source.vertices)
+                            : renderer.createIndexedMesh(source.vertices,source.indices);
+                }
+                const auto material = source.material;
+                parts_.push_back({asset.nodes[i].name,
+                                  material < 0 ? std::string{} : asset.materials.at(material).name,
+                                  mesh, material < 0 ? gfx::Material{} : materials.at(material), pose[i]});
+            }
+        }
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+void GpuRigidModel::release() {
+    for (auto mesh : meshes)
+        if (mesh.value)
+            renderer.destroyMesh(mesh);
+    for (auto texture : textures)
+        renderer.destroyTexture(texture);
+}
+GpuRigidModel::~GpuRigidModel() {
+    release();
 }
 } // namespace jsd

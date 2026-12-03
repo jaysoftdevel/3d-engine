@@ -1,10 +1,18 @@
-# JSD Game Engine 0.5.58
+# JSD Game Engine 0.5.70
 
-An independent native C++20 engine for Linux and Windows. The lunar-colony SDK edition contains the full native engine, bundled dependencies and optional source-level regression tests. No standalone scene, demo, or player is built or installed.
+An independent native C++20 engine for Linux and Windows. The source SDK contains the engine, bundled dependencies and optional regression tests.
+
+Rigid glTF models can defer a named detail level through the optional node prefix passed to `GpuRigidModel`. `Renderer::stageIndexedMesh` retains the shared vertex and triangle buffers and uploads both under the mesh streaming budget. Request the detail meshes before drawing, and submit a complete resident detail level while they upload. Primitives shared with resident nodes stay resident from model load.
+
+When the staged geometry cache approaches its memory limit, pending uploads can replace the least recently requested or drawn meshes. Meshes requested or submitted for the current frame stay resident. The cache retains CPU geometry for future requests.
 
 **No compiled executables, libraries, object files, Gradle wrapper JARs or build caches are distributed.** All engine, SDL2 and Jolt code is built locally; cgltf/stb/SMAA source is compiled as part of the engine. Images, meshes and audio are runtime input data.
 
 Windows builds stage the source-built SDL DLL beside the engine DLL and tests for the selected configuration. Incremental builds also restore a missing runtime DLL. The Windows OpenGL loader checks invalid function addresses before trying the driver DLL's exported functions.
+
+Version 0.5.62 keeps compilation output to target progress and diagnostics. The per-configuration build log and summary remain available on Linux and Windows.
+
+Version 0.5.59 converts authored render triangles to indexed, editable project meshes while retaining normals, UVs and vertex colors. Dense project meshes avoid temporary triangulation allocations in viewport uploads and ray picking. Picking follows assembly visibility and its animated state.
 
 Version 0.5.58 fixes indexed and meshlet instance placement when a pass combines CPU fallback geometry with compute-driven draws. Both paths use the same instance indices in shadow, depth, and color rendering.
 
@@ -160,7 +168,7 @@ Validated on Linux x86-64, GCC14.2, CMake3.31.6 and Mesa EGL/OpenGL3.3/4.5. Desk
 
 Original code/assets use LICENSE.txt; dependencies retain their own licenses. SDL2 source provenance and its omitted precompiled Android helper are recorded in third_party/SDL2/SOURCE.json. See [engine third-party notices](docs/THIRD_PARTY.md). The package audit rejects compiled-code signatures and library/object suffixes before release.
 
-Graphics controls now include Minimal, Low, Medium, High and Max presets in the graphics lab and project player. Press `C` in the project player for the 30% transparent panel; depth of field uses autofocus when enabled. See [presets and autofocus](docs/GRAPHICS_PRESETS.md) and [processing measurements](docs/PROCESSING_VALIDATION.json).
+The renderer exposes Minimal, Low, Medium, High and Max presets and supports autofocus for depth of field. See [presets and autofocus](docs/GRAPHICS_PRESETS.md).
 
 Rover wheel direction, circumference-based rotation and ground contact are corrected in the [rover physics update](docs/ROVER_PHYSICS.md).
 

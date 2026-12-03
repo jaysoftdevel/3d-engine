@@ -575,10 +575,13 @@ struct Renderer::Impl {
     void destroy(GpuMesh &);
     void destroy(Tile &);
     GpuMesh upload(std::span<const Vertex>);
+    GpuMesh upload(std::span<const Vertex>, std::span<const unsigned>);
     void describeVertexArray(unsigned vbo);
     void upload(GpuTexture &);
     struct StreamMesh {
         std::vector<Vertex> vertices;
+        std::vector<unsigned> indices;
+        std::size_t bytes() const { return vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned); }
         unsigned requestedFrame=0;
         float distance=0;
         bool requested=false;
@@ -693,6 +696,7 @@ struct Renderer::Impl {
     void streamTerrain();
     void drawTerrain(bool shadow, bool depthOnly = false);
     void projectionTerms(unsigned program, bool xy = true);
+    void uploadLensFlares(unsigned program);
     bool depthPrepassed = false, countDraws = true, customMaterialShader = false;
     void pipeline();
     void drawUi();

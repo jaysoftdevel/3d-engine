@@ -1,5 +1,7 @@
 #include "jsd/project.hpp"
+#include <bit>
 #include <map>
+#include <unordered_map>
 #include <tuple>
 namespace jsd::project {
 namespace {
@@ -7,7 +9,25 @@ V3 faceNormal(const Mesh &m,const Face &f){V3 n{};for(size_t i=0;i<f.vertices.si
 Vertex midpoint(const Vertex&a,const Vertex&b){return {(a.position+b.position)*.5f,{(a.uv.x+b.uv.x)*.5f,(a.uv.y+b.uv.y)*.5f},{(a.color.r+b.color.r)*.5f,(a.color.g+b.color.g)*.5f,(a.color.b+b.color.b)*.5f,(a.color.a+b.color.a)*.5f}};}
 std::set<unsigned> selection(const Mesh&m,std::span<const unsigned> faces){std::set<unsigned>s(faces.begin(),faces.end());for(auto i:s)if(i>=m.faces.size())throw std::runtime_error("Stale face selection");return s;}
 }
-void validate(const Mesh &m){if(m.vertices.size()>1000000||m.faces.size()>1000000)throw std::runtime_error("Mesh complexity limit exceeded");for(auto &v:m.vertices)for(float f:{v.position.x,v.position.y,v.position.z,v.normal.x,v.normal.y,v.normal.z,v.uv.x,v.uv.y,v.color.r,v.color.g,v.color.b,v.color.a})if(!std::isfinite(f))throw std::runtime_error("Mesh contains nonfinite coordinates");for(auto &f:m.faces){if(f.vertices.size()<3||f.vertices.size()>4096)throw std::runtime_error("Invalid polygon size");std::set<unsigned>unique;for(auto i:f.vertices){if(i>=m.vertices.size()||!unique.insert(i).second)throw std::runtime_error("Invalid polygon vertex index");}if(f.vertices.size()>3)(void)triangulate(m,f);}}
+void validate(const Mesh& mesh) {
+ if(mesh.vertices.size()>1000000||mesh.faces.size()>1000000)throw std::runtime_error("Mesh complexity limit exceeded");
+ for(const auto& v:mesh.vertices)
+  for(float f:{v.position.x,v.position.y,v.position.z,v.normal.x,v.normal.y,v.normal.z,v.uv.x,v.uv.y,
+      v.color.r,v.color.g,v.color.b,v.color.a})
+   if(!std::isfinite(f))throw std::runtime_error("Mesh contains nonfinite coordinates");
+ for(const auto& face:mesh.faces){
+  const auto& v=face.vertices;
+  if(v.size()<3||v.size()>4096)throw std::runtime_error("Invalid polygon size");
+  if(std::any_of(v.begin(),v.end(),[&](unsigned i){return i>=mesh.vertices.size();}))
+   throw std::runtime_error("Invalid polygon vertex index");
+  if(v.size()==3){
+   if(v[0]==v[1]||v[0]==v[2]||v[1]==v[2])throw std::runtime_error("Invalid polygon vertex index");
+  }else{
+   if(std::set<unsigned>(v.begin(),v.end()).size()!=v.size())throw std::runtime_error("Invalid polygon vertex index");
+   (void)triangulate(mesh,face);
+  }
+ }
+}
 std::pair<V3,V3> bounds(const Mesh &m){if(m.vertices.empty())return {{-.5f,-.5f,-.5f},{.5f,.5f,.5f}};V3 lo=m.vertices[0].position,hi=lo;for(auto &v:m.vertices){lo={std::min(lo.x,v.position.x),std::min(lo.y,v.position.y),std::min(lo.z,v.position.z)};hi={std::max(hi.x,v.position.x),std::max(hi.y,v.position.y),std::max(hi.z,v.position.z)};}return {lo,hi};}
 std::vector<std::array<unsigned,3>> triangulate(const Mesh&m,const Face&f){
  if(f.vertices.size()==3)return {{f.vertices[0],f.vertices[1],f.vertices[2]}};
@@ -21,11 +41,85 @@ std::vector<std::array<unsigned,3>> triangulate(const Mesh&m,const Face&f){
  }
  out.push_back({indices[0],indices[1],indices[2]});return out;
 }
+Mesh fromRenderTriangles(std::span<const gfx::Vertex> input,unsigned material) {
+ if(input.size()%3)throw std::invalid_argument("Render mesh must contain complete triangles");
+ using Key=std::array<uint32_t,12>;
+ const auto hash=[](const Key& key) {
+  size_t result=2166136261u;
+  for(uint32_t word:key)result=(result^word)*16777619u;
+  return result;
+ };
+ std::unordered_map<Key,unsigned,decltype(hash)> indices(0,hash);
+ Mesh mesh;
+ mesh.smooth=true;
+ mesh.faces.reserve(input.size()/3);
+ for(size_t i=0;i<input.size();i+=3) {
+  const V3 area=rf::cross(input[i+1].p-input[i].p,input[i+2].p-input[i].p);
+  if(rf::dot(area,area)==0.f)continue;
+  Face face;
+  face.material=material;
+  for(const auto& v:input.subspan(i,3)) {
+   const std::array values{v.p.x,v.p.y,v.p.z,v.u,v.v,v.c.r,v.c.g,v.c.b,v.c.a,v.n.x,v.n.y,v.n.z};
+   Key key{};
+   for(size_t k=0;k<key.size();++k)key[k]=values[k]==0.f?0u:std::bit_cast<uint32_t>(values[k]);
+   const auto [it,inserted]=indices.try_emplace(key,unsigned(mesh.vertices.size()));
+   if(inserted)mesh.vertices.push_back({v.p,{v.u,v.v},v.c,v.n});
+   face.vertices.push_back(it->second);
+  }
+  mesh.faces.push_back(std::move(face));
+ }
+ return mesh;
+}
 std::map<unsigned,std::vector<gfx::Vertex>> triangles(const Mesh&m){
- std::vector<V3>normals(m.vertices.size());if(m.smooth)for(auto &f:m.faces){auto n=faceNormal(m,f);for(auto i:f.vertices)normals[i]+=n;}
- std::map<unsigned,std::vector<gfx::Vertex>>out;for(auto &f:m.faces){V3 n=faceNormal(m,f);if(rf::length(n)<.1f)continue;for(auto tri:triangulate(m,f))for(auto i:tri){auto &v=m.vertices[i];out[f.material].push_back({v.position,m.smooth?(rf::length(v.normal)>.1f?rf::normalized(v.normal):rf::normalized(normals[i])):n,v.color,v.uv.x,v.uv.y});}}
+ std::vector<V3> smoothNormals;
+ if(m.smooth&&std::any_of(m.vertices.begin(),m.vertices.end(),[](const Vertex& v){return rf::dot(v.normal,v.normal)<=.01f;})){
+  smoothNormals.resize(m.vertices.size());
+  for(const auto& face:m.faces){
+   const auto n=faceNormal(m,face);
+   for(auto i:face.vertices)smoothNormals[i]+=n;
+  }
+ }
+ std::map<unsigned,std::vector<gfx::Vertex>> out;
+ for(const auto& face:m.faces){
+  const auto n=faceNormal(m,face);
+  if(rf::dot(n,n)<.01f)continue;
+  auto& vertices=out[face.material];
+  const auto append=[&](std::span<const unsigned> triangle){
+   for(auto i:triangle){
+    const auto& v=m.vertices[i];
+    V3 normal=n;
+    if(m.smooth){
+     if(rf::dot(v.normal,v.normal)>.01f)normal=rf::normalized(v.normal);
+     else if(!smoothNormals.empty())normal=rf::normalized(smoothNormals[i]);
+    }
+    vertices.push_back({v.position,normal,v.color,v.uv.x,v.uv.y});
+   }
+  };
+  if(face.vertices.size()==3)append(face.vertices);
+  else for(const auto& tri:triangulate(m,face))append(tri);
+ }
  return out;
 }
+std::optional<AuthoredTriangles> authoredTriangles(const Mesh& mesh) {
+    if (!mesh.smooth || mesh.faces.empty() || mesh.vertices.empty())return std::nullopt;
+    AuthoredTriangles result;
+    result.material=mesh.faces.front().material;
+    result.indices.reserve(mesh.faces.size()*3);
+    for (const auto& face:mesh.faces) {
+        if (face.material!=result.material || face.vertices.size()!=3)return std::nullopt;
+        for (auto index:face.vertices) {
+            if (index>=mesh.vertices.size())return std::nullopt;
+            result.indices.push_back(index);
+        }
+    }
+    result.vertices.reserve(mesh.vertices.size());
+    for (const auto& vertex:mesh.vertices) {
+        if (rf::dot(vertex.normal,vertex.normal)<=.01f)return std::nullopt;
+        result.vertices.push_back({vertex.position,rf::normalized(vertex.normal),vertex.color,vertex.uv.x,vertex.uv.y});
+    }
+    return result;
+}
+
 Mesh primitive(int type,unsigned detail){
  Mesh m;detail=std::clamp(detail,8u,96u);
  if(type==0){for(auto p:std::array<V3,8>{{{-.5,-.5,-.5},{.5,-.5,-.5},{.5,.5,-.5},{-.5,.5,-.5},{-.5,-.5,.5},{.5,-.5,.5},{.5,.5,.5},{-.5,.5,.5}}})m.vertices.push_back({p,{p.x+.5f,p.z+.5f}});

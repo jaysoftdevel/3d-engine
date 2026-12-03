@@ -49,7 +49,7 @@ class WindowsBuild(unittest.TestCase):
             with contextlib.ExitStack() as stack:
                 for item in common:stack.enter_context(item)
                 with contextlib.redirect_stdout(io.StringIO()):
-                    driver.run(root,'Release',2,False,True,check=True)
+                    driver.run(root,'Release',2,False,'build',check=True)
                 self.assertEqual(list(root.iterdir()),[])
                 commands=[]
                 def stage(command, log, env):
@@ -57,11 +57,11 @@ class WindowsBuild(unittest.TestCase):
                     if '--build' in command:raise subprocess.CalledProcessError(37,command)
                 with patch.object(build_report,'run_stage',side_effect=stage),contextlib.redirect_stdout(io.StringIO()):
                     with self.assertRaises(subprocess.CalledProcessError) as caught:
-                        driver.run(root,'Release',2,True,True)
+                        driver.run(root,'Release',2,True,'build')
                 self.assertEqual(caught.exception.returncode,37)
                 self.assertEqual(len(commands),2)
                 self.assertIn('-DJSD_GUARD_PYTHON:FILEPATH='+sys.executable,commands[0])
-                self.assertIn('--verbose',commands[1])
+                self.assertNotIn('--verbose',commands[1])
                 self.assertIn(str(root),commands[0])
                 self.assertFalse(any('--install' in c or '--test-dir' in c for c in commands))
                 self.assertTrue((root/'build/windows-vs2022/JSD_BUILD.json').is_file())

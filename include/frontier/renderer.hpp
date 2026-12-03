@@ -11,7 +11,7 @@
 #include <string_view>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.58";
+inline constexpr const char *Version = "0.5.70";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -252,6 +252,8 @@ struct Light {
     float contactShadowReach = 5.f;
     // Fraction of the light that contributes to volumetric fog.
     float fogScattering = 1.f;
+    // Camera flare gain for a visible, powered spot emitter. Zero disables it.
+    float lensFlare = 0.f;
 };
 // Helpers accept luminous flux in lumens; returned intensity is candela.
 Light pointLightLumens(V3 position,float lumens,float rangeMetres,Color color={});
@@ -314,6 +316,8 @@ struct ParticleSprite {
     ParticleStyle style = ParticleStyle::Dust;
 };
 struct Statistics {
+    // Beam-aligned sources submitted to the optical pass before depth rejection.
+    unsigned lensFlareSources = 0;
     unsigned lineSegments=0,linePreparationWorkers=1;
     std::size_t lineUploadBytes=0;
     unsigned drawCalls = 0, triangles = 0, visibleTerrainTiles = 0, residentTerrainTiles = 0;
@@ -401,11 +405,14 @@ class Renderer {
     SettingsReport setSettings(GraphicsSettings);
     const Statistics &statistics() const;
     MeshId createMesh(std::span<const Vertex> vertices);
+    // Retains source vertex sharing, split normals and material boundaries.
+    MeshId createIndexedMesh(std::span<const Vertex> vertices, std::span<const unsigned> triangles);
     // Register up to eight marks once per object after begin(). Reuse the returned handle across its panels.
     SurfaceDamageId surfaceDamage(std::span<const SurfaceMark>);
     // Staged meshes keep their handles when evicted. Request before submit and
     // draw a coarse mesh until the requested detail is resident.
     MeshId stageMesh(std::vector<Vertex> vertices);
+    MeshId stageIndexedMesh(std::vector<Vertex> vertices,std::vector<unsigned> triangles);
     bool requestMesh(MeshId mesh,float distanceMetres);
     void updateMesh(MeshId, std::span<const Vertex> vertices);
     void destroyMesh(MeshId);

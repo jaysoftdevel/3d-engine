@@ -5,6 +5,8 @@
 namespace rf::gfx {
 using namespace vl;
 void validateMesh(std::span<const Vertex>);
+void validateIndexedMesh(std::span<const Vertex>,std::span<const unsigned>);
+void observeIndexedMesh(SceneObserver&,MeshId,std::span<const Vertex>,std::span<const unsigned>);
 
 namespace {
 using RGB=std::array<int,3>;
@@ -94,7 +96,18 @@ MeshId Renderer::stageMesh(std::vector<Vertex> vertices) {
         throw std::invalid_argument("Divide staged meshes into batches of at most 3 MiB");
     const MeshId id{impl->nextMesh++};
     if (impl->observer) impl->observer->meshCreated(id,vertices);
-    impl->stagedMeshes.emplace(id.value,Impl::StreamMesh{std::move(vertices)});
+    impl->stagedMeshes.emplace(id.value,Impl::StreamMesh{std::move(vertices),{}});
+    return id;
+}
+
+MeshId Renderer::stageIndexedMesh(std::vector<Vertex> vertices,std::vector<unsigned> triangles) {
+    validateIndexedMesh(vertices,triangles);
+    Impl::StreamMesh source{std::move(vertices),std::move(triangles)};
+    if (source.bytes()>meshBudget)
+        throw std::invalid_argument("Divide staged indexed meshes into batches of at most 3 MiB");
+    const MeshId id{impl->nextMesh++};
+    if (impl->observer) observeIndexedMesh(*impl->observer,id,source.vertices,source.indices);
+    impl->stagedMeshes.emplace(id.value,std::move(source));
     return id;
 }
 
@@ -270,15 +283,17 @@ void Renderer::Impl::refreshStreamTexture(GpuTexture& t) {
 
 void Renderer::Impl::streamResources() {
     if (!stagedMeshes.empty()) {
+        const auto retireMesh=[&](auto gpu,const StreamMesh& source) {
+            destroy(gpu->second);
+            meshes.erase(gpu);
+            streamedMeshBytes-=source.bytes();
+        };
         // Eviction never removes a mesh requested or submitted in this frame.
         for (const auto& [id,source]:stagedMeshes) {
             const auto gpu=meshes.find(id);
             if (gpu==meshes.end()) continue;
-            if (frameIndex-source.requestedFrame>retainFrames) {
-                destroy(gpu->second);
-                meshes.erase(gpu);
-                streamedMeshBytes-=source.vertices.size()*sizeof(Vertex);
-            } else ++stats.streamedMeshes;
+            if (frameIndex-source.requestedFrame>retainFrames) retireMesh(gpu,source);
+            else ++stats.streamedMeshes;
         }
         std::erase_if(meshRequests,[&](unsigned id){return !stagedMeshes.contains(id) || meshes.contains(id);});
         std::sort(meshRequests.begin(),meshRequests.end(),[&](unsigned a,unsigned b) {
@@ -286,11 +301,41 @@ void Renderer::Impl::streamResources() {
             return da==db?a<b:da<db;
         });
         stats.pendingStreamedMeshes=static_cast<unsigned>(meshRequests.size());
+        std::vector<unsigned> inactive;
+        std::size_t inactiveBytes=0;
+        bool foundInactive=false;
         for (const auto id:meshRequests) {
-            const auto& source=stagedMeshes.at(id).vertices;
-            const auto bytes=source.size()*sizeof(Vertex);
-            if (streamedMeshBytes+bytes>meshLimit || (stats.meshUploadBytes && stats.meshUploadBytes+bytes>meshBudget)) break;
-            meshes.emplace(id,upload(source));
+            const auto& source=stagedMeshes.at(id);
+            const auto bytes=source.bytes();
+            if (stats.meshUploadBytes && stats.meshUploadBytes+bytes>meshBudget) break;
+            if (streamedMeshBytes+bytes>meshLimit) {
+                if (!foundInactive) {
+                    for (const auto& [cached,entry]:stagedMeshes)
+                        if (entry.requestedFrame!=frameIndex && meshes.contains(cached)) {
+                            inactive.push_back(cached);
+                            inactiveBytes+=entry.bytes();
+                        }
+                    std::sort(inactive.begin(),inactive.end(),[&](unsigned a,unsigned b) {
+                        const auto& x=stagedMeshes.at(a);
+                        const auto& y=stagedMeshes.at(b);
+                        const auto ageX=frameIndex-x.requestedFrame, ageY=frameIndex-y.requestedFrame;
+                        if (ageX!=ageY) return ageX<ageY;
+                        return x.distance==y.distance?a>b:x.distance<y.distance;
+                    });
+                    foundInactive=true;
+                }
+                // Retain the cache when the active set cannot fit the requested batch.
+                if (streamedMeshBytes+bytes>meshLimit+inactiveBytes) break;
+                while (streamedMeshBytes+bytes>meshLimit) {
+                    const auto victim=inactive.back();
+                    inactive.pop_back();
+                    const auto& entry=stagedMeshes.at(victim);
+                    inactiveBytes-=entry.bytes();
+                    retireMesh(meshes.find(victim),entry);
+                    --stats.streamedMeshes;
+                }
+            }
+            meshes.emplace(id,source.indices.empty()?upload(source.vertices):upload(source.vertices,source.indices));
             streamedMeshBytes+=bytes;
             stats.meshUploadBytes+=bytes;
             ++stats.streamedMeshes;

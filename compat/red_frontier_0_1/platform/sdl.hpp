@@ -1,2 +1,2 @@
 #pragma once
-#include <frontier/sdl.hpp>
+#include <frontier-compat/red_frontier_0_1/platform/sdl.hpp>

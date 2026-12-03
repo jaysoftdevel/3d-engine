@@ -496,12 +496,72 @@ void main() {
     }
     outputColor=vec4(mix(center,sum/total,smoothstep(.46,.94,radius)),1);
 })GLSL";
+// Read the depth footprint once per vertex of the fullscreen triangle.
+inline const char *tonemapVertex = R"GLSL(#version 330 core
+const int MaxFlares=6;
+uniform sampler2D depthMap;
+uniform int lensFlareCount;
+uniform vec4 flareSamples[MaxFlares];
+uniform vec2 pixel,flareJitter;
+uniform float flareAspect;
+out vec2 texcoord;
+flat out float flareVisibility[MaxFlares];
+void main(){
+    texcoord=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
+    gl_Position=vec4(texcoord*2.-1.,0.,1.);
+    for(int i=0;i<lensFlareCount;++i){
+        vec4 spot=flareSamples[i];
+        vec2 uv=spot.xy+flareJitter;
+        vec2 radius=max(pixel,vec2(spot.w/flareAspect,spot.w)*.44);
+        float visible=step(spot.z,textureLod(depthMap,uv,0.).r)*.40;
+        for(int j=0;j<4;++j){
+            vec2 tap=vec2(j==0?1.:j==1?-1.:0.,j==2?1.:j==3?-1.:0.);
+            visible+=step(spot.z,textureLod(depthMap,uv+tap*radius,0.).r)*.15;
+        }
+        flareVisibility[i]=visible;
+    }
+}
+)GLSL";
 inline const char *tonemapFragment = R"GLSL(#version 330 core
 in vec2 texcoord;out vec4 outputColor;uniform sampler2D source,depthMap,normalMap,bloomMap,exposureMap,luminanceMap;uniform vec2 pixel;uniform float fusion,bloomStrength,exposureEV,contrast,saturation,temperature,vignette,localExposure;uniform int toneMapper,autoExposure;
+const int MaxFlares=6;
+uniform int lensFlareCount;
+uniform vec4 flareSamples[MaxFlares],flareColor[MaxFlares];
+uniform float flareAspect;
+flat in float flareVisibility[MaxFlares];
+vec3 lensArtifacts(vec2 image){
+    vec3 result=vec3(0.);
+    for(int i=0;i<lensFlareCount;++i){
+        float gain=flareColor[i].a*flareVisibility[i];
+        if(gain<=0.)continue;
+        vec4 spot=flareSamples[i];
+        vec2 scale=vec2(flareAspect,1.);
+        vec2 p=(image-spot.xy)*scale;
+        float size=.028+spot.w*.78;
+        float distance=length(p);
+        if(distance<size*5.2){
+            float d=distance/size;
+            float halo=exp(-d*d*1.75)*.76+exp(-d*d*.23)*.10;
+            float streak=exp(-abs(p.y)/(size*.085)-abs(p.x)/(size*1.1))*.29;
+            result+=(halo+streak)*gain*flareColor[i].rgb;
+        }
+        vec2 axis=spot.xy-vec2(.5);
+        float first=length((image-(.5-axis*.39))*scale);
+        float second=length((image-(.5-axis*.96))*scale);
+        float spread=smoothstep(.04,.18,length(axis));
+        if(first<size*1.7)
+            result+=vec3(.39,.66,1.)*gain*spread*.102*(1.-smoothstep(size*.27,size*1.7,first));
+        if(second<size*1.34)
+            result+=vec3(1.,.55,.29)*gain*spread*.12*exp(-abs(second/size-.61)*8.);
+    }
+    return result;
+}
 vec3 filmicCurve(vec3 x){const float A=.15,B=.50,C=.10,D=.20,E=.02,F=.30;return ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F))-E/F;}
 vec3 tonemap(vec3 x){if(toneMapper==3){const float whitePoint=11.2;return clamp(filmicCurve(x*2.)/filmicCurve(vec3(whitePoint)),0.,1.);}if(toneMapper==1)return x/(1.+x);if(toneMapper==2){float start=.76,desaturation=.15;float mn=min(x.r,min(x.g,x.b)),offset=mn<.08?mn-6.25*mn*mn:.04;x-=offset;float peak=max(x.r,max(x.g,x.b));if(peak<start)return x;float d=1.-start,newPeak=1.-d*d/(peak+d-start);x*=newPeak/peak;float g=1.-1./(desaturation*(peak-newPeak)+1.);return mix(x,vec3(newPeak),g);}return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);}
 void main(){vec3 color=texture(source,texcoord).rgb;if(fusion>0.){float d=texture(depthMap,texcoord).r;vec3 n=texture(normalMap,texcoord).xyz*2.-1.;vec3 sum=color;float weights=1.;for(int i=0;i<4;i++){vec2 uv=texcoord+vec2(i==0?1:i==1?-1:0,i==2?1:i==3?-1:0)*pixel;float delta=abs(texture(depthMap,uv).r-d);vec3 nn=texture(normalMap,uv).xyz*2.-1.;float w=clamp(1.-dot(n,nn),0.,1.)*exp(-delta*4000.)*fusion;sum+=texture(source,uv).rgb*w;weights+=w;}color=sum/weights;}
-if(bloomStrength>0.)color+=texture(bloomMap,texcoord).rgb*bloomStrength;float exposure=exp2(exposureEV)*(autoExposure!=0?texture(exposureMap,vec2(.5)).r:1.);if(localExposure>0.){
+if(bloomStrength>0.)color+=texture(bloomMap,texcoord).rgb*bloomStrength;
+if(lensFlareCount>0)color+=lensArtifacts(texcoord);
+float exposure=exp2(exposureEV)*(autoExposure!=0?texture(exposureMap,vec2(.5)).r:1.);if(localExposure>0.){
  vec2 globalMeter=textureLod(luminanceMap,vec2(.5),7.).rg;float globalLog=globalMeter.x/max(globalMeter.y,.00001),localLog=0.,weights=0.;
  float depth=texture(depthMap,texcoord).r,linearDepth=1./max(.00001,1.-depth);
  for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){

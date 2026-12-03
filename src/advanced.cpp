@@ -401,7 +401,7 @@ void Renderer::light(const Light &light) {
          {light.position.x, light.position.y, light.position.z, light.radius, light.intensity,
           light.direction.x, light.direction.y, light.direction.z, light.innerCone, light.outerCone,
           light.color.r, light.color.g, light.color.b, light.shadowStrength,
-          light.sourceSpan.x,light.sourceSpan.y,light.sourceSpan.z,light.contactShadowReach,light.fogScattering})
+          light.sourceSpan.x,light.sourceSpan.y,light.sourceSpan.z,light.contactShadowReach,light.fogScattering,light.lensFlare})
         if (!std::isfinite(f))
             throw std::invalid_argument("nonfinite light");
     if (light.radius <= 0 || light.intensity < 0 || !std::isfinite(light.sourceRadiusMetres) || light.sourceRadiusMetres <= 0 || light.innerCone < 0 ||
@@ -409,6 +409,7 @@ void Renderer::light(const Light &light) {
         (light.falloff != LightFalloff::Legacy && light.falloff != LightFalloff::InverseSquare) ||
         light.color.r < 0 || light.color.g < 0 || light.color.b < 0 || light.shadowStrength<0 || light.shadowStrength>1 ||
         length(light.sourceSpan)>light.radius || light.contactShadowReach<0.f || light.fogScattering<0.f || light.fogScattering>1.f ||
+        light.lensFlare<0.f || light.lensFlare>4.f ||
         (light.type == LightType::Spot && length(light.direction) < 1e-8f))
         throw std::invalid_argument("invalid local light");
     if(light.castShadow){

@@ -97,7 +97,7 @@ def preflight(root, project_id, expected, args, env):
     return meta, build, prefix, opts, None
 
 
-def run(root, project_id, expected, args, test=False):
+def run(root, project_id, expected, args, test=False, install=True):
     root = root.resolve()
     if args in (['--help'], ['-h']):
         print('Usage: ./build.sh [release|debug|clean] [CMake -DNAME=VALUE ...]\nBuild and SDK paths must belong to this project. See docs/VERSION_GUARDS.md.')
@@ -145,8 +145,8 @@ def run(root, project_id, expected, args, test=False):
         record_build(root, build, meta)
         with BuildReport(cmake, build, build_type, f"{name} v{meta['version']}", env) as report:
             report.run('Configure', command)
-            report.run('Build', [cmake, '--build', str(build), '--config', build_type, '--parallel', jobs, '--verbose'])
-            if project_id == 'jsd.engine':
+            report.run('Build', [cmake, '--build', str(build), '--config', build_type, '--parallel', jobs])
+            if project_id == 'jsd.engine' and install:
                 report.run('Install', [cmake, '--install', str(build), '--prefix', str(prefix),
                                        '--config', build_type, '--verbose'])
             if test:
@@ -162,11 +162,12 @@ if __name__ == '__main__':
     parser.add_argument('--project', required=True)
     parser.add_argument('--expected', required=True)
     parser.add_argument('--test', action='store_true')
+    parser.add_argument('--no-install', action='store_true')
     ns, rest = parser.parse_known_args()
     if rest[:1] == ['--']:
         rest = rest[1:]
     try:
-        run(ns.root, ns.project, ns.expected, rest, ns.test)
+        run(ns.root, ns.project, ns.expected, rest, ns.test, not ns.no_install)
     except (GuardError, OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
         print(f'JSD build stopped: {error}', file=sys.stderr)
         sys.exit(2)

@@ -12,6 +12,6 @@
 namespace jsd {
 using rf::Jobs;
 using rf::Platform;
-inline constexpr const char *Version = "0.5.58";
+inline constexpr const char *Version = "0.5.70";
 } // namespace jsd
 extern "C" const char *jsd_game_engine_version();

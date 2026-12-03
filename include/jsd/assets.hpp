@@ -19,11 +19,13 @@ struct SkinWeight {
 struct AssetMaterial {
     gfx::Material material;
     int albedo = -1, normal = -1, orm = -1, emissive = -1;
+    std::string name;
 };
 struct MeshAsset {
     std::vector<gfx::Vertex> vertices;
     std::vector<SkinWeight> weights;
     int material = -1;
+    std::vector<unsigned> indices;
 };
 struct AssetNode {
     int parent = -1, skin = -1;
@@ -32,6 +34,7 @@ struct AssetNode {
     Quat rotation{};
     Mat4 local = Mat4::identity();
     bool matrixTransform = false;
+    std::string name;
 };
 struct AssetSkin {
     std::vector<int> joints;
@@ -60,8 +63,39 @@ struct SceneAsset {
     std::vector<AnimationClip> animations;
 };
 SceneAsset loadGltf(const std::filesystem::path &, const std::filesystem::path &allowedRoot = {});
+enum class MeshStorage { Expanded, Indexed };
+SceneAsset loadGltf(const std::filesystem::path &, const std::filesystem::path &allowedRoot, MeshStorage);
 std::vector<Mat4> sampleAnimation(const SceneAsset &, int clip, float seconds, bool loop = true);
 std::vector<gfx::Vertex> skinMesh(const MeshAsset &, std::span<const Mat4> palette);
+
+struct RigidModelPart {
+    std::string nodeName, materialName;
+    gfx::MeshId mesh;
+    gfx::Material material;
+    Mat4 transform;
+};
+
+// Uploads a rigid glTF scene once. Callers may pose named parts and submit the
+// same GPU geometry for any number of instances. Keep the renderer alive.
+class GpuRigidModel {
+    gfx::Renderer &renderer;
+    std::vector<gfx::MeshId> meshes;
+    std::vector<gfx::TextureId> textures;
+    std::vector<RigidModelPart> parts_;
+    void release();
+
+  public:
+    GpuRigidModel(gfx::Renderer &, const std::filesystem::path &, const std::filesystem::path &allowedRoot = {});
+    // Defer primitives used exclusively by nodes with this prefix. Request these
+    // meshes before submission and keep a complete resident detail level available.
+    GpuRigidModel(gfx::Renderer &, const std::filesystem::path &, const std::filesystem::path &allowedRoot,
+                  std::string_view deferredNodePrefix);
+    ~GpuRigidModel();
+    GpuRigidModel(const GpuRigidModel &) = delete;
+    GpuRigidModel &operator=(const GpuRigidModel &) = delete;
+    std::span<const RigidModelPart> parts() const { return parts_; }
+};
+
 class GpuScene {
     SceneAsset asset;
     std::vector<gfx::MeshId> meshes;

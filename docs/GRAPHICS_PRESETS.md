@@ -1,15 +1,5 @@
 # Graphics presets and autofocus
 
-Press `C` in the project player to open the graphics panel. Its five buttons apply **Minimal, Low, Medium, High, Max** immediately. Individual edits remain available on both pages; the panel then identifies the configuration as Custom. The background remains 30% transparent and text remains opaque. Click the header to change pages.
-
-```bash
-./run-project.sh --project path/to/scene.jsdproject --quality high
-
-# Graphics lab uses the same five preset names:
-./run.sh --preset medium
-./run.sh --preset max --write-settings max-settings.ini
-```
-
 The engine retains `legacy`, `balanced`, and `ultra` preset aliases. Explicit INI values load after preset selection. Configuration version 1 remains supported.
 
 All presets use the native output resolution (`render_scale=1`) and textured models. No preset or runtime optimizer automatically reduces resolution, geometry, samples, effects or texture quality to chase a frame rate. Low tiers are explicit user choices.
@@ -44,7 +34,7 @@ focus_adaptation=6
 focus_distance=12
 ```
 
-`focus_distance` applies in manual mode (`auto_focus=0`). The graphics lab also accepts `--auto-focus 0|1`, `--focus-speed VALUE`, and `--focus METERS`; an explicit `--focus` selects manual mode.
+`focus_distance` applies in manual mode (`auto_focus=0`).
 
 ## Processing and worker control
 

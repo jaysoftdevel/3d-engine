@@ -1,5 +1,6 @@
 #include <tuple>
 #include "jsd/project.hpp"
+#include "project_nurbs.hpp"
 #include <fstream>
 #include <mutex>
 #include <cstring>
@@ -24,14 +25,81 @@ Json TerrainData::json()const{Json j={{"enabled",enabled},{"generator",generator
 TerrainData TerrainData::fromJson(const Json&j){TerrainData t;t.enabled=j.value("enabled",false);t.generator=j.value("generator","flat");t.resolution=j.value("resolution",129u);t.width=j.value("width",320.f);t.depth=j.value("depth",260.f);t.originX=j.value("originX",-160.f);t.originZ=j.value("originZ",-80.f);t.gain=j.value("gain",1.f);t.offset=j.value("offset",0.f);t.seed=j.value("seed",38004u);t.material=j.value("material",0u);t.heights=j.value("heights",std::vector<float>{});for(auto&c:j.value("colors",Json::array()))t.colors.push_back({c.at(0),c.at(1),c.at(2),c.at(3)});t.validate();return t;}
 void TerrainData::validate()const{if(resolution<17||resolution>1025||!std::isfinite(width+depth+originX+originZ+gain+offset)||width<=0||depth<=0||(!heights.empty()&&heights.size()!=size_t(resolution)*resolution)||(!colors.empty()&&colors.size()!=size_t(resolution)*resolution)||(generator!="flat"&&generator!="waves"))throw std::runtime_error("Invalid terrain grid");for(float h:heights)if(!std::isfinite(h)||std::abs(h)>10000)throw std::runtime_error("Invalid terrain height");for(auto c:colors)for(float f:{c.r,c.g,c.b,c.a})if(!std::isfinite(f)||f<0||f>4)throw std::runtime_error("Invalid terrain paint");}
 const Mesh& geometry(const Object&o){return o.sharedMesh?*o.sharedMesh:o.mesh;}
-void makeUnique(Object&o){if(o.sharedMesh){o.mesh=*o.sharedMesh;o.sharedMesh.reset();o.meshRef.clear();}if(o.materialOverride>=0){for(auto&f:o.mesh.faces)f.material=o.materialOverride;o.materialOverride=-1;}}
+void makeUnique(Object&o){if(o.sharedMesh){o.mesh=*o.sharedMesh;o.sharedMesh.reset();o.meshRef.clear();o.components.erase("nurbsSurface");}if(o.materialOverride>=0){for(auto&f:o.mesh.faces)f.material=o.materialOverride;o.materialOverride=-1;}}
 bool active(const Document&d,const Object&o,float time){if(!o.visible)return false;bool visible=true;if(o.components.contains("visibility")){for(auto&key:o.components["visibility"]){if(key.at(0).get<float>()>time)break;visible=key.at(1);}}if(!visible)return false;return !o.parent||active(d,*d.find(o.parent),time);}
 unsigned materialAt(const Object&o,unsigned mat,float time){unsigned result=o.materialOverride>=0?unsigned(o.materialOverride):mat;if(o.components.contains("materialKeys"))for(auto&k:o.components["materialKeys"]){if(k.at(0).get<float>()>time)break;result=k.at(1);}return result;}
 std::vector<gfx::Vertex> meshVertices(const Mesh&m){std::vector<gfx::Vertex>out;for(auto&[mat,v]:triangles(m))out.insert(out.end(),v.begin(),v.end());return out;}
 void writeMesh(const Mesh&m,const std::filesystem::path&path){validate(m);std::ofstream f(path,std::ios::binary);if(!f)throw std::runtime_error("Cannot write project mesh");uint32_t header[4]={0x4d44534a,1,uint32_t(m.vertices.size()),uint32_t(m.faces.size())};f.write((char*)header,sizeof header);for(auto&v:m.vertices)f.write((char*)&v,sizeof v);for(auto&face:m.faces){uint32_t n=face.vertices.size(),mat=face.material;f.write((char*)&n,4);f.write((char*)&mat,4);f.write((char*)face.vertices.data(),face.vertices.size()*4);}uint32_t smooth=m.smooth;f.write((char*)&smooth,4);if(!f)throw std::runtime_error("Project mesh write failed");}
 using FileAssetKey=std::tuple<std::filesystem::path,std::uintmax_t,std::filesystem::file_time_type>;
 FileAssetKey fileAssetKey(const std::filesystem::path& path){return {std::filesystem::weakly_canonical(path),std::filesystem::file_size(path),std::filesystem::last_write_time(path)};}
-std::shared_ptr<Mesh> readMesh(const std::filesystem::path&path){static std::mutex mutex;static std::map<FileAssetKey,std::weak_ptr<Mesh>>cache;auto key=fileAssetKey(path);std::lock_guard lock(mutex);if(auto p=cache[key].lock())return p;std::ifstream f(path,std::ios::binary);uint32_t h[4]{};f.read((char*)h,sizeof h);if(!f||h[0]!=0x4d44534a||h[1]!=1||h[2]>3000000||h[3]>1000000)throw std::runtime_error("Invalid project mesh header");auto m=std::make_shared<Mesh>();m->vertices.resize(h[2]);for(auto&v:m->vertices)f.read((char*)&v,sizeof v);for(unsigned i=0;i<h[3];i++){uint32_t n=0,mat=0;f.read((char*)&n,4);f.read((char*)&mat,4);if(n<3||n>4096)throw std::runtime_error("Invalid project polygon");Face face;face.material=mat;face.vertices.resize(n);f.read((char*)face.vertices.data(),n*4);m->faces.push_back(std::move(face));}uint32_t smooth=0;f.read((char*)&smooth,4);if(!f)throw std::runtime_error("Truncated project mesh");m->smooth=smooth;validate(*m);cache[key]=m;return m;}
+std::shared_ptr<Mesh> readMesh(const std::filesystem::path &path) {
+    static std::mutex mutex;
+    static std::map<FileAssetKey,std::weak_ptr<Mesh>> cache;
+    auto key = fileAssetKey(path);
+    std::lock_guard lock(mutex);
+    if (auto existing = cache[key].lock()) return existing;
+    std::ifstream input(path, std::ios::binary);
+    uint32_t magic{};
+    if (!input.read(reinterpret_cast<char *>(&magic), sizeof magic))
+        throw std::runtime_error("Invalid project geometry header");
+    std::shared_ptr<Mesh> mesh;
+    if (magic == nurbsMagic) {
+        mesh = readNurbsSurface(input);
+    } else {
+        uint32_t header[3]{};
+        input.read(reinterpret_cast<char *>(header), sizeof header);
+        if (!input || magic != 0x4d44534a || (header[0] != 1 && header[0] != 2) ||
+            header[1] > 3000000 || header[2] > 1000000)
+            throw std::runtime_error("Invalid project mesh header");
+        mesh = std::make_shared<Mesh>();
+        static_assert(sizeof(Vertex) == 12 * sizeof(float));
+        mesh->vertices.resize(header[1]);
+        if (!input.read(reinterpret_cast<char *>(mesh->vertices.data()),
+                        static_cast<std::streamsize>(mesh->vertices.size() * sizeof(Vertex))))
+            throw std::runtime_error("Truncated project mesh vertices");
+        mesh->faces.reserve(header[2]);
+        if (header[0] == 2) {
+            // Blender export stores triangles and split normals. When all faces
+            // share a material, the material slot is stored only once.
+            constexpr uint32_t perTriangleMaterial = 0xffffffffu;
+            uint32_t materialMode{};
+            if (!input.read(reinterpret_cast<char *>(&materialMode), sizeof materialMode) ||
+                (materialMode >= 4096 && materialMode != perTriangleMaterial))
+                throw std::runtime_error("Invalid indexed project mesh material mode");
+            for (uint32_t i = 0; i < header[2]; ++i) {
+                uint32_t material = materialMode;
+                if (materialMode == perTriangleMaterial)
+                    input.read(reinterpret_cast<char *>(&material), sizeof material);
+                uint32_t indices[3]{};
+                if (!input.read(reinterpret_cast<char *>(indices), sizeof indices) || material >= 4096 ||
+                    indices[0] >= header[1] || indices[1] >= header[1] || indices[2] >= header[1])
+                    throw std::runtime_error("Invalid indexed project mesh triangle");
+                mesh->faces.push_back({{indices[0], indices[1], indices[2]}, material});
+            }
+            mesh->smooth = true;
+        } else {
+            for (unsigned i = 0; i < header[2]; ++i) {
+                uint32_t count{}, material{};
+                input.read(reinterpret_cast<char *>(&count), sizeof count);
+                input.read(reinterpret_cast<char *>(&material), sizeof material);
+                if (!input || count < 3 || count > 4096)
+                    throw std::runtime_error("Invalid project polygon");
+                Face face;
+                face.material = material;
+                face.vertices.resize(count);
+                input.read(reinterpret_cast<char *>(face.vertices.data()), count*sizeof(uint32_t));
+                mesh->faces.push_back(std::move(face));
+            }
+            uint32_t smooth{};
+            if (!input.read(reinterpret_cast<char *>(&smooth), sizeof smooth))
+                throw std::runtime_error("Truncated project mesh");
+            mesh->smooth = smooth != 0;
+        }
+    }
+    validate(*mesh);
+    cache[key] = mesh;
+    return mesh;
+}
 }
 namespace jsd::project {
 const std::vector<Key>&motionKeys(const Object&o){return o.motion.sharedKeys?*o.motion.sharedKeys:o.motion.keys;}

@@ -1,3 +1,4 @@
+#include "jsd/filesystem.hpp"
 #include "jsd/project_runtime.hpp"
 #include <cstring>
 #include <unordered_map>
@@ -24,19 +25,57 @@ struct ProjectRenderer::Impl {
  std::map<Id,std::unique_ptr<VfxEmitter>>emitters;float emitterTime=-1;FrameRateCounter frameRate;std::chrono::steady_clock::time_point previous=std::chrono::steady_clock::now();std::unique_ptr<AudioDevice> device;AudioMixer mixer;std::vector<Sound> sounds;bool audio=false;uint64_t lastAudioRevision=0;
  explicit Impl(gfx::Renderer&renderer):r(renderer){}
  ~Impl(){for(auto&[key,g]:meshes)for(auto [material,id]:g.parts)r.destroyMesh(id);for(auto&[key,id]:textures)r.destroyTexture(id);if(image.value)r.destroyEnvironment(image);}
- gfx::TextureId texture(const std::string&name,bool srgb=true){if(name.empty())return {};auto key=std::pair{name,srgb};if(textures.contains(key))return textures[key];Image im;try{im=loadImage(name);}catch(const std::exception&){warning="Missing project texture: "+name;im={2,2,4,{255,0,255,255,20,20,20,255,20,20,20,255,255,0,255,255}};}return textures[key]=r.createTexture(im.width,im.height,im.rgba,srgb);}
+ gfx::TextureId texture(const std::string&name,bool srgb=true){if(name.empty())return {};auto key=std::pair{name,srgb};if(textures.contains(key))return textures[key];Image im;try{im=loadImage(utf8_path(name));}catch(const std::exception&){warning="Missing project texture: "+name;im={2,2,4,{255,0,255,255,20,20,20,255,20,20,20,255,255,0,255,255}};}return textures[key]=r.createTexture(im.width,im.height,im.rgba,srgb);}
  gfx::Material material(const Surface&s){gfx::Material m;m.albedo=s.color;m.roughness=s.roughness;m.metallic=s.metallic;m.emissive={s.emissive.r*s.emission,s.emissive.g*s.emission,s.emissive.b*s.emission,1};m.clearcoat=s.clearcoat;m.normalScale=s.normalScale;m.doubleSided=s.doubleSided;m.alphaMode=gfx::AlphaMode(s.alphaMode);m.projection=s.triplanar?gfx::TextureProjection::Triplanar:gfx::TextureProjection::UV;m.textureScale=s.textureScale;m.albedoTexture=texture(s.albedo);m.normalTexture=texture(s.normal,false);m.ormTexture=texture(s.orm,false);m.emissiveTexture=texture(s.emissiveMap);
  m.surface=gfx::SurfaceKind(s.engine.value("surface",0));m.surfaceSeed=s.engine.value("surfaceSeed",0u);m.surfaceWorld=s.engine.value("surfaceWorld",true);m.surfaceUV=s.engine.value("surfaceUV",false);m.wetness=s.engine.value("wetness",0.f);m.dust=s.engine.value("dust",0.f);m.sheen=s.engine.value("sheen",0.f);m.anisotropy=s.engine.value("anisotropy",0.f);
  m.detail={s.engine.value("detailCellsPerMetre",0.f),s.engine.value("detailColor",0.f),
            s.engine.value("detailRelief",0.f),s.engine.value("detailRoughness",0.f)};
  #define EXTRA(name) m.name=s.engine.value(#name,m.name)
- EXTRA(castShadow);EXTRA(receiveShadow);EXTRA(alphaCutoff);EXTRA(clearcoatRoughness);EXTRA(macroVariation);EXTRA(windStrength);EXTRA(occlusionStrength);EXTRA(temporalReactive);EXTRA(wetnessVariation);EXTRA(indirectSpecular);EXTRA(diffuseWrap);EXTRA(grazingOpacity);EXTRA(glassIOR);EXTRA(glassReflectance);EXTRA(glassThickness);
+ EXTRA(castShadow);EXTRA(castLocalShadow);EXTRA(receiveShadow);EXTRA(alphaCutoff);EXTRA(clearcoatRoughness);EXTRA(macroVariation);EXTRA(windStrength);EXTRA(occlusionStrength);EXTRA(temporalReactive);EXTRA(wetnessVariation);EXTRA(indirectSpecular);EXTRA(diffuseWrap);EXTRA(grazingOpacity);EXTRA(glassIOR);EXTRA(glassReflectance);EXTRA(glassThickness);
  #undef EXTRA
  return m;}
- Gpu&gpu(const Object&o,int cap,uint64_t revision){std::string key=o.sharedMesh?std::to_string(reinterpret_cast<uintptr_t>(o.sharedMesh.get()))+":"+o.meshRef+":"+std::to_string(o.mirrorAxis)+":"+std::to_string(std::min(cap,o.subdivision)):std::to_string(o.id)+"@"+std::to_string(revision)+":"+std::to_string(o.mirrorAxis)+":"+std::to_string(std::min(cap,o.subdivision));if(!meshes.contains(key)){auto m=evaluated(o,cap);Gpu g;g.owner=o.sharedMesh;for(auto&[mat,verts]:triangles(m))if(!verts.empty())g.parts.push_back({mat,r.createMesh(verts)});meshes[key]=std::move(g);}return meshes.at(key);}
+ Gpu& gpu(const Object& object,int cap,uint64_t revision) {
+    const auto suffix=":"+std::to_string(object.mirrorAxis)+":"+std::to_string(std::min(cap,object.subdivision));
+    const auto key=object.sharedMesh?
+        std::to_string(reinterpret_cast<uintptr_t>(object.sharedMesh.get()))+":"+object.meshRef+suffix:
+        std::to_string(object.id)+"@"+std::to_string(revision)+suffix;
+    if (auto found=meshes.find(key);found!=meshes.end())return found->second;
+    std::optional<Mesh> modified;
+    if (object.mirrorAxis>=0 || std::min(cap,object.subdivision)>0)
+        modified=evaluated(object,cap);
+    const auto& mesh=modified?*modified:geometry(object);
+    Gpu gpu;
+    gpu.owner=object.sharedMesh;
+    if (auto authored=authoredTriangles(mesh)) {
+        gpu.parts.emplace_back(authored->material,r.createIndexedMesh(authored->vertices,authored->indices));
+    } else {
+        for (auto& [mat,vertices]:triangles(mesh))
+            if (!vertices.empty())gpu.parts.emplace_back(mat,r.createMesh(vertices));
+    }
+    return meshes.emplace(key,std::move(gpu)).first->second;
+ }
  Mat4 objectPose(Id id,float time)const{const auto&o=*objectIndex.at(id);auto local=matrix(evaluate(o,time));return o.parent?objectPose(o.parent,time)*local:local;}
  bool visible(const Object&object,float time)const{const Object*o=&object;for(;;){if(!o->visible)return false;auto &keys=curve(o->components,"visibility");if(keys.is_array()&&!keys.empty()&&time>=keys[0][0].get<float>()&&!keys[keyIndex(keys,time)][1].get<bool>())return false;if(!o->parent)return true;o=objectIndex.at(o->parent);}}
- void sync(const Document&d,const RenderOptions&options){if(lastRevision!=d.revision){objectIndex.clear();for(auto&o:d.objects)objectIndex[o.id]=&o;for(auto i=meshes.begin();i!=meshes.end();)if(i->first.find('@')!=std::string::npos){for(auto[mat,id]:i->second.parts)r.destroyMesh(id);i=meshes.erase(i);}else ++i;emitters.clear();emitterTime=-1;lastRevision=d.revision;}
+ void sync(const Document& d,const RenderOptions& options) {
+    if (lastRevision!=d.revision) {
+        objectIndex.clear();
+        std::set<const Mesh*> live;
+        for (const auto& object:d.objects) {
+            objectIndex.emplace(object.id,&object);
+            if (object.sharedMesh)live.insert(object.sharedMesh.get());
+        }
+        for (auto i=meshes.begin();i!=meshes.end();) {
+            if (!i->second.owner || !live.contains(i->second.owner.get())) {
+                for (auto [slot,id]:i->second.parts)r.destroyMesh(id);
+                i=meshes.erase(i);
+            } else {
+                ++i;
+            }
+        }
+        emitters.clear();
+        emitterTime=-1;
+        lastRevision=d.revision;
+    }
  if(terrainRevision!=d.terrain.revision||!terrain){terrain=std::make_shared<TerrainData>(d.terrain);terrainRevision=d.terrain.revision;}
  auto key=Json{{"image",d.environment.value("image",std::string{})},{"gain",d.environment.value("imageGain",1.f)},{"lower",d.environment.value("lowerHemisphere",Json{})},{"limit",d.environment.value("highlightLimit",0.f)}}.dump();if(key!=environmentKey){environmentKey=key;if(image.value){r.destroyEnvironment(image);image={};}if(d.environment.contains("image")&&!d.environment["image"].get<std::string>().empty()){auto hdr=loadHdr(d.environment["image"]);float gain=d.environment.value("imageGain",1.f);for(auto&f:hdr.rgb)f*=gain;if(d.environment.contains("lowerHemisphere")){auto c=color(d.environment["lowerHemisphere"]);for(int y=hdr.height/2;y<hdr.height;y++)for(int x=0;x<hdr.width;x++){auto i=(size_t(y)*hdr.width+x)*3;hdr.rgb[i]=c.r;hdr.rgb[i+1]=c.g;hdr.rgb[i+2]=c.b;}}image=r.createEnvironment(hdr.width,hdr.height,hdr.rgb,d.environment.value("highlightLimit",0.f));}}
  if(audio!=options.audio||(audio&&lastAudioRevision!=d.revision)){lastAudioRevision=d.revision;for(auto s:sounds)mixer.stop(s);sounds.clear();device.reset();audio=options.audio;if(audio){device=std::make_unique<AudioDevice>(mixer);for(auto&o:d.objects)if(o.kind==Kind::Audio&&o.visible){auto j=o.components.at("audio");if(!j.value("file",std::string{}).empty())try{sounds.push_back(mixer.play(loadWav(j.at("file")),o.transform.position,j.value("gain",1.f),j.value("loop",true),j.value("spatial",true)));}catch(const std::exception&e){warning=e.what();}}}}
@@ -44,7 +83,7 @@ struct ProjectRenderer::Impl {
  void effects(const Document&d,float time){if(emitters.empty())for(auto&o:d.objects)if(o.kind==Kind::Emitter&&o.components.contains("emitter")){auto e=std::make_unique<VfxEmitter>(emitterSettings(o.components["emitter"]));auto snapshot=terrain;if(!o.components["emitter"].value("useConfiguredFloor",false))e->setSurface([snapshot](float x,float z){return snapshot->height(x,z);});emitters[o.id]=std::move(e);}
  if(time<emitterTime||time-emitterTime>.5f||emitterTime<0){for(auto&[id,e]:emitters)e->clear();emitterTime=0;}
  while(emitterTime+1e-6f<time){float h=std::min(1.f/120,time-emitterTime);emitterTime+=h;for(auto&[id,e]:emitters){auto*o=objectIndex.at(id);const auto &config=o->components.at("emitter");auto m=objectPose(id,emitterTime);e->setOrigin(rf::transformPoint(m,{}));V3 velocity=vec(config.value("velocity",Json::array({0,.4,0})));auto &velocityKeys=curve(config,"velocityKeys");auto initial=velocityKeys.is_array()&&!velocityKeys.empty()?vec(velocityKeys[0][1]):velocity;e->setVelocity(vectorKeys(velocityKeys,emitterTime,velocity)+velocity-initial);e->setEmitting(visible(*o,emitterTime)&&scalarKeys(curve(config,"enabledKeys"),emitterTime,1)>.5f);e->update(h);}}
- for(auto&[id,e]:emitters){auto*o=objectIndex.at(id);gfx::MeshId gravel{};auto mesh=o->components["emitter"].value("meshRef",std::string{});if(!mesh.empty()){Object temp;temp.meshRef=mesh;temp.sharedMesh=readMesh(d.meshAssets.at(mesh));auto &g=gpu(temp,0,d.revision);if(!g.parts.empty())gravel=g.parts.front().second;}e->draw(r,gravel);}
+ for(auto&[id,e]:emitters){auto*o=objectIndex.at(id);gfx::MeshId gravel{};auto mesh=o->components["emitter"].value("meshRef",std::string{});if(!mesh.empty()){Object temp;temp.meshRef=mesh;temp.sharedMesh=readMesh(utf8_path(d.meshAssets.at(mesh)));auto &g=gpu(temp,0,d.revision);if(!g.parts.empty())gravel=g.parts.front().second;}e->draw(r,gravel);}
  }
  void overlays(const Document&d,float time){for(auto&o:d.objects)if(o.kind==Kind::Overlay&&active(d,o,time)){auto j=o.components.at("overlay");auto rect=j.value("rect",std::vector<float>{0,0,1280,32});auto c=color(j.value("color",Json::array({1,1,1,1})));c.a*=scalarKeys(curve(j,"fadeKeys"),time,1);auto smooth=[](float a,float b,float t){t=rf::clamp((t-a)/(b-a));return t*t*(3-2*t);};if(j.contains("fadeIn"))c.a*=smooth(j["fadeIn"][0],j["fadeIn"][1],time);if(j.contains("fadeOut"))c.a*=1-smooth(j["fadeOut"][0],j["fadeOut"][1],time);if(c.a<=0)continue;auto type=j.value("type","rect");if(type=="image")r.image(texture(j.at("file"),false),rect.at(0),rect.at(1),rect.at(2),rect.at(3),c);else if(type=="text"||type=="fps"){std::string text=type=="fps"?"FPS: "+std::to_string(int(frameRate.fps())):j.value("text","");if(!j.contains("text")&&j.contains("textKeys")&&!j["textKeys"].empty())text=j["textKeys"][keyIndex(j["textKeys"],time)][1];r.text(rect.at(0),rect.at(1),text,j.value("scale",1.1f),c);}else{if(type=="progress")rect[2]*=time/d.duration;r.rect(rect.at(0),rect.at(1),rect.at(2),rect.at(3),c);}}}
 };
@@ -69,7 +108,7 @@ void ProjectRenderer::render(const Document&d,const gfx::Camera&camera,float tim
  if(options.particles)for(auto &j:d.environment.value("fogVolumes",Json::array())){gfx::FogVolume f;f.position=vec(j.at("position"));f.halfExtent=vec(j.at("halfExtent"));f.density=j.value("density",.04f);f.noiseScale=j.value("noiseScale",.6f);f.anisotropy=j.value("anisotropy",.35f);if(j.contains("albedo"))f.albedo=color(j["albedo"]);if(j.contains("emission"))f.emission=color(j["emission"]);if(j.contains("velocity"))f.velocity=vec(j["velocity"]);i.r.fogVolume(f);}
  if(options.terrain&&d.terrain.enabled){gfx::Terrain t;auto snapshot=i.terrain;t.height=[snapshot](float x,float z){return snapshot->height(x,z);};if(!snapshot->colors.empty())t.color=[snapshot](float x,float z){return snapshot->color(x,z);};t.seed=d.terrain.seed;t.revision=unsigned(d.terrain.revision);t.material=i.material(d.materials.at(d.terrain.material));i.r.terrain(t);}
  for(auto&o:d.objects){if(!i.visible(o,time))continue;auto m=world.at(o.id);if(o.kind==Kind::Mesh&&options.geometry){auto&g=i.gpu(o,options.subdivisionCap,d.revision);for(auto[slot,id]:g.parts){gfx::Draw draw;draw.mesh=id;draw.modelMatrix=m;draw.material=i.material(d.materials.at(materialAt(o,slot,time)));if(options.style==1){draw.material.albedo={.58,.62,.68,1};draw.material.albedoTexture={};draw.material.normalTexture={};draw.material.ormTexture={};draw.material.emissive={0,0,0,1};}draw.objectId=o.id*4096+slot+1;i.r.submit(draw);}}
- else if((o.kind==Kind::PointLight||o.kind==Kind::SpotLight)&&o.lumens>0&&o.lightColor.r+o.lightColor.g+o.lightColor.b>0){gfx::Light l;if(o.components.value("legacyLight",false)||o.components.value("photometricCandela",false)){l.type=o.kind==Kind::SpotLight?gfx::LightType::Spot:gfx::LightType::Point;l.direction=rf::transformVector(m,{0,0,-1});l.innerCone=o.innerCone;l.outerCone=o.outerCone;l.falloff=o.components.value("photometricCandela",false)?gfx::LightFalloff::InverseSquare:gfx::LightFalloff::Legacy;l.position=rf::transformPoint(m,{});l.color=o.lightColor;l.radius=o.lightRange;auto &keys=curve(o.components,"intensityKeys");l.intensity=std::max(0.f,scalarKeys(keys,time,o.lumens)+(keys.is_array()&&!keys.empty()?o.lumens-keys[0][1].get<float>():0.f));}else l=o.kind==Kind::PointLight?gfx::pointLightLumens(rf::transformPoint(m,{}),o.lumens,o.lightRange,o.lightColor):gfx::spotLightLumens(rf::transformPoint(m,{}),rf::transformVector(m,{0,0,-1}),o.lumens,o.lightRange,o.innerCone,o.outerCone,o.lightColor);if(o.components.contains("colorKeys")){auto &keys=o.components["colorKeys"];if(!keys.empty()){auto sampled=color(keys[keyIndex(keys,time)][1]),initial=color(keys[0][1]);l.color={std::max(0.f,sampled.r+o.lightColor.r-initial.r),std::max(0.f,sampled.g+o.lightColor.g-initial.g),std::max(0.f,sampled.b+o.lightColor.b-initial.b),1};}}l.sourceRadiusMetres=o.components.value("sourceRadiusMetres",.05f);l.fogScattering=o.components.value("fogScattering",1.f);if(o.components.contains("sourceSpan"))l.sourceSpan=rf::transformVector(m,vec(o.components["sourceSpan"]));l.castShadow=o.kind==Kind::SpotLight&&o.components.value("castShadow",false);l.shadowId=o.id;l.shadowRevision=unsigned(d.revision);i.r.light(l);}}
+ else if((o.kind==Kind::PointLight||o.kind==Kind::SpotLight)&&o.lumens>0&&o.lightColor.r+o.lightColor.g+o.lightColor.b>0){gfx::Light l;if(o.components.value("legacyLight",false)||o.components.value("photometricCandela",false)){l.type=o.kind==Kind::SpotLight?gfx::LightType::Spot:gfx::LightType::Point;l.direction=rf::transformVector(m,{0,0,-1});l.innerCone=o.innerCone;l.outerCone=o.outerCone;l.falloff=o.components.value("photometricCandela",false)?gfx::LightFalloff::InverseSquare:gfx::LightFalloff::Legacy;l.position=rf::transformPoint(m,{});l.color=o.lightColor;l.radius=o.lightRange;auto &keys=curve(o.components,"intensityKeys");l.intensity=std::max(0.f,scalarKeys(keys,time,o.lumens)+(keys.is_array()&&!keys.empty()?o.lumens-keys[0][1].get<float>():0.f));}else l=o.kind==Kind::PointLight?gfx::pointLightLumens(rf::transformPoint(m,{}),o.lumens,o.lightRange,o.lightColor):gfx::spotLightLumens(rf::transformPoint(m,{}),rf::transformVector(m,{0,0,-1}),o.lumens,o.lightRange,o.innerCone,o.outerCone,o.lightColor);if(o.components.contains("colorKeys")){auto &keys=o.components["colorKeys"];if(!keys.empty()){auto sampled=color(keys[keyIndex(keys,time)][1]),initial=color(keys[0][1]);l.color={std::max(0.f,sampled.r+o.lightColor.r-initial.r),std::max(0.f,sampled.g+o.lightColor.g-initial.g),std::max(0.f,sampled.b+o.lightColor.b-initial.b),1};}}l.sourceRadiusMetres=o.components.value("sourceRadiusMetres",.05f);l.fogScattering=o.components.value("fogScattering",1.f);l.lensFlare=o.components.value("lensFlare",0.f);if(o.components.contains("sourceSpan"))l.sourceSpan=rf::transformVector(m,vec(o.components["sourceSpan"]));l.castShadow=o.kind==Kind::SpotLight&&o.components.value("castShadow",false);l.shadowId=o.id;l.shadowRevision=unsigned(d.revision);i.r.light(l);}}
  if(options.particles)i.effects(d,time);if(options.overlays)i.overlays(d,time);if(options.beforeEnd)options.beforeEnd();i.r.end();
 }
 }

@@ -388,6 +388,56 @@ int main(int argc, char **argv) {
             }
             test(rejected, "nonfinite camera rejected before rendering");
             Camera camera{{8, 5, -12}, normalized(V3{-8, -3, 15}), 70, .08f};
+            {
+                const std::vector<Vertex> corners{
+                    {{0,0,0},{0,1,0}},{{1,0,0},{0,1,0}},{{1,0,1},{0,1,0}},{{0,0,1},{0,1,0}}};
+                const std::vector<unsigned> indices{0,2,1,0,3,2};
+                const auto detail=renderer.stageIndexedMesh(corners,indices);
+                renderer.begin(camera);
+                test(!renderer.requestMesh(detail,2.f),"indexed detail stays deferred until requested");
+                renderer.end();
+                const auto bytes=corners.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned);
+                test(renderer.statistics().meshUploadBytes>=bytes,"indexed streaming counts both buffer sizes");
+                renderer.begin(camera);
+                test(renderer.requestMesh(detail,2.f),"resident indexed detail accepts the original handle");
+                Draw piece;
+                piece.mesh=detail;
+                renderer.submit(piece);
+                renderer.end();
+                renderer.check();
+                renderer.destroyMesh(detail);
+            }
+            {
+                const auto prior=renderer.settings().requested;
+                renderer.setSettings(GraphicsSettings::minimal());
+                const std::array<Vertex,3> triangle{{
+                    {{0,0,0},{0,1,0}},{{1,0,1},{0,1,0}},{{1,0,0},{0,1,0}}}};
+                constexpr auto cap=96u*1024u*1024u;
+                constexpr auto vertexCount=(3u*1024u*1024u/sizeof(Vertex)/3u)*3u;
+                std::vector<Vertex> vertices(vertexCount);
+                for (std::size_t i=0;i<vertices.size();i+=triangle.size())
+                    std::copy(triangle.begin(),triangle.end(),vertices.begin()+i);
+                const auto blocks=cap/(vertices.size()*sizeof(Vertex))+1;
+                std::vector<MeshId> cached;
+                for (std::size_t i=0;i<blocks;++i) {
+                    const auto detail=renderer.stageMesh(vertices);
+                    renderer.begin(camera);
+                    if (!cached.empty())
+                        test(renderer.requestMesh(cached.front(),2.f),"the active detail is resident under cache pressure");
+                    renderer.requestMesh(detail,3.f);
+                    renderer.end();
+                    cached.push_back(detail);
+                }
+                test(renderer.statistics().streamedMeshBytes<=cap && renderer.statistics().pendingStreamedMeshes==0,
+                     "a new detail uploads within the cache limit before old batches age out");
+                renderer.begin(camera);
+                test(renderer.requestMesh(cached.back(),3.f) && renderer.requestMesh(cached.front(),2.f),
+                     "the new detail and active detail both stay resident");
+                test(!renderer.requestMesh(cached[1],3.f),"the least recently viewed detail was evicted");
+                renderer.end();
+                for (const auto mesh:cached) renderer.destroyMesh(mesh);
+                renderer.setSettings(prior);
+            }
             auto draw = [&] {
                 renderer.begin(camera);
                 Material m;

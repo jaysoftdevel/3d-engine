@@ -58,10 +58,18 @@ const std::vector<Key>& motionKeys(const Object&);void editableKeys(Object&);std
 const Mesh& geometry(const Object&);void makeUnique(Object&);bool active(const Document&,const Object&,float);unsigned materialAt(const Object&,unsigned,float);
 std::shared_ptr<Mesh> readMesh(const std::filesystem::path&);void writeMesh(const Mesh&,const std::filesystem::path&);
 std::vector<gfx::Vertex> meshVertices(const Mesh&);
+Mesh fromRenderTriangles(std::span<const gfx::Vertex>,unsigned material=0);
 Quat orientation(const Transform&);Quat rotation(V3 degrees);V3 euler(Quat);Mat4 matrix(const Transform &);Transform decompose(const Mat4 &);
 Transform evaluate(const Object &,float seconds);Mesh primitive(int type,unsigned detail=24);
 std::vector<std::array<unsigned,3>> triangulate(const Mesh &,const Face &);
 std::map<unsigned,std::vector<gfx::Vertex>> triangles(const Mesh &);
+struct AuthoredTriangles {
+    unsigned material{};
+    std::vector<gfx::Vertex> vertices;
+    std::vector<unsigned> indices;
+};
+// Returns the direct upload for a single-material triangulated surface with explicit normals.
+std::optional<AuthoredTriangles> authoredTriangles(const Mesh&);
 std::pair<V3,V3> bounds(const Mesh &);void validate(const Mesh &);
 void normals(Mesh &);void subdivide(Mesh &);void mirror(Mesh &,int axis);Mesh evaluated(const Object &,int subdivisionCap=3);
 void extrude(Mesh &,std::span<const unsigned> faces,float distance);void inset(Mesh &,std::span<const unsigned>,float amount);
@@ -79,5 +87,5 @@ struct History {
 };
 struct Ray {V3 origin,direction;};
 struct Pick {Id object=0;unsigned face=0;float distance=1e30f;V3 position;};
-std::optional<Pick> pick(const Document &,const std::map<Id,Mat4> &,Ray);
+std::optional<Pick> pick(const Document &,const std::map<Id,Mat4> &,Ray,float time=0);
 }

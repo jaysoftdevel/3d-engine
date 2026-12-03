@@ -6,6 +6,7 @@
   "changes": [
     "Omitted precompiled Android Gradle wrapper JAR; Linux C/C++ source unchanged.",
     "Made sdl2.pc.in prefix/lib/include paths relative for relocatable SDKs; C/C++ source unchanged.",
-    "Omitted unused Windows Direct3D and Apple Metal renderer directories, including embedded precompiled shader blobs; Linux rendering source retained."
+    "Omitted unused Windows Direct3D and Apple Metal renderer directories, including embedded precompiled shader blobs; desktop OpenGL source retained.",
+    "Omitted the test and visualtest trees, which JSD disables in its CMake build."
   ]
 }

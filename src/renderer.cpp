@@ -134,7 +134,7 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup) : c
     schedule(lightingProgram,!minimalFrame(),shader::fullscreen, shader::hybridLighting(caps.maxFragmentTextureUnits >= 18));
     schedule(dofProgram,settings().depthOfField!=Quality::Off ||
         (warmup==ShaderWarmup::Driving && !minimalFrame()),shader::fullscreen,shader::dofFragment);
-    schedule(tonemapProgram,true,shader::fullscreen, shader::tonemapFragment);
+    schedule(tonemapProgram,true,shader::tonemapVertex, shader::tonemapFragment);
     schedule(fxaaProgram,settings().antiAliasing==AntiAliasing::FXAA,shader::fullscreen, shader::fxaaFragment);
     schedule(uiProgram,true,shader::uiVertex, shader::uiFragment);
     initializePreviews();
@@ -329,12 +329,6 @@ void Renderer::Impl::describeVertexArray(unsigned vbo) {
     }
 }
 GpuMesh Renderer::Impl::upload(std::span<const Vertex> v) {
-    GpuMesh m;
-    m.count = v.size();
-    gl.GenVertexArrays(1, &m.vao);
-    gl.GenBuffers(1, &m.vbo);
-    gl.BindVertexArray(m.vao);
-    gl.BindBuffer(GL_ARRAY_BUFFER, m.vbo);
     // Deduplicate complete vertices: UV/normal/color seams remain distinct.
     using VertexKey = std::array<unsigned, 12>;
     struct VertexHash {
@@ -360,14 +354,24 @@ GpuMesh Renderer::Impl::upload(std::span<const Vertex> v) {
             vertices.push_back(vertex);
         indices.push_back(entry->second);
     }
-    bool indexed = vertices.size() * sizeof(Vertex) + indices.size() * sizeof(unsigned) < v.size_bytes();
-    auto uploaded = indexed ? std::span<const Vertex>(vertices) : v;
-    m.uniqueVertices = uploaded.size();
-    gl.BufferData(GL_ARRAY_BUFFER, uploaded.size_bytes(), uploaded.data(), 0x88E4);
-    if (indexed) {
-        gl.GenBuffers(1, &m.ibo);
-        gl.BindBuffer(0x8893, m.ibo);
-        gl.BufferData(0x8893, indices.size() * sizeof(unsigned), indices.data(), 0x88E4);
+    if (vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned)<v.size_bytes())
+        return upload(vertices,indices);
+    return upload(v,{});
+}
+
+GpuMesh Renderer::Impl::upload(std::span<const Vertex> v, std::span<const unsigned> indices) {
+    GpuMesh m;
+    m.count=indices.empty()?v.size():indices.size();
+    m.uniqueVertices=v.size();
+    gl.GenVertexArrays(1,&m.vao);
+    gl.GenBuffers(1,&m.vbo);
+    gl.BindVertexArray(m.vao);
+    gl.BindBuffer(GL_ARRAY_BUFFER,m.vbo);
+    gl.BufferData(GL_ARRAY_BUFFER,v.size_bytes(),v.data(),0x88E4);
+    if (!indices.empty()) {
+        gl.GenBuffers(1,&m.ibo);
+        gl.BindBuffer(0x8893,m.ibo);
+        gl.BufferData(0x8893,indices.size_bytes(),indices.data(),0x88E4);
     }
     describeVertexArray(m.vbo);
     if (!v.empty()) {
@@ -522,9 +526,8 @@ SettingsReport Renderer::setSettings(GraphicsSettings s) {
     }
     return next;
 }
-void validateMesh(std::span<const Vertex> v) {
-    if (v.empty() || v.size() % 3 || v.size() > 3000000)
-        throw std::invalid_argument("Mesh must contain a bounded triangle list");
+namespace {
+void validateMeshVertices(std::span<const Vertex> v) {
     for (auto &p : v)
         for (float f : {p.p.x, p.p.y, p.p.z, p.n.x, p.n.y, p.n.z, p.c.r, p.c.g, p.c.b, p.c.a, p.u, p.v})
             if (!std::isfinite(f))
@@ -533,12 +536,40 @@ void validateMesh(std::span<const Vertex> v) {
         if (dot(p.n, p.n) < 1e-12f)
             throw std::invalid_argument("Mesh contains a zero-length normal");
 }
+}
+
+void validateMesh(std::span<const Vertex> v) {
+    if (v.empty() || v.size()%3 || v.size()>3000000)
+        throw std::invalid_argument("Mesh must contain a bounded triangle list");
+    validateMeshVertices(v);
+}
 MeshId Renderer::createMesh(std::span<const Vertex> v) {
     validateMesh(v);
     unsigned id = impl->nextMesh++;
     impl->meshes.emplace(id, impl->upload(v));
     if(impl->observer)impl->observer->meshCreated({id},v);
     return {id};
+}
+void validateIndexedMesh(std::span<const Vertex> vertices,std::span<const unsigned> triangles) {
+    if (vertices.empty() || vertices.size()>1000000 || triangles.empty() ||
+        triangles.size()%3 || triangles.size()>3000000 ||
+        std::any_of(triangles.begin(),triangles.end(),[&](unsigned index){return index>=vertices.size();}))
+        throw std::invalid_argument("Mesh must contain bounded triangle indices");
+    validateMeshVertices(vertices);
+}
+void observeIndexedMesh(SceneObserver& observer,MeshId id,std::span<const Vertex> vertices,
+                        std::span<const unsigned> triangles) {
+    std::vector<Vertex> expanded;
+    expanded.reserve(triangles.size());
+    for (auto index:triangles) expanded.push_back(vertices[index]);
+    observer.meshCreated(id,expanded);
+}
+MeshId Renderer::createIndexedMesh(std::span<const Vertex> vertices, std::span<const unsigned> triangles) {
+    validateIndexedMesh(vertices,triangles);
+    const MeshId id{impl->nextMesh++};
+    impl->meshes.emplace(id.value,impl->upload(vertices,triangles));
+    if (impl->observer) observeIndexedMesh(*impl->observer,id,vertices,triangles);
+    return id;
 }
 void Renderer::observe(SceneObserver *observer){impl->observer=observer;if(observer){observer->meshCreated(impl->primitives[0],makeBox());observer->meshCreated(impl->primitives[1],makeRock());observer->meshCreated(impl->primitives[2],makeCylinder());}}
 void Renderer::destroyMesh(MeshId id) {
@@ -548,7 +579,7 @@ void Renderer::destroyMesh(MeshId id) {
     auto it = impl->meshes.find(id.value);
     if (const auto staged=impl->stagedMeshes.find(id.value); staged!=impl->stagedMeshes.end()) {
         if (it!=impl->meshes.end())
-            impl->streamedMeshBytes-=staged->second.vertices.size()*sizeof(Vertex);
+            impl->streamedMeshBytes-=staged->second.bytes();
         impl->stagedMeshes.erase(staged);
     }
     if (it != impl->meshes.end()) {

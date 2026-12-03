@@ -55,15 +55,15 @@ class BuildEntrypoints(unittest.TestCase):
                               env=self.env, text=True, capture_output=True)
 
     @unittest.skipUnless(os.name == 'posix' and shutil.which('bash'), 'POSIX launcher')
-    def test_current_linux_launcher_reaches_configure_build_install(self):
+    def test_current_linux_launcher_configures_and_builds_only(self):
         result = self.shell('build.sh')
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = [json.loads(line)[1] for line in self.log.read_text().splitlines()]
         self.assertEqual(calls[0], ['--version'])
         self.assertEqual(calls[1][:2], ['-S', str(self.root)])
         self.assertEqual(calls[2][:2], ['--build', str(self.root / 'build/release')])
-        self.assertIn('--verbose', calls[2])
-        self.assertEqual(calls[3][:2], ['--install', str(self.root / 'build/release')])
+        self.assertNotIn('--verbose', calls[2])
+        self.assertEqual(len(calls), 3)
         self.assertIn('Built jsd.engine ' + CURRENT, result.stdout)
         summary = (self.root / 'build/release/build-summary-release.txt').read_text()
         self.assertIn('Tag: JSD Game Engine v' + CURRENT, summary)
@@ -96,13 +96,13 @@ class BuildEntrypoints(unittest.TestCase):
              patch.object(build_windows, 'SOURCE_ROOT', self.root), \
              patch.object(build_windows, 'select_toolchain', return_value=('cmake.exe', build_windows.GENERATORS[17], None)), \
              contextlib.redirect_stdout(io.StringIO()):
-            build_windows.run(self.root, 'Release', 2, False, False, check=True)
+            build_windows.run(self.root, 'Release', 2, False, 'build', check=True)
         self.assertFalse((self.root / 'build').exists())
         fixture(self.root, 'jsd.engine', '0.5.20')
         with patch.object(build_windows, 'SOURCE_ROOT', self.root), \
              patch.object(build_windows, 'select_toolchain') as toolchain:
             with self.assertRaises(project_guard.GuardError):
-                build_windows.run(self.root, 'Release', 2, False, False, check=True)
+                build_windows.run(self.root, 'Release', 2, False, 'build', check=True)
             toolchain.assert_not_called()
 
 if __name__ == '__main__':
