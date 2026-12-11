@@ -145,7 +145,7 @@ void Renderer::Impl::drawOpaqueScene(float farDistance) {
     else
         gl.Disable(0x809D);
     const bool rays=rtShadowsActive();
-    const bool contacts=shadowFbo && ((settings().shadows==Quality::Medium && environment.sunIntensity>0.f) ||
+    const bool contacts=environment.contactShadows && shadowFbo && ((settings().shadows==Quality::Medium && environment.sunIntensity>0.f) ||
         std::ranges::any_of(lights,[](const Light& light) { return light.intensity>0.f && light.contactShadowReach>=.08f; }));
     const bool sampleDepth=contactDepthFbo && (rays || visibilityFbo || contacts);
     depthPrepassed = !compactScene && !settings().wireframe && !customMaterialShader &&

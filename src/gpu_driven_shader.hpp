@@ -35,7 +35,8 @@ void main(){
  }
  if((mode&8u)!=0u&&(flags&8u)==0u)return;
  vec3 excess=max(abs(eye-item.centre.xyz)-item.extent.xyz,vec3(0));
- if(dot(excess,excess)>rangeSquared)return;
+ float limitSquared=(mode&16u)!=0u&&item.centre.w>0.0?item.centre.w:rangeSquared;
+ if(dot(excess,excess)>limitSquared)return;
  for(int p=0;p<6;p++){
   vec4 plane=planes[p];
   if(dot(plane.xyz,item.centre.xyz)+plane.w<-dot(abs(plane.xyz),item.extent.xyz))return;

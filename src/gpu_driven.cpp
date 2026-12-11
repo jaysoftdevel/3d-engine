@@ -52,8 +52,10 @@ void Renderer::Impl::prepareGpuDriven() {
         }
         const auto &material = draw.source->material;
         const uint64_t light = draw.source->shadowLightId;
+        const float cameraRange=draw.source->viewDistanceOverride;
+        const float cameraRangeSquared=cameraRange>0.f?cameraRange*cameraRange:0.f;
         const auto item = [&](unsigned batch, unsigned flags) {
-            gpuItems.push_back({{draw.bounds.center.x, draw.bounds.center.y, draw.bounds.center.z, 0.f},
+            gpuItems.push_back({{draw.bounds.center.x, draw.bounds.center.y, draw.bounds.center.z, cameraRangeSquared},
                                 {draw.bounds.halfExtent.x, draw.bounds.halfExtent.y, draw.bounds.halfExtent.z, 0.f},
                                 {batch, flags, unsigned(light & 0xffffffffu), unsigned(light >> 32)}});
             gpuSource.push_back(draw.instance);
@@ -71,6 +73,7 @@ void Renderer::Impl::prepareGpuDriven() {
             if (meshletBatches.empty() || meshletBatches.back().mesh != draw.mesh ||
                 meshletBatches.back().key != draw.key || meshletBatches.back().flags != flags ||
                 meshletBatches.back().shadowLight != light ||
+                meshletBatches.back().sample->source->viewDistanceOverride != cameraRange ||
                 meshletBatches.back().first + meshletBatches.back().count != gpuSource.size())
                 meshletBatches.push_back({&draw, draw.mesh, draw.key, unsigned(gpuSource.size()), 0, flags, light, draw.bounds});
             else

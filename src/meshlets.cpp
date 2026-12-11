@@ -122,7 +122,9 @@ void Renderer::Impl::drawMeshlets(const MeshletBatch &batch, const std::array<st
     gl.UseProgram(meshletCullProgram);
     gl.Uniform4fv(uniform(meshletCullProgram, "planes"), 6, planes[0].data());
     vector(meshletCullProgram, "eye", camera.position);
-    scalar(meshletCullProgram, "range", settings().viewDistance);
+    const float overrideRange=batch.sample->source->viewDistanceOverride;
+    const float range=!shadow && !probeCapture && overrideRange>0.f?overrideRange:settings().viewDistance;
+    scalar(meshletCullProgram, "range", range);
     gl.Uniform1ui(uniform(meshletCullProgram, "meshletCount"), m.meshletCount);
     gl.Uniform1ui(uniform(meshletCullProgram, "instances"), batch.count);
     gl.Uniform1ui(uniform(meshletCullProgram, "firstInstance"), batch.first);

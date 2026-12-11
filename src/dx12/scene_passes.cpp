@@ -1,4 +1,5 @@
 #include "scene_state.hpp"
+#include <frontier/detail/reflection_extent.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -113,9 +114,8 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     frame.displaySize={float(width),float(height),1.f/float(width),1.f/float(height)};
     const bool temporal=frame.temporalResources[0]!=noIndex;
     // Keep the material attachment and ray budget bounded even at extreme supersampling scales.
-    constexpr std::size_t reflectionPixelLimit=16u*1024u*1024u;
     const bool reflections=frame.reflectionOptions[0]!=0 && !queue.opaque.empty() &&
-        std::size_t(targets.width)*targets.height<=reflectionPixelLimit;
+        std::size_t(targets.width)*targets.height<=detail::reflectionSurfacePixels;
     if (reflections) {
         state.reflectionSurface.ensure(gpu,targets.width,targets.height,reflectionSurfaceFormat);
         const auto halfWidth=(targets.width+1u)/2u,halfHeight=(targets.height+1u)/2u;

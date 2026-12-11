@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.106";
+inline constexpr const char *Version = "0.5.108";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -198,6 +198,8 @@ struct Draw {
     bool staticTransform = false;
     // Cubemap faces accumulate over several frames. Moving meshes can opt out without losing planar reflections.
     bool captureInProbes = true;
+    // Optional distance for the main camera. Reflections and shadows retain their own limits.
+    float viewDistanceOverride = 0.f;
 };
 struct MeshPreview { std::span<const Draw> parts; };
 enum class Primitive { Box, Rock, Cylinder };
@@ -268,6 +270,7 @@ struct Environment {
     // Elevation of the visible horizontal reflector for this frame, in metres.
     std::optional<float> reflectionPlaneHeight;
     SpeedEffects speedEffects{};
+    bool contactShadows = true;
 };
 // A static, yaw-oriented proxy for off-screen reflection rays. Colors are linear.
 struct ReflectionBox {

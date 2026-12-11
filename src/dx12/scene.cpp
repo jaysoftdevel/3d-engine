@@ -1,4 +1,5 @@
 #include "scene_state.hpp"
+#include <frontier/detail/reflection_extent.hpp>
 #include "../tire_decals.hpp"
 
 #include <algorithm>
@@ -168,8 +169,9 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
         const float crumplePadding=mark && mark<=impl.damageMarks.size()?impl.damageMarks[mark-1].padding:0.f;
         const auto bounds=worldBounds(mesh,model,std::max(0.f,material.windStrength)+
             0.1f*material.waveStrength+draw.tireContact.compression,crumplePadding);
+        const float drawRange=draw.viewDistanceOverride>0.f?std::min(cameraRange,draw.viewDistanceOverride):cameraRange;
         const bool inCamera=!cameraFrustum || (cameraPass &&
-            bounds.distanceSquared(camera.position)<=cameraRange*cameraRange && cameraFrustum->intersects(bounds));
+            bounds.distanceSquared(camera.position)<=drawRange*drawRange && cameraFrustum->intersects(bounds));
         const bool casts=shadowPass && shadowFrustum->intersects(bounds);
         if (stats && !inCamera) ++stats->culledDraws;
         if (!inCamera && !casts) continue;
@@ -290,7 +292,7 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
     subject[1]=1.f-subject[1];
     frame.speedSubject=subject;
     frame.effects={env.speedEffects.vignette,preview?0.f:1.f,preview?1.f:0.f,float(settings.bloom)};
-    if (!preview && !settings.wireframe && settings.shadows>=Quality::High)
+    if (!preview && env.contactShadows && !settings.wireframe && settings.shadows>=Quality::High)
         frame.sceneFeatures[1]=static_cast<unsigned>(settings.shadows);
     if (!preview && !settings.wireframe)
         frame.reflectionOptions[0]=static_cast<unsigned>(settings.reflections);
@@ -313,9 +315,9 @@ void Renderer::Impl::drawScene() {
     using Clock=std::chrono::steady_clock;
     const auto preparationStart=settings.gpuProfiling?Clock::now():Clock::time_point{};
     const auto [outputWidth,outputHeight]=gpu.outputSize();
-    const float renderScale=std::min(settings.renderScale,float(caps.maxTextureSize)/float(std::max(outputWidth,outputHeight)));
-    const auto width=static_cast<unsigned>(std::clamp(std::lround(float(outputWidth)*renderScale),1l,long(caps.maxTextureSize)));
-    const auto height=static_cast<unsigned>(std::clamp(std::lround(float(outputHeight)*renderScale),1l,long(caps.maxTextureSize)));
+    const auto [width,height]=detail::direct3DSceneExtent(static_cast<unsigned>(outputWidth),
+        static_cast<unsigned>(outputHeight),settings.renderScale,static_cast<unsigned>(caps.maxTextureSize),
+        settings.reflections!=Quality::Off && !settings.wireframe);
     auto& temporal=state.temporal;
     const auto displayWidth=static_cast<unsigned>(outputWidth),displayHeight=static_cast<unsigned>(outputHeight);
     const bool temporalActive=settings.upscaler==Upscaler::Temporal &&

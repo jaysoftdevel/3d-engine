@@ -218,7 +218,8 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
             c.material.waterMotion==WaterMotion::Ripple?.0037f:0.f);
         const DrawBounds bounds{transformPoint(x,geometry.center),{support(0)+sway,support(1)+waves,support(2)+sway}};
         const float distanceSquared=bounds.distanceSquared(camera.position);
-        const bool inCamera=c.drawInCamera && distanceSquared<=rangeSquared && cameraFrustum.intersects(bounds);
+        const float cameraRangeSquared=c.viewDistanceOverride>0.f?c.viewDistanceOverride*c.viewDistanceOverride:rangeSquared;
+        const bool inCamera=c.drawInCamera && distanceSquared<=cameraRangeSquared && cameraFrustum.intersects(bounds);
         if (!inCamera) {
             const bool solid=c.material.alphaMode==AlphaMode::Opaque || c.material.alphaMode==AlphaMode::Mask;
             const bool shadow=distanceSquared<=rangeSquared && c.material.castShadow &&

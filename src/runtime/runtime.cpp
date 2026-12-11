@@ -224,5 +224,5 @@ bool FileWatcher::changed(const std::filesystem::path &p) {
 }
 } // namespace jsd
 extern "C" const char *jsd_game_engine_version() {
-    return "0.5.106";
+    return "0.5.108";
 }

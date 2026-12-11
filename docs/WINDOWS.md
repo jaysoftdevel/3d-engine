@@ -52,7 +52,7 @@ The summary includes the version tag, stage durations and the sizes of binaries,
 
 ## Native Direct3D 12
 
-JSD Game Engine 0.5.106 and Apex Relay 0.100.26 use the native Direct3D 12 runtime on Windows. The engine selects a hardware adapter through DXGI. It requires feature level `12_0` or later, Shader Model `6.6` or later, and Resource Binding Tier 3. Install a current driver from your GPU vendor. The renderer enables enhanced barriers and variable-rate shading where supported. Windowed and borderless fullscreen modes render at the physical pixel dimensions reported by Windows.
+JSD Game Engine 0.5.108 and Apex Relay 0.100.26 use the native Direct3D 12 runtime on Windows. The engine selects a hardware adapter through DXGI. It requires feature level `12_0` or later, Shader Model `6.6` or later, and Resource Binding Tier 3. Install a current driver from your GPU vendor. The renderer enables enhanced barriers and variable-rate shading where supported. Windowed and borderless fullscreen modes render at the physical pixel dimensions reported by Windows.
 
 Windows 10 and 11 x64 builds target the Windows 10 API level. Use Windows 10 build 18363.1350 or later. Builds 19041 and 19042 require revision 789 or later for the Agility loader. DXGI selects a high-performance adapter when the preference interface is available and otherwise enumerates adapters through the base factory. Present tearing, enhanced barriers, and variable-rate shading depend on runtime support. [Microsoft Agility SDK requirements](https://devblogs.microsoft.com/directx/gettingstarted-dx12agility/)
 
