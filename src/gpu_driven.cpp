@@ -44,8 +44,8 @@ void Renderer::Impl::prepareGpuDriven() {
     const bool clusters = settings().meshletCulling && meshletBuffers[0] && gpuItemBuffer;
     for (const size_t index : opaqueOrder) {
         const auto &draw = prepared[index];
-        // Level-of-detail selection and non-indexed meshes stay on the CPU path.
-        if (!draw.mesh->ibo || !draw.mesh->lods.empty() || draw.mesh->count <= 0) {
+        // Level-of-detail selection remains on the CPU path.
+        if (!draw.mesh->lods.empty() || draw.mesh->count <= 0) {
             cpuOpaqueOrder.push_back(index);
             if (draw.cameraVisible) cameraCpuOpaqueOrder.push_back(index);
             continue;
@@ -125,8 +125,11 @@ void Renderer::Impl::cullOnGpu(const std::array<std::array<float, 4>, 6> &planes
     if (!dispatchInstances)
         return;
     std::vector<Command> commands(gpuBatches.size());
-    for (std::size_t b = 0; b < gpuBatches.size(); ++b)
-        commands[b] = {unsigned(gpuBatches[b].mesh->count), 0u, 0u, 0u, unsigned(gpuRegion + gpuBatches[b].first)};
+    for (std::size_t b = 0; b < gpuBatches.size(); ++b) {
+        const unsigned base=unsigned(gpuRegion + gpuBatches[b].first);
+        // Arrays commands use their fourth word for baseInstance; elements commands use the fifth.
+        commands[b] = {unsigned(gpuBatches[b].mesh->count), 0u, 0u, gpuBatches[b].mesh->ibo?0u:base, base};
+    }
     gl.BindBuffer(drawIndirect, gpuCommandBuffer);
     gl.BufferData(drawIndirect, commands.size() * sizeof(Command), commands.data(), GL_STREAM_DRAW);
     gl.BindBufferBase(shaderStorage, 0, gpuItemBuffer);

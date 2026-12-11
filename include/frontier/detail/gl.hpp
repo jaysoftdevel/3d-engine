@@ -215,6 +215,7 @@ X(void,GetIntegeri_v,(GLenum,GLuint,GLint*)) \
 X(void,Uniform1ui,(GLint,unsigned)) \
 X(void,DispatchCompute,(GLuint,GLuint,GLuint)) \
 X(void,ClearBufferData,(GLenum,GLenum,GLenum,GLenum,const void*)) \
+X(void,DrawArraysIndirect,(GLenum,const void*)) \
 X(void,DrawElementsIndirect,(GLenum,GLenum,const void*)) \
 X(void,MultiDrawElementsIndirect,(GLenum,GLenum,const void*,GLsizei,GLsizei))
 

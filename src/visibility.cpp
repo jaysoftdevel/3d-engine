@@ -90,7 +90,7 @@ void Renderer::Impl::drawVisibility() {
         const auto &draw = prepared[index];
         if (draw.source->material.alphaMode != AlphaMode::Opaque)
             continue;
-        const unsigned level = lodLevel(*draw.mesh, draw.instance);
+        const unsigned level = draw.lodLevel;
         if (group.first) {
             // Draws merge when they share the drawn mesh and the displacement the vertex shader applies.
             const auto &a = group.first->source->material, &b = draw.source->material;

@@ -492,11 +492,13 @@ struct Renderer::Impl {
         DrawBounds bounds;
         float distanceSquared, sortDepth;
         uint64_t damageStamp;
+        unsigned lodLevel;
         bool cameraVisible;
     };
     std::vector<PreparedDraw> prepared;
     std::vector<GpuInstance> preparedInstances;
     std::vector<unsigned> preparedInstanceSlots;
+    std::array<std::vector<GpuInstance>, 4> lodInstanceScratch;
     unsigned preparedInstanceSerial = 0;
     void uploadPreparedInstances();
     // GPU-driven path: eligible opaque draws become batches whose instances a compute shader culls per pass.
@@ -553,6 +555,7 @@ struct Renderer::Impl {
                    unsigned restoreProgram,bool dispatchInstances);
     std::vector<size_t> opaqueOrder,cameraOpaqueOrder,transparentOrder;
     std::vector<GpuInstance> instanceScratch;
+    std::vector<unsigned> lodLevelScratch;
     std::vector<UiVertex> ui;
     std::size_t presentedUiVertices{},presentedUiImages{};
     Terrain terrainSpec;
@@ -665,7 +668,8 @@ struct Renderer::Impl {
     void vector(unsigned program, const char *name, V3);
     void common(unsigned program, const Mat4 &matrix);
     void material(unsigned program, const Material &);
-    void mesh(const GpuMesh &, std::span<const GpuInstance>, bool patches = false);
+    void mesh(const GpuMesh &, std::span<const GpuInstance>, bool patches = false,
+              std::span<const unsigned> selectedLods = {});
     void drawInstances(const GpuMesh &, std::span<const GpuInstance>, bool patches,
                        std::optional<unsigned> preloaded = std::nullopt);
     void fullscreen(unsigned program, unsigned fbo,int targetWidth=0,int targetHeight=0);

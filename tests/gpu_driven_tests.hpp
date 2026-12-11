@@ -91,6 +91,31 @@ void gpuDrivenGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     // mix indexed and clustered geometry, so a detached or misaddressed slice moves visible parts.
     const std::array<Vertex,3> vertices{{{{-1,0,0},{0,0,-1}},{{1,0,0},{0,0,-1}},{{0,2,0},{0,0,-1}}}};
     const auto triangle=renderer.createMesh(vertices);
+    auto otherVertices=vertices;
+    for (auto& vertex:otherVertices) vertex.p.x*=.8f;
+    const auto otherTriangle=renderer.createMesh(otherVertices);
+    const auto unindexed=[&] {
+        renderer.resetHistory();
+        renderer.begin(camera,sun);
+        renderer.submit({triangle,{{-2.f,1,1},{1,1,1},0},{{.4f,.8f,.3f,1}}});
+        renderer.submit({otherTriangle,{{2.f,1,1},{1,1,1},0},{{.4f,.8f,.3f,1}}});
+        renderer.end();
+        return capture();
+    };
+    settings.gpuDrivenRendering=false;
+    renderer.setSettings(settings);
+    const auto unindexedCpu=unindexed();
+    settings.gpuDrivenRendering=true;
+    renderer.setSettings(settings);
+    const auto unindexedGpu=unindexed();
+    widest=0;
+    for (std::size_t i=0;i<unindexedCpu.rgba.size()&&i<unindexedGpu.rgba.size();++i)
+        widest=std::max(widest,std::abs(int(unindexedCpu.rgba[i])-int(unindexedGpu.rgba[i])));
+    check(unindexedCpu.rgba.size()==unindexedGpu.rgba.size() && widest<=2 &&
+          renderer.statistics().gpuDrivenInstances==2 && renderer.statistics().gpuDrivenBatches==2 &&
+          renderer.statistics().indirectDraws>=2,
+          "non-indexed instances use GPU culling and preserve the CPU-rendered image");
+    renderer.destroyMesh(otherTriangle);
     const auto sphere=renderer.createMesh(makeSphere(48,24));
     const auto mixed=[&] {
         renderer.resetHistory();

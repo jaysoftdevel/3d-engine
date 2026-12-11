@@ -1,5 +1,6 @@
 #include "../internal.hpp"
 #include <cstring>
+#include <stdexcept>
 #include <utility>
 
 namespace rf::gfx {
@@ -36,14 +37,20 @@ unsigned Renderer::Impl::lodLevel(const GpuMesh &m, const GpuInstance &instance)
             selected = unsigned(i + 1);
     return selected;
 }
-void Renderer::Impl::mesh(const GpuMesh &m, std::span<const GpuInstance> batch, bool patches) {
+void Renderer::Impl::mesh(const GpuMesh &m, std::span<const GpuInstance> batch, bool patches,
+                          std::span<const unsigned> selectedLods) {
     if (batch.empty())
         return;
     if(!patches&&!m.lods.empty()){
-        std::array<std::vector<GpuInstance>,4> groups;
-        for(auto &instance:batch){
-            const unsigned selected=lodLevel(m,instance);
-            groups[selected].push_back(instance);
+        if (!selectedLods.empty() && selectedLods.size() != batch.size())
+            throw std::logic_error("LOD selections must match the instance batch");
+        auto &groups=lodInstanceScratch;
+        for (auto &group:groups) group.clear();
+        for(size_t i=0;i<batch.size();++i){
+            const unsigned selected=selectedLods.empty()?lodLevel(m,batch[i]):selectedLods[i];
+            if (selected>=groups.size() || selected>m.lods.size())
+                throw std::logic_error("LOD selection is out of range");
+            groups[selected].push_back(batch[i]);
             if(countDraws&&selected){stats.lodInstances++;stats.lodTrianglesSaved+=(m.count-m.lods[selected-1].count)/3;}
         }
         drawInstances(m, groups[0], false);
@@ -236,10 +243,12 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
             instance.normal[7]=c.surfaceDamage.brittle?1.f:0.f;
             instance.normal[11]=0.f;
         }
+        const unsigned selectedLod=lodLevel(geometry,instance);
         prepared[index] =
             {&c, &mesh->second,
              instance,
-             key(c),bounds,distanceSquared,dot(bounds.center-camera.position,camera.direction),damage.stamp,inCamera};
+             key(c),bounds,distanceSquared,dot(bounds.center-camera.position,camera.direction),damage.stamp,
+             selectedLod,inCamera};
       }
     };
     stats.preparationWorkers = jobs.parallelFor(commands.size(), 2048, prepare);
@@ -293,6 +302,7 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
     const PreparedDraw *first = nullptr;
     const PreparedDraw *boundMaterial = nullptr;
     instanceScratch.clear();
+    lodLevelScratch.clear();
     // After the depth prepass, opaque surfaces only shade the visible fragment; masked ones still resolve alpha.
     const bool lateDepth = depthPrepassed && p == sceneProgram && !transparent;
     const bool useVirtual=!vt.sources.empty() && !transparent && !shadow && !depthOnly &&
@@ -362,8 +372,9 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         }
         if (command >= 0) {
             gl.BindVertexArray(first->mesh->vao);
-            gl.DrawElementsIndirect(GL_TRIANGLES, 0x1405,
-                                    reinterpret_cast<const void *>(std::uintptr_t(command) * 5 * sizeof(unsigned)));
+            const auto offset=reinterpret_cast<const void *>(std::uintptr_t(command) * 5 * sizeof(unsigned));
+            if (first->mesh->ibo) gl.DrawElementsIndirect(GL_TRIANGLES, 0x1405, offset);
+            else gl.DrawArraysIndirect(GL_TRIANGLES, offset);
             if (countDraws)
                 ++stats.drawCalls;
             ++stats.indirectDraws;
@@ -373,8 +384,9 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             preparedInstanceSerial==instanceSerial)
             drawInstances(*first->mesh,instanceScratch,false,preparedInstanceSlots[std::size_t(first-prepared.data())]);
         else
-            mesh(*first->mesh,instanceScratch);
+            mesh(*first->mesh,instanceScratch,false,probeCapture?std::span<const unsigned>{}:std::span<const unsigned>{lodLevelScratch});
         instanceScratch.clear();
+        lodLevelScratch.clear();
     };
     const auto& opaque=gpuPass?(cameraPass?cameraCpuOpaqueOrder:cpuOpaqueOrder):
         (cameraPass?cameraOpaqueOrder:opaqueOrder);
@@ -414,6 +426,7 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         if (!first)
             first = &draw;
         instanceScratch.push_back(draw.instance);
+        lodLevelScratch.push_back(draw.lodLevel);
     }
     flush();
     if (gpuPass) {
