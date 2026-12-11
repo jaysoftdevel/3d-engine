@@ -1,0 +1,224 @@
+#include "../internal.hpp"
+
+namespace rf::gfx {
+
+using namespace vl;
+
+void Renderer::Impl::projectionTerms(unsigned p, bool xy) {
+    // Perspective depth reconstruction needs only these projection entries, not a full inverse matrix multiply.
+    if (xy)
+        gl.Uniform4f(uniform(p, "projectionXY"), projection.m[0], projection.m[5], projection.m[8],
+                     projection.m[9]);
+    gl.Uniform2f(uniform(p, "depthTerms"), projection.m[10], projection.m[14]);
+}
+void Renderer::Impl::fullscreen(unsigned p, unsigned fbo,int targetWidth,int targetHeight) {
+    gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+    gl.Viewport(0, 0, targetWidth?targetWidth:width, targetHeight?targetHeight:height);
+    gl.UseProgram(p);
+    gl.BindVertexArray(fullscreenVao);
+    gl.DrawArrays(GL_TRIANGLES, 0, 3);
+    stats.drawCalls++;
+    stats.postPasses++;
+}
+unsigned Renderer::Impl::antialias(unsigned source) {
+    const bool spatial=spatialUpscaling();
+    if (settings().antiAliasing == AntiAliasing::TAA) {
+        if (spatial) spatialUpscale(source);
+        else presentTemporal(source);
+        return source;
+    }
+
+    auto metrics = [&](unsigned p) {
+        gl.UseProgram(p);
+        gl.Uniform4f(uniform(p, "rtMetrics"), 1.f / width, 1.f / height, width, height);
+    };
+    if (settings().antiAliasing == AntiAliasing::SMAA) {
+        gl.ClearColor(0, 0, 0, 0);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, edges.fbo);
+        gl.Clear(GL_COLOR_BUFFER_BIT);
+        metrics(smaaEdgeProgram);
+        sampler(smaaEdgeProgram, "source", source, 0);
+        fullscreen(smaaEdgeProgram, edges.fbo);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, weights.fbo);
+        gl.Clear(GL_COLOR_BUFFER_BIT);
+        metrics(smaaWeightProgram);
+        sampler(smaaWeightProgram, "edgesTex", edges.texture, 0);
+        sampler(smaaWeightProgram, "areaTex", smaaArea, 1);
+        sampler(smaaWeightProgram, "searchTex", smaaSearch, 2);
+        fullscreen(smaaWeightProgram, weights.fbo);
+        metrics(smaaBlendProgram);
+        sampler(smaaBlendProgram, "source", source, 0);
+        sampler(smaaBlendProgram, "blendTex", weights.texture, 1);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, spatial ? upscaleSource.fbo : outputFramebuffer());
+        gl.Viewport(0, 0, spatial ? width : outputWidth, spatial ? height : outputHeight);
+        gl.UseProgram(smaaBlendProgram);
+        gl.BindVertexArray(fullscreenVao);
+        gl.DrawArrays(GL_TRIANGLES, 0, 3);
+        stats.drawCalls++;
+        stats.postPasses++;
+        if (spatial)
+            spatialUpscale(upscaleSource.texture);
+        return source;
+    }
+    unsigned p = settings().antiAliasing == AntiAliasing::FXAA ? fxaaProgram : upscaleProgram;
+    if (spatial && p == upscaleProgram) {
+        spatialUpscale(source);
+        return source;
+    }
+    // Spatial upscaling filters at render resolution first so edge detection sees the unscaled image.
+    const int targetWidth = spatial ? width : outputWidth, targetHeight = spatial ? height : outputHeight;
+    gl.UseProgram(p);
+    sampler(p, "source", source, 0);
+    gl.Uniform2f(uniform(p, "pixel"), 1.f / width, 1.f / height);
+    scalar(p, "sharpening", settings().sharpening);
+    scalar(p, "edgeStrength", 0.f);
+    integer(p, "sameSize", width == targetWidth && height == targetHeight);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, spatial ? upscaleSource.fbo : outputFramebuffer());
+    gl.Viewport(0, 0, targetWidth, targetHeight);
+    gl.UseProgram(p);
+    gl.BindVertexArray(fullscreenVao);
+    gl.DrawArrays(GL_TRIANGLES, 0, 3);
+    stats.drawCalls++;
+    stats.postPasses++;
+    if (spatial)
+        spatialUpscale(upscaleSource.texture);
+    return source;
+}
+void Renderer::Impl::uploadLensFlares(unsigned program) {
+    constexpr unsigned maxFlares = 6;
+    struct Candidate {
+        std::array<float,4> sample, appearance;
+    };
+    std::array<Candidate,maxFlares> chosen{};
+    unsigned count=0;
+    const auto smooth=[](float x) {
+        const float t=std::clamp(x,0.f,1.f);
+        return t*t*(3.f-2.f*t);
+    };
+    const float aspect=float(outputWidth)/outputHeight;
+    for (const auto& light:lights) {
+        if (light.type!=LightType::Spot || light.lensFlare<=0.f || light.intensity<=0.f) continue;
+        const V3 toEye=camera.position-light.position;
+        const float range=length(toEye);
+        const float viewDepth=-transformPoint(view,light.position).z;
+        if (range<.20f || range>=light.radius || viewDepth<=camera.nearPlane*1.1f) continue;
+        const V3 direction=toEye/range;
+        const float edge=std::cos(light.outerCone), core=std::cos(light.innerCone);
+        const float cone=smooth((dot(normalized(light.direction),direction)-edge)/std::max(.0001f,core-edge));
+        if (cone<=0.f) continue;
+        const auto clip=transformPoint(vp,light.position);
+        const float u=clip.x*.5f+.5f-jitter[0], v=clip.y*.5f+.5f-jitter[1];
+        const float screen=smooth(std::min({u,v,1.f-u,1.f-v})/.055f);
+        const float distanceFade=smooth((light.radius-range)/(light.radius*.32f));
+        const float strength=light.lensFlare*cone*screen*distanceFade/(1.f+.012f*range*range);
+        if (strength<.001f || clip.z < -1.f || clip.z>=1.f) continue;
+        const float radius=std::clamp(projection.m[5]*light.sourceRadiusMetres/(2.f*viewDepth),.003f,.040f);
+        // Keep the occlusion sample in the jittered depth space and the flare
+        // origin in display space. Bias by the physical emitter radius.
+        const V3 closer=light.position+direction*std::clamp(light.sourceRadiusMetres*.60f,.015f,.075f);
+        const float depth=transformPoint(vp,closer).z*.5f+.5f;
+        const Candidate c{{u,v,depth,radius},{light.color.r,light.color.g,light.color.b,strength}};
+        auto it=chosen.begin();
+        while (it!=chosen.begin()+count && it->appearance[3]>=strength) ++it;
+        if (it==chosen.end()) continue;
+        if (count<maxFlares) ++count;
+        std::move_backward(it,chosen.begin()+count-1,chosen.begin()+count);
+        *it=c;
+    }
+    integer(program,"lensFlareCount",int(count));
+    stats.lensFlareSources=count;
+    if (!count) return;
+    std::array<float,maxFlares*4> samples{},appearance{};
+    for (unsigned i=0;i<count;++i) {
+        std::copy(chosen[i].sample.begin(),chosen[i].sample.end(),samples.begin()+4*i);
+        std::copy(chosen[i].appearance.begin(),chosen[i].appearance.end(),appearance.begin()+4*i);
+    }
+    gl.Uniform4fv(uniform(program,"flareSamples[0]"),count,samples.data());
+    gl.Uniform4fv(uniform(program,"flareColor[0]"),count,appearance.data());
+    gl.Uniform2f(uniform(program,"flareJitter"),jitter[0],jitter[1]);
+    scalar(program,"flareAspect",aspect);
+}
+
+void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
+    unsigned sharpScene=0;
+    unsigned current = postAdvanced(source,sharpScene);
+    const auto [postWidth,postHeight]=postDimensions();
+    if (dof.fbo && settings().maximumBlur>0.f && (camera.optics || settings().aperture>0.f)) {
+        const auto subject=camera.optics?camera.optics->focusDistanceMetres:std::nullopt;
+        const bool autofocus=settings().autoFocus && !subject;
+        if (autofocus) {
+            unsigned next = 1 - focusIndex;
+            gl.UseProgram(focusProgram);
+            sampler(focusProgram, "depthMap", sceneDepth, 0);
+            sampler(focusProgram, "previous", focus[focusIndex].texture, 1);
+            projectionTerms(focusProgram, false);
+            gl.Uniform2f(uniform(focusProgram, "pixel"), 1.f / width, 1.f / height);
+            scalar(focusProgram, "farDistance", farDistance);
+            scalar(focusProgram, "dt", std::clamp(environment.deltaSeconds, 0.f, .25f));
+            scalar(focusProgram, "speed", settings().focusAdaptation);
+            integer(focusProgram, "valid", focusValid);
+            gl.BindFramebuffer(GL_FRAMEBUFFER, focus[next].fbo);
+            gl.Viewport(0, 0, 1, 1);
+            gl.BindVertexArray(fullscreenVao);
+            gl.DrawArrays(GL_TRIANGLES, 0, 3);
+            ++stats.drawCalls;
+            ++stats.postPasses;
+            focusIndex = next;
+            focusValid = true;
+        }
+        gl.UseProgram(dofProgram);
+        sampler(dofProgram, "source", current, 0);
+        sampler(dofProgram, "depthMap", sceneDepth, 1);
+        projectionTerms(dofProgram, false);
+        sampler(dofProgram, "focusMap", focus[focusIndex].texture, 2);
+        integer(dofProgram, "autoFocus", autofocus);
+        scalar(dofProgram, "focusDistance", subject.value_or(settings().focusDistance));
+        integer(dofProgram, "physicalLens", camera.optics.has_value());
+        if (camera.optics) {
+            scalar(dofProgram, "lensFocalLength", camera.optics->focalLengthMetres);
+            scalar(dofProgram, "lensFNumber", camera.optics->fNumber);
+            scalar(dofProgram, "lensSensorHeight", camera.optics->sensorHeightMetres);
+            scalar(dofProgram, "imageHeight",float(postHeight));
+        }
+        scalar(dofProgram, "aperture", settings().aperture);
+        scalar(dofProgram,"maxBlur",settings().maximumBlur*float(postHeight)/float(outputHeight));
+        integer(dofProgram,"samples",effectSamples(std::array{0,8,16,24,32}[int(settings().depthOfField)],8));
+        gl.Uniform2f(uniform(dofProgram,"pixel"),1.f/postWidth,1.f/postHeight);
+        gl.Uniform2f(uniform(dofProgram,"sceneJitter"),jitter[0],jitter[1]);
+        fullscreen(dofProgram,dof.fbo,postWidth,postHeight);
+        current = dof.texture;
+    }
+    current=applySpeedEffects(current,sharpScene);
+    const unsigned bloom=drawBloom(current);
+    gl.UseProgram(tonemapProgram);
+    const auto& rain=camera.windshield;
+    gl.Uniform4f(uniform(tonemapProgram,"windshieldOptions"),rain.coverage,rain.flowPhase,rain.crosswind,rain.airSpeed);
+    scalar(tonemapProgram,"windshieldWiper",rain.wiperPhase);
+    if (rain.coverage>.001f || rain.wiperPhase>=0.f) {
+        gl.Uniform4fv(uniform(tonemapProgram,"windshieldUpper"),1,rain.upper.data());
+        gl.Uniform4fv(uniform(tonemapProgram,"windshieldLower"),1,rain.lower.data());
+    }
+    sampler(tonemapProgram, "source", current, 0);
+    sampler(tonemapProgram, "depthMap", sceneDepth, 1);
+    sampler(tonemapProgram, "normalMap", sceneNormal, 2);
+    sampler(tonemapProgram, "bloomMap", bloom, 3);
+    sampler(tonemapProgram, "exposureMap", exposure[exposureIndex].texture, 4);
+    sampler(tonemapProgram,"luminanceMap",luminance.texture,5);scalar(tonemapProgram,"localExposure",settings().localExposure);
+    scalar(tonemapProgram, "bloomStrength", bloom?settings().bloomStrength*environment.bloomScale:0.f);
+    scalar(tonemapProgram, "exposureEV", settings().exposureCompensation +
+        (camera.optics && camera.optics->physicalExposure ? float(std::log2(camera.optics->exposureMultiplier())) : 0));
+    integer(tonemapProgram, "autoExposure", exposureValid);
+    integer(tonemapProgram, "toneMapper", int(settings().toneMapper));
+    scalar(tonemapProgram, "contrast", settings().contrast);
+    scalar(tonemapProgram, "saturation", settings().saturation);
+    scalar(tonemapProgram, "temperature", settings().temperature);
+    scalar(tonemapProgram, "vignette", settings().vignette);
+    scalar(tonemapProgram, "fusion", std::array{0.f, .15f, .3f, .5f, .7f}[int(settings().edgeFusion)]);
+    gl.Uniform2f(uniform(tonemapProgram,"pixel"),1.f/postWidth,1.f/postHeight);
+    gl.Uniform2f(uniform(tonemapProgram,"sceneJitter"),jitter[0],jitter[1]);
+    uploadLensFlares(tonemapProgram);
+    fullscreen(tonemapProgram,display.fbo,postWidth,postHeight);
+    antialias(display.texture);
+}
+
+} // namespace rf::gfx

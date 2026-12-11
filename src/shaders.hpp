@@ -1,0 +1,949 @@
+#pragma once
+#include <string>
+#include "procedural_shader.hpp"
+#include "lighting_shaders.hpp"
+#include "virtual_texture_shader.hpp"
+#include "refraction_shader.hpp"
+#include "fog_shader.hpp"
+namespace rf::gfx::shader {
+inline const char *vertexWater = R"GLSL(
+uniform int waterMotion;
+uniform float waveStrength,waveStep;
+uniform vec3 eye;
+vec3 wave(vec2 p,float time,vec2 direction,float wavelength,float amplitude) {
+    float k=6.2831853/wavelength;
+    float phase=dot(p,direction)*k-mod(time*sqrt(9.81*k),6.2831853);
+    return vec3(amplitude*sin(phase),direction*(amplitude*k*cos(phase)));
+}
+vec3 wavesAt(vec3 point,float time) {
+    vec3 offset=point-eye;
+    float limit=waterMotion==1?220.:88.;
+    float squared=dot(offset,offset);
+    if (squared>=limit*limit) return vec3(0);
+    float fade=1.-smoothstep(.58*limit*limit,limit*limit,squared);
+    vec3 waves=waterMotion==1?
+        wave(point.xz,time,vec2(.68,.733),20.3,.073)+
+        wave(point.xz,time,vec2(-.21,.977),12.14,.037)+
+        wave(point.xz,time,vec2(.91,.415),7.4,.017):
+        wave(point.xz,time,vec2(.83,.558),.92,.0017)+
+        wave(point.xz,time,vec2(-.51,.86),.451,.0011)+
+        wave(point.xz,time,vec2(.3,.954),.257,.0009);
+    return waves*(waveStrength*fade);
+}
+vec2 waterUv(float time) {
+    float drift=mod(time,29.)*(6.2831853/29.);
+    return vec2(.072*sin(drift),.054*cos(drift));
+}
+)GLSL";
+inline const char *vertexTire = R"GLSL(
+// Smoothly join the lower shoulder to the contact plane without squashing the crown.
+void tireContact(inout vec4 point,mat4 basis,float radius,float compression,
+                 out vec3 contactUp,out float stretch) {
+    contactUp=vec3(0,1,0);
+    stretch=1.;
+    if (compression<=0.) return;
+    vec3 axle=basis[0].xyz;
+    vec3 up=contactUp-axle*(axle.y/max(dot(axle,axle),1e-8));
+    float squared=dot(up,up);
+    if (squared<1e-5) return;
+    contactUp=up*inversesqrt(squared);
+    float penetration=compression-radius-dot(point.xyz-basis[3].xyz,contactUp);
+    float shoulder=max(.001,compression*.44);
+    float blend=clamp(.5+.5*penetration/shoulder,0.,1.);
+    float lift=blend*blend*shoulder+max(0.,penetration-shoulder);
+    point.xyz+=contactUp*lift;
+    stretch=max(.035,1.-blend);
+}
+)GLSL";
+inline const char* vertexPanelMarks=R"GLSL(
+uniform samplerBuffer panelMarks;
+// The return vector holds the weight gradient and the displacement weight.
+vec4 panelBend(vec3 relative,float radius,vec3 displacement,vec4 travel,float narrow) {
+    float inverseRadiusSquared=1./max(1e-12,radius*radius);
+    float depthSquared=dot(displacement,displacement);
+    vec3 narrowGradient=relative*(-4.*narrow*inverseRadiusSquared);
+    vec4 local=vec4(narrowGradient,narrow*narrow);
+    if (travel.w<=0. || depthSquared<1e-10) return local;
+
+    vec3 inward=displacement*inversesqrt(depthSquared);
+    vec3 tangent=travel.xyz-inward*dot(travel.xyz,inward);
+    float tangentSquared=dot(tangent,tangent);
+    if (tangentSquared<1e-6) return local;
+    tangent*=inversesqrt(tangentSquared);
+    vec3 across=cross(inward,tangent);
+    float span=dot(relative,across);
+    // Extend the neutral bend along the crease and through adjacent parts.
+    vec3 metric=relative-.654*dot(relative,tangent)*tangent
+                        -.36*span*across-.45*dot(relative,inward)*inward;
+    float broad=max(0.,1.-dot(relative,metric)*inverseRadiusSquared);
+    float stripe=span/(.44*radius);
+    float crease=max(0.,1.-stripe*stripe);
+    float ridge=.80+.48*crease*crease;
+    vec3 creaseGradient=across*(-1.92*crease*stripe/(.44*radius));
+    vec3 broadGradient=metric*(-4.*broad*inverseRadiusSquared);
+    return mix(local,vec4(broadGradient*ridge+creaseGradient*broad*broad,broad*broad*ridge),travel.w);
+}
+vec3 damagedPanel(vec3 point,int first,inout vec3 normal) {
+    vec3 result=point;
+    mat3 jacobian=mat3(1.);
+    int count=int(texelFetch(panelMarks,first).x);
+    for(int i=0;i<count;++i) {
+        int index=first+1+3*i;
+        vec4 sphere=texelFetch(panelMarks,index);
+        vec3 relative=point-sphere.xyz;
+        float rangeSquared=dot(relative,relative)/max(1e-12,sphere.w*sphere.w);
+        // The broad field has a maximum reach of 1.7 radii.
+        if(rangeSquared>=2.9) continue;
+        float narrow=max(0.,1.-rangeSquared);
+        vec4 impact=texelFetch(panelMarks,index+1);
+        vec4 travel=texelFetch(panelMarks,index+2);
+        vec4 bend=panelBend(relative,sphere.w,impact.xyz,travel,narrow);
+        result+=impact.xyz*bend.w;
+        jacobian[0]+=impact.xyz*bend.x;
+        jacobian[1]+=impact.xyz*bend.y;
+        jacobian[2]+=impact.xyz*bend.z;
+    }
+    // Refitting to the combined field keeps specular highlights on a buckle
+    // consistent across parts and avoids order-dependent normals at overlapping dents.
+    vec3 bentNormal=cross(jacobian[1],jacobian[2])*normal.x+
+                    cross(jacobian[2],jacobian[0])*normal.y+
+                    cross(jacobian[0],jacobian[1])*normal.z;
+    if (dot(bentNormal,bentNormal)>1e-10) normal=bentNormal;
+    return result;
+}
+)GLSL";
+inline const char* panelScratches=R"GLSL(
+uniform samplerBuffer panelMarks;
+vec3 wearUnit(vec3 value,vec3 fallback) {
+    float squared=dot(value,value);
+    return squared>1e-10?value*inversesqrt(squared):fallback;
+}
+float filteredCut(float distance,float width,float footprint) {
+    footprint=max(.0004,footprint);
+    return (1.-smoothstep(max(0.,width-.5*footprint),width+.5*footprint,distance))*
+        min(1.,2.*width/footprint);
+}
+vec4 paintLayers(vec2 p,float radius,float abrasion,float coverage,float seed,float footprint) {
+    float across=p.y+.0024*sin(p.x*31.+seed*6.)+.0011*sin(p.x*84.+seed*13.);
+    float pitch=clamp(radius*.17,.014,.049);
+    float track=across/pitch+seed*3.;
+    float grain=fract(floor(track)*.517+seed*.773);
+    float distance=abs(fract(track)-(.32+.36*grain))*pitch;
+    float run=radius*(.54+.43*grain);
+    float taper=1.-smoothstep(run*.58,run,abs(p.x+radius*(grain-.5)*.26));
+    float scratch=filteredCut(distance,.0014+.0038*abrasion*grain,footprint)*taper;
+    float scuff=coverage*(.62+.38*sin(p.x*59.+across*81.+seed*11.)*
+        (1.-smoothstep(.003,.018,footprint)));
+    float transfer=coverage*smoothstep(.22,.86,.54+.31*sin(p.x*23.+across*36.+seed*8.));
+    float primer=coverage*scratch*smoothstep(.13,.57,abrasion);
+    float substrate=coverage*filteredCut(distance,.0006+.0018*abrasion*grain,footprint)*
+        taper*smoothstep(.53,.91,abrasion)*smoothstep(.18,.72,grain);
+    return vec4(scuff,transfer,primer,substrate);
+}
+float fracturedGlass(vec2 p,float coverage,float seed,float footprint) {
+    float radius=length(p);
+    float angle=atan(p.y,p.x+.00001);
+    float spokes=abs(sin(angle*6.+.23*sin(angle*11.+seed*6.)))*radius*.166667;
+    float spacing=.034+.015*seed;
+    float ring=abs(fract((radius+.006*sin(angle*7.))/spacing+seed)-.5)*spacing;
+    float branches=filteredCut(ring,.0016,footprint)*(.26+.36*sin(angle*9.+radius*31.));
+    return coverage*max(filteredCut(spokes,.0014,footprint),branches);
+}
+float panelWear(ivec2 damage,vec3 point,inout vec3 base,inout float rough,inout float metal,inout float opacity) {
+    if(damage.x<0) return 0.;
+    vec3 dx=dFdx(point),dy=dFdy(point);
+    // Local impact coordinates keep the four paint layers registered on moving panels.
+    vec4 wear=vec4(0.);
+    float cracks=0.;
+    int count=int(texelFetch(panelMarks,damage.x).x);
+    for(int i=0;i<count;++i) {
+        int index=damage.x+1+3*i;
+        vec4 sphere=texelFetch(panelMarks,index);
+        vec3 delta=point-sphere.xyz;
+        float falloff=1.-dot(delta,delta)/(sphere.w*sphere.w);
+        if(falloff<=0.) continue;
+        vec4 impact=texelFetch(panelMarks,index+1);
+        if(impact.w<=.001) continue;
+        vec3 inward=wearUnit(impact.xyz,vec3(0,1,0));
+        vec3 travel=texelFetch(panelMarks,index+2).xyz;
+        vec3 fallback=abs(inward.y)<.8?vec3(0,1,0):vec3(1,0,0);
+        vec3 axis=wearUnit(travel-inward*dot(travel,inward),normalize(cross(fallback,inward)));
+        vec3 across=cross(axis,inward);
+        vec2 p=vec2(dot(delta,axis),dot(delta,across));
+        float coverage=impact.w*smoothstep(0.,.66,falloff);
+        float seed=fract(dot(sphere.xyz,vec3(.697,.271,.459))+.324);
+        float footprint=abs(dot(dx,across))+abs(dot(dy,across));
+        if(damage.y!=0)
+            cracks=max(cracks,fracturedGlass(p,coverage,seed,length(dx)+length(dy)));
+        else
+            wear=max(wear,paintLayers(p,sphere.w,impact.w,coverage,seed,footprint));
+    }
+    if(damage.y!=0) {
+        base=mix(base,vec3(.70,.77,.81),min(.87,cracks*1.34));
+        rough=mix(rough,.68,cracks);
+        opacity+=max(0.,1.-opacity)*cracks*.78;
+        return cracks;
+    }
+    base=mix(base,base*vec3(.72,.76,.80),wear.x);
+    base=mix(base,vec3(.13,.115,.096),wear.y*.77);
+    base=mix(base,vec3(.23,.22,.20),wear.z*.91);
+    base=mix(base,vec3(.53,.55,.57),wear.w*.96);
+    rough=mix(rough,.86,max(wear.x*.78,wear.z));
+    metal=mix(mix(metal,.05,wear.z*.86),.83,wear.w);
+    return clamp(max(wear.x*.82,wear.z+wear.w*.28),0.,1.);
+}
+)GLSL";
+inline const std::string meshVertex = std::string(R"GLSL(#version 460 core
+layout(location=0)in vec3 position;layout(location=1)in vec3 normal;layout(location=2)in vec4 color;layout(location=3)in vec2 uv;
+layout(location=4)in mat4 model;layout(location=8)in mat4 previousModel;layout(location=12)in vec4 instanceColor;
+layout(location=13)in vec4 normalX;layout(location=14)in vec4 normalY;layout(location=15)in vec4 normalZ;
+invariant gl_Position;uniform float windStrength,windTime;uniform int windWeightFromAlpha;uniform vec3 windVector;uniform mat4 vp,previousVP,view,previousView;out vec3 N,P,L;out vec4 tint,currentClip,previousClip;out vec2 texcoord;out vec2 linearDepths;flat out ivec2 panelDamage;
+)GLSL") + vertexWater + vertexTire + vertexPanelMarks + R"GLSL(
+void main() {
+    vec3 positionLocal=position,localNormal=normal;
+    panelDamage=ivec2(-1,0);
+    if(normalX.w<0.) {
+        panelDamage=ivec2(int(-normalX.w)-1,int(normalY.w>.5));
+        positionLocal=damagedPanel(position,panelDamage.x,localNormal);
+    }
+    vec4 world=model*vec4(positionLocal,1),old=previousModel*vec4(positionLocal,1);
+    vec3 surfaceNormal=mat3(normalX.xyz,normalY.xyz,normalZ.xyz)*localNormal;
+    if (normalX.w>0. && normalY.w>0.) {
+        vec3 up;float stretch;
+        tireContact(world,model,normalX.w,normalY.w,up,stretch);
+        surfaceNormal=surfaceNormal*stretch+up*(dot(surfaceNormal,up)*(1.-stretch));
+    }
+    if (normalZ.w>0.) {
+        vec3 up;float stretch;
+        tireContact(old,previousModel,normalX.w,normalZ.w,up,stretch);
+    }
+    if (windStrength!=0.) {
+        float weight=windWeightFromAlpha!=0?clamp(color.a,0.,1.):uv.y;
+        world.xz+=vec2(sin(dot(world.xz,vec2(.37,.21))+windTime*1.9),cos(dot(world.xz,vec2(.19,.28))+windTime*1.3))*windStrength*weight*weight;
+        old.xz+=vec2(sin(dot(old.xz,vec2(.37,.21))+(windTime-.01667)*1.9),cos(dot(old.xz,vec2(.19,.28))+(windTime-.01667)*1.3))*windStrength*weight*weight;
+    }
+    vec4 surfaceColor=color;
+    texcoord=uv;
+    if (waterMotion!=0 && waveStrength>0.) {
+        vec3 water=wavesAt(world.xyz,windTime);
+        world.y+=water.x;
+        old.y+=wavesAt(old.xyz,windTime-waveStep).x;
+        surfaceNormal.xz-=water.yz;
+        texcoord+=waterUv(windTime);
+        if (waterMotion==1)
+            surfaceColor=mix(color,vec4(1.15,1.28,1.33,1),smoothstep(.071,.131,water.x)*.32);
+    }
+    P=world.xyz;
+    L=position;
+    N=normalize(surfaceNormal);
+    tint=surfaceColor*instanceColor;
+    if (windWeightFromAlpha!=0) tint.a=instanceColor.a;
+    currentClip=vp*world;
+    previousClip=previousVP*old;
+    linearDepths=vec2(-(previousView*old).z,-(view*world).z);
+    gl_Position=currentClip;
+}
+)GLSL";
+// The depth pass applies the same world displacement as the color pass.
+inline const std::string shadowVertex = std::string(R"GLSL(#version 460 core
+layout(location=0)in vec3 position;layout(location=2)in vec4 color;layout(location=3)in vec2 uv;
+layout(location=4)in mat4 model;layout(location=12)in vec4 instanceColor;
+layout(location=13)in vec4 normalX;layout(location=14)in vec4 normalY;
+invariant gl_Position;uniform mat4 vp;uniform float windStrength,windTime;uniform int windWeightFromAlpha;out vec2 texcoord;out vec4 tint;flat out int instanceIndex;
+)GLSL") + vertexWater + vertexTire + vertexPanelMarks + R"GLSL(
+void main() {
+    vec3 positionLocal=position,unusedNormal=vec3(0,1,0);
+    if(normalX.w<0.) positionLocal=damagedPanel(position,int(-normalX.w)-1,unusedNormal);
+    vec4 world=model*vec4(positionLocal,1);
+    vec3 up;float stretch;
+    if(normalX.w>0.) tireContact(world,model,normalX.w,normalY.w,up,stretch);
+    if (windStrength!=0.) {
+        float weight=windWeightFromAlpha!=0?clamp(color.a,0.,1.):uv.y;
+        world.xz+=vec2(sin(dot(world.xz,vec2(.37,.21))+windTime*1.9),cos(dot(world.xz,vec2(.19,.28))+windTime*1.3))*windStrength*weight*weight;
+    }
+    texcoord=uv;
+    if (waterMotion!=0 && waveStrength>0.) {
+        world.y+=wavesAt(world.xyz,windTime).x;
+        texcoord+=waterUv(windTime);
+    }
+    gl_Position=vp*world;
+    tint=color*instanceColor;
+    if (windWeightFromAlpha!=0) tint.a=instanceColor.a;
+    instanceIndex=gl_InstanceID;
+}
+)GLSL";
+inline const char *grazingTransmission = R"GLSL(
+uniform float grazingOpacity,glassIOR,glassReflectance;
+bool thinGlass(int mode){return mode==2&&glassIOR>=1.;}
+float thinGlassReflection(vec3 normal,vec3 toEye){
+ float cosine=clamp(abs(dot(normal,toEye)),0.,1.);
+ float f0=(glassIOR-1.)/(glassIOR+1.);f0=max(f0*f0,glassReflectance);
+ return f0+(1.-f0)*pow(1.-cosine,5.);
+}
+vec3 thinGlassColor(vec3 surface,vec3 reflection,float opacity,float f,out float coverage){
+ coverage=f+(1.-f)*opacity;
+ return (reflection*f+surface*((1.-f)*opacity))/max(.00001,coverage);
+}
+float glassAlpha(float alpha,int mode,vec3 normal,vec3 toEye){
+ if(mode!=2||grazingOpacity==0.)return alpha;
+ float cosine=clamp(abs(dot(normal,toEye)),0.,1.);
+ return mix(alpha,1.,grazingOpacity*pow(1.-cosine,2.8));
+}
+)GLSL";
+inline const std::string minimalFragment = std::string(R"GLSL(#version 460 core
+in vec3 N,P;in vec4 tint;in vec2 texcoord;flat in ivec2 panelDamage;
+uniform vec3 eye,sun,sunColor,skyColor,groundColor,emissive;uniform float sunIntensity,ambientIntensity,viewDistance,storm,fogDensity,roughness,metallic,textureScale,alphaCutoff,normalScale;
+uniform sampler2D albedoMap,emissiveMap;uniform samplerBuffer lightData;
+uniform int textured,hasEmissive,textureProjection,alphaMode,doubleSided,localLightCount,physicalLighting;
+uniform float compactClearcoat;
+layout(location=0)out vec4 color;
+)GLSL") + grazingTransmission + lighting::reflectance + lighting::emitterShape + lighting::lightClusters + lighting::layerFog + R"GLSL(
+vec3 safe(vec3 v,vec3 fallback){float d=dot(v,v);return d>1e-12?v*inversesqrt(d):fallback;}
+vec2 mapUV(){vec3 n=abs(N);return textureScale*(textureProjection==0?texcoord:n.y>=n.x&&n.y>=n.z?P.xz:n.x>=n.z?P.zy:P.xy);}
+vec3 shade(vec3 base,vec3 n,vec3 v,vec3 l,vec3 highlight,float pr,float pm,float wrap){
+ float cosine=dot(n,l);
+ vec3 h=safe(v+highlight,n);
+ float spec=pow(max(dot(n,h),0.),mix(8.,48.,1.-clamp(pr,0.,1.)));
+ return base*mix(.31831,.18,clamp(pm,0.,1.))*wrappedDiffuse(cosine,wrap)+spec*(.025+.12*pm)*max(cosine,0.);
+}
+)GLSL" + proceduralSurfaceCode + panelScratches + R"GLSL(
+void main(){vec2 uv=mapUV();vec4 base=tint;if(textured!=0)base*=texture(albedoMap,uv);if(alphaMode==1&&base.a<alphaCutoff)discard;vec3 n=safe(N,vec3(0,1,0));if(doubleSided!=0&&!gl_FrontFacing)n=-n;float pr=roughness,pm=metallic;if(surfaceKind!=0)proceduralSurface(base.rgb,n,pr,pm);float wear=panelWear(panelDamage,L,base.rgb,pr,pm,base.a);base.rgb=physicalReflectance(base.rgb,alphaMode);vec3 v=safe(eye-P,n),sunRay=safe(sun,n);vec3 lit=base.rgb*(physicalLighting!=0?vec3(0):mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.5)+shade(base.rgb,n,v,sunRay,sunRay,pr,pm,diffuseWrap)*sunColor*sunIntensity;
+if(localLightCount>0){uvec2 range=clusterLights(0.);for(uint i=0u;i<128u;i++){if(i>=range.y)break;int index=int(texelFetch(lightIndices,int(range.x+i)).r)*lightTexels;vec4 a=texelFetch(lightData,index),b=texelFetch(lightData,index+1),c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);vec3 delta=a.xyz-P;float dd=dot(delta,delta);if(dd>=a.w*a.w||dd<.000001)continue;float dist=sqrt(dd);vec3 l=delta/dist;float q=dd/(a.w*a.w),fall=max(1.-q*q,0.);float attenuation=fall*fall/(d.z>.5?max(dd,d.w*d.w):dd+1.);if(spotEmitter(d.y))attenuation*=smoothstep(c.w,d.x,dot(-l,safe(c.xyz,vec3(0,-1,0))));vec3 highlight=safe(emitterAlongRay(index,d.y,delta,reflect(-v,n)),l);lit+=shade(base.rgb,n,v,l,highlight,pr,pm,0.)*b.rgb*b.w*attenuation;}}
+vec3 e=emissive*surfaceEmission();if(hasEmissive!=0)e*=texture(emissiveMap,uv).rgb;lit+=e;
+if(compactClearcoat>0.){
+ vec3 ray=reflect(-v,n);
+ float coat=compactClearcoat*(1.-.91*wear)*(.04+.96*pow(1.-clamp(dot(n,v),0.,1.),5.));
+ vec3 hemi=mix(groundColor*.22,skyColor*.62,smoothstep(-.25,.36,ray.y))*ambientIntensity;
+ lit=mix(lit,hemi,coat*.74);
+}
+float opacity=glassAlpha(base.a,alphaMode,n,v);
+if(thinGlass(alphaMode)){
+ vec3 ray=reflect(-v,n);
+ vec3 reflected=mix(groundColor*.22,skyColor*.62,smoothstep(-.20,.29,ray.y))*ambientIntensity;
+ lit=thinGlassColor(lit,reflected,clamp(base.a,0.,1.),thinGlassReflection(n,v),opacity);
+}
+if(alphaMode>=2)lit=fogLayer(lit,P-eye,eye.y,alphaMode==3);
+else if(fogDensity>0.){
+ float fog=smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(P-eye))*fogDensity;
+ lit=mix(lit,mix(groundColor,skyColor,.65),clamp(fog,0.,1.));
+}
+color=vec4(clamp(lit,vec3(0),vec3(60000)),alphaMode>=2?surfaceAlpha(opacity):1.);}
+)GLSL";
+
+inline const std::string sceneFragment = std::string(R"GLSL(#version 460 core
+in vec3 N,P;in vec4 tint,currentClip,previousClip;in vec2 texcoord,linearDepths;flat in ivec2 panelDamage;
+uniform vec3 eye,sun,sunColor,skyColor,groundColor,emissive,constantOrm;uniform float sunIntensity,ambientIntensity,roughness,metallic,viewDistance,storm,fogDensity,normalScale,alphaCutoff;
+uniform sampler2D albedoMap,normalMap,ormMap,emissiveMap,brdfMap;uniform sampler2DShadow shadowPcf;uniform sampler3D materialNoise;uniform int textureProjection,lowestTextures;uniform float textureScale,macroVariation,clearcoat,clearcoatRoughness,environmentRotation,occlusionStrength;uniform samplerCube irradianceMap,environmentMap;
+uniform float detailCellsPerMetre,indirectSpecular;uniform vec3 detailStrength;
+uniform float parallaxDepthMetres,shadingFootprint;
+uniform int tireDecalOffset;
+uniform int probeReflectionsOnly;
+uniform float interiorDepth;uniform int planarSurface;
+uniform samplerBuffer lightData;
+uniform int physicalLighting,deferIndirect;
+uniform int textured,hasNormal,hasOrm,hasEmissive,alphaMode,doubleSided,shadowQuality,receiveShadow,giMode,iblEnabled,localLightCount,reactive,bc5Normal;
+uniform mat4 lightVP,view;
+#ifdef JSD_OIT
+layout(location=0)out vec4 color;layout(location=1)out float reveal;vec4 normal,surface,motion,albedo,direct,reservoir;
+#else
+layout(location=0)out vec4 color;layout(location=1)out vec4 normal;layout(location=2)out vec4 surface;layout(location=3)out vec4 motion;layout(location=4)out vec4 albedo;layout(location=5)out vec4 direct;layout(location=6)out vec4 reservoir;
+#endif
+)GLSL") + grazingTransmission + lighting::refractedBackground + lighting::layerFog + R"GLSL(
+vec3 safeNormal(vec3 a,vec3 fallback){float len=dot(a,a);return len>1e-12?a*inversesqrt(len):fallback;}
+vec3 brdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal){vec3 h=safeNormal(v+l,n);float nl=clamp(dot(n,l),0.,1.),nv=clamp(dot(n,v),.001,1.),nh=clamp(dot(n,h),0.,1.),vh=clamp(dot(v,h),0.,1.);float a=r*r,a2=a*a,d=nh*nh*(a2-1.)+1.,D=a2/max(3.14159265*d*d,1.e-10),k=(r+1.)*(r+1.)/8.;float G=nv/(nv*(1.-k)+k)*nl/max(nl*(1.-k)+k,.001);vec3 f0=mix(vec3(.04),base,metal),F=f0+(1.-f0)*pow(1.-vh,5.);return ((1.-F)*(1.-metal)*base/3.14159265+D*G*F/max(4.*nv*nl,.001))*nl;}
+vec3 environmentDirection(vec3 d){float c=cos(-environmentRotation),s=sin(-environmentRotation);return vec3(c*d.x+s*d.z,d.y,-s*d.x+c*d.z);}
+vec3 weights(vec3 n){vec3 w=pow(abs(n),vec3(5));return w/max(dot(w,vec3(1)),.001);}
+vec2 roomUV;
+float roomShade;
+float roadRelief;
+void sampleRoom() {
+ roomUV=texcoord*textureScale;
+ roomShade=1.;
+ if(interiorDepth<=0.||textureProjection!=0)return;
+ vec3 dx=dFdx(P),dy=dFdy(P),n=normalize(N);
+ vec3 u=cross(dy,n),v=cross(n,dx);
+ vec2 gx=dFdx(roomUV),gy=dFdy(roomUV);
+ float area=dot(dx,u);
+ vec3 ray=P-eye;
+ float facing=-dot(ray,n);
+ if(abs(area)<1.e-10||facing<=.001)return;
+ // Intersect a virtual room behind the real window frame. Gradients convert
+ // the sightline to UV metres independently of each window's dimensions.
+ vec2 travel=(gx*dot(ray,u)+gy*dot(ray,v))*(interiorDepth/(area*facing));
+ vec2 remaining=mix(roomUV,1.-roomUV,greaterThan(travel,vec2(0)));
+ vec2 wall=remaining/max(abs(travel),vec2(.0001));
+ float hit=clamp(min(wall.x,wall.y),0.,1.);
+ roomUV=clamp(roomUV+travel*hit,vec2(.009),vec2(.991));
+ if(hit<1.){
+  if(wall.x<wall.y)roomUV.x=.15+.16*hit;
+  else roomUV.y=travel.y<0.?.08+.17*hit:.91-.16*hit;
+  roomShade=mix(wall.x<wall.y?.36:.52,1.,smoothstep(.72,1.,hit));
+ }
+}
+float crackDepth(vec2 p) {
+ p*=vec2(.93,1.08);
+ float a=abs(fract(p.x+.21*sin(p.y*2.7+.13*p.x)+.05*sin(p.y*7.9)*cos(p.x*3.1))-.5);
+ float b=abs(fract(p.y*.78+.23*cos(p.x*3.3-.16*p.y)+.07*sin(p.x*9.1))-.5);
+ float aOpen=smoothstep(-.30,.42,sin(p.y*2.9+p.x*.72));
+ float bOpen=smoothstep(.04,.67,cos(p.x*3.7-p.y*.95));
+ return max((1.-smoothstep(.007,.036,a))*aOpen,(1.-smoothstep(.006,.026,b))*bOpen*.78);
+}
+void sampleRelief() {
+ roadRelief=0.;
+ if(parallaxDepthMetres<=0.||textureProjection!=0)return;
+ vec3 dx=dFdx(P),dy=dFdy(P);
+ vec2 gx=dFdx(texcoord)*textureScale,gy=dFdy(texcoord)*textureScale;
+ float footprint=max(length(dx),length(dy))*shadingFootprint;
+ float fade=1.-smoothstep(.016,.052,footprint);
+ vec3 n=safeNormal(N,vec3(0,1,0)),ray=safeNormal(eye-P,n);
+ float facing=dot(ray,n);
+ fade*=smoothstep(.42,.91,n.y)*smoothstep(.07,.20,facing);
+ if(fade<=0.)return;
+ vec3 a=cross(dy,n),b=cross(n,dx);
+ float area=dot(a,dx);
+ if(abs(area)<1.e-10)return;
+ vec3 travel=-(ray-n*facing)*(parallaxDepthMetres*fade/max(.14,facing));
+ vec2 point=P.xz;
+ float previousDepth=crackDepth(point),depth=previousDepth;
+ if(depth<=0.)return;
+ float layer=0.,stepSize=.125;
+ for(int i=0;i<8;i++){
+  if(layer>=depth)break;
+  previousDepth=depth;
+  layer+=stepSize;
+  depth=crackDepth(point+travel.xz*layer);
+ }
+ float before=max(0.,previousDepth-layer+stepSize),after=max(0.,layer-depth);
+ float hit=layer-stepSize*after/max(1.e-6,before+after);
+ roomUV+=(gx*dot(a,travel)+gy*dot(b,travel))*(hit/area);
+ roadRelief=crackDepth(point+travel.xz*hit)*fade;
+}
+vec4 mapped(sampler2D map){
+ if(textureProjection==0){
+  if(interiorDepth>0.||parallaxDepthMetres>0.)return textureGrad(map,roomUV,dFdx(texcoord)*textureScale,dFdy(texcoord)*textureScale);
+  return texture(map,texcoord*textureScale);
+ }
+ vec3 w=weights(normalize(N));
+ vec3 p=P*textureScale,dx=dFdx(p),dy=dFdy(p);
+ if(lowestTextures!=0||max(w.x,max(w.y,w.z))>.998){
+  if(w.y>=w.x&&w.y>=w.z)return textureGrad(map,p.xz,dx.xz,dy.xz);
+  if(w.x>=w.z)return textureGrad(map,p.zy,dx.zy,dy.zy);
+  return textureGrad(map,p.xy,dx.xy,dy.xy);
+ }
+ return textureGrad(map,p.zy,dx.zy,dy.zy)*w.x+textureGrad(map,p.xz,dx.xz,dy.xz)*w.y+
+        textureGrad(map,p.xy,dx.xy,dy.xy)*w.z;
+}
+)GLSL" + virtualTextureCode + proceduralSurfaceCode + lighting::shadows + lighting::probes + lighting::ambient + lighting::surfaceFlags + lighting::reflectance + lighting::layers + lighting::emitterShape + lighting::lightClusters + lighting::direct + panelScratches + R"GLSL(
+uniform float subsurface,subsurfaceRadius;uniform vec3 subsurfaceColor;
+uniform int rtShadows;uniform sampler2D rtShadowMask;
+float treadDecal(vec3 n) {
+ if(tireDecalOffset<0)return 0.;
+ float footprint=max(length(dFdx(P.xz)),length(dFdy(P.xz)))*shadingFootprint;
+ float fade=(1.-smoothstep(.055,.175,footprint))*smoothstep(.46,.79,n.y)*
+  (1.-smoothstep(42.,60.,length(P.xz-eye.xz)));
+ if(fade<=0.)return 0.;
+ vec4 grid=texelFetch(panelMarks,tireDecalOffset);
+ ivec2 ij=ivec2(floor((P.xz-grid.xy)/grid.w));
+ int side=int(grid.z);
+ if(any(lessThan(ij,ivec2(0)))||any(greaterThanEqual(ij,ivec2(side))))return 0.;
+ vec4 tile=texelFetch(panelMarks,tireDecalOffset+3*(1+ij.y*side+ij.x));
+ float result=0.;
+ for(int i=0;i<int(tile.y);++i){
+  int index=tireDecalOffset+3*(int(tile.x)+i);
+  vec4 a=texelFetch(panelMarks,index),b=texelFetch(panelMarks,index+1),data=texelFetch(panelMarks,index+2);
+  vec2 axis=b.xz-a.xz,from=P.xz-a.xz;
+  float q=clamp(dot(axis,from)/dot(axis,axis),0.,1.);
+  float height=abs(P.y-mix(a.y,b.y,q));
+  float width=mix(data.x,data.y,q),edge=length(from-axis*q);
+  if(edge>width+.075||height>=.15)continue;
+  float across=clamp(edge/width,0.,1.);
+  float run=length(axis)*q+data.z;
+  float grain=1.-.24*pow(.5+.5*cos(across*12.5663706),5.);
+  grain*=.87+.13*sin(run*19.6+across*4.8);
+  grain=mix(grain,.85,smoothstep(.011,.035,footprint));
+  float shape=1.-smoothstep(width*.70-footprint*.23,width+footprint*.42,edge);
+  float opacity=mix(a.w,b.w,q)*shape*grain*(1.-smoothstep(.055,.15,height));
+  result=max(opacity,result);
+ }
+ return result*fade;
+}
+vec3 decodeMappedNormal(vec4 encoded){
+ vec3 n=encoded.xyz*2.-1.;
+ if(bc5Normal!=0)n.z=sqrt(max(0.,1.-dot(n.xy,n.xy)));
+ return n;
+}
+// Distance in metres from this point to the sun-facing blocker in the shadow map, or zero when none is found.
+float sunThickness(vec3 n){
+ if(shadowQuality==0||receiveShadow==0||cascadeCount==0)return 0.;
+ float z=-(view*vec4(P,1.)).z;
+ if(z>=shadowSplits[cascadeCount-1])return 0.;
+ int cascade=min(int(z>shadowSplits.x)+int(z>shadowSplits.y)+int(z>shadowSplits.z),cascadeCount-1);
+ SunSample s=sunSample(n,cascade,vec2(textureSize(shadowPcf,0)));
+ return s.visible?blockerDepth(s,s.texel*2.):0.;
+}
+void applyMicroDetail(inout vec3 base,inout vec3 n,inout float rough){
+ if(detailCellsPerMetre==0.)return;
+ vec3 point=surfaceUV!=0?vec3(texcoord,0):surfaceWorld!=0?P:L;
+ vec3 dx=dFdx(point),dy=dFdy(point);
+ vec3 px=dFdx(P),py=dFdy(P);
+ float coverage=1.-smoothstep(.28,.9,detailCellsPerMetre*max(length(dx),length(dy)));
+ if(coverage<=0.)return;
+ float frequency=detailCellsPerMetre/32.;
+ vec4 grain=textureGrad(materialNoise,point*frequency+.231,dx*frequency,dy*frequency)-.5;
+ base*=1.+grain.x*detailStrength.x*coverage;
+ rough=clamp(rough+grain.z*detailStrength.z*coverage*.28,.06,1.);
+ if(detailStrength.y==0.)return;
+ vec3 a=cross(py,n),b=cross(n,px);
+ float determinant=dot(px,a);
+ if(abs(determinant)>1.e-12){
+  vec3 slope=(a*dot(dx,grain.yzw)+b*dot(dy,grain.yzw))/determinant;
+  n=safeNormal(n+slope*(detailStrength.y*coverage*.55),n);
+ }
+}
+void main(){
+ sampleRoom();
+ sampleRelief();
+ vec4 baseColor=tint;
+#ifdef JSD_VIRTUAL_MATERIAL
+ prepareVirtualSurface(safeNormal(N,vec3(0,1,0)));
+ baseColor*=virtualBlend(albedoMap,0.);
+#else
+ if(textured!=0)baseColor*=mapped(albedoMap);
+#endif
+ if(alphaMode==1&&baseColor.a<alphaCutoff)discard;
+ vec3 base=baseColor.rgb*roomShade*(1.-.33*roadRelief),n=safeNormal(N,vec3(0,1,0));
+ if(doubleSided!=0&&!gl_FrontFacing)n=-n;
+ geometricNormal=n;
+ float variance=0.;
+if(surfaceKind==0&&macroVariation>0.){
+ vec3 position=surfaceWorld!=0?P:L;
+ float broad=texture(materialNoise,position*.038+vec3(.27,.13,.71)).r;
+ float patches=texture(materialNoise,position*vec3(.127,.164,.086)+vec3(.13,.74,.43)).g;
+ float wear=smoothstep(.19,.83,broad*.63+patches*.37);
+ base*=1.+(wear-.5)*.58*macroVariation;
+}
+if(hasNormal!=0){
+ if(textureProjection!=0){
+#ifdef JSD_VIRTUAL_MATERIAL
+  vec3 w=vtWeights;
+  vec3 nx=w.x>0.?virtualSample(normalMap,vtCoords[0],0.).xyz*2.-1.:vec3(0,0,1);
+  vec3 ny=w.y>0.?virtualSample(normalMap,vtCoords[1],0.).xyz*2.-1.:vec3(0,0,1);
+  vec3 nz=w.z>0.?virtualSample(normalMap,vtCoords[2],0.).xyz*2.-1.:vec3(0,0,1);
+#else
+  vec3 w=weights(n),nx=decodeMappedNormal(texture(normalMap,P.zy*textureScale)),
+       ny=decodeMappedNormal(texture(normalMap,P.xz*textureScale)),nz=decodeMappedNormal(texture(normalMap,P.xy*textureScale));
+#endif
+  variance=max(0.,1.-dot(w,vec3(length(nx),length(ny),length(nz))));
+  vec3 relief=vec3(0,nx.y,nx.x)*w.x+vec3(ny.x,0,ny.y)*w.y+vec3(nz.x,nz.y,0)*w.z;
+  n=safeNormal(n+(relief-n*dot(n,relief))*normalScale,n);
+ }else{
+  vec3 dp1=dFdx(P),dp2=dFdy(P);vec2 duv1=dFdx(texcoord),duv2=dFdy(texcoord);
+  float determinant=duv1.x*duv2.y-duv1.y*duv2.x;
+  if(abs(determinant)>1.e-9){
+   vec3 fallbackT=safeNormal(cross(abs(n.y)<.9?vec3(0,1,0):vec3(1,0,0),n),vec3(1,0,0));
+   vec3 rawT=(dp1*duv2.y-dp2*duv1.y)/determinant;
+   vec3 T=safeNormal(rawT-n*dot(n,rawT),fallbackT);
+   vec3 rawB=(-dp1*duv2.x+dp2*duv1.x)/determinant;
+   vec3 B=cross(n,T)*(dot(cross(n,T),rawB)<0.?-1.:1.);
+#ifdef JSD_VIRTUAL_MATERIAL
+   vec3 sampleNormal=virtualSample(normalMap,vtCoords[0],0.).xyz*2.-1.;
+#else
+   vec3 sampleNormal=decodeMappedNormal(parallaxDepthMetres>0.?mapped(normalMap):texture(normalMap,texcoord*textureScale));
+#endif
+   variance=max(0.,1.-length(sampleNormal));
+   sampleNormal.xy*=normalScale;n=safeNormal(mat3(T,B,n)*sampleNormal,n);
+  }
+ }
+}
+#ifdef JSD_VIRTUAL_MATERIAL
+vec4 orm=virtualBlend(normalMap,.5);
+#else
+vec4 orm=hasOrm!=0?mapped(ormMap):lowestTextures!=0?vec4(constantOrm,1):vec4(1);
+#endif
+orm.r=mix(1.,orm.r,occlusionStrength);
+variance*=min(1.,normalScale*normalScale);
+float r=clamp(sqrt(pow(roughness*orm.g,2.)+variance*.52),.06,1.),metal=clamp(metallic*orm.b,0.,1.);
+if(surfaceKind!=0)proceduralSurface(base,n,r,metal);
+applyMicroDetail(base,n,r);
+materialLayers(base,r,metal,n,orm.a,variance);
+coatAmount*=1.-.91*panelWear(panelDamage,L,base,r,metal,baseColor.a);
+float tread=treadDecal(geometricNormal);
+base*=1.-tread*.79;
+r=mix(r,max(r,.82),tread*.52);
+coatAmount*=1.-tread*.68;
+ r=mix(r,max(r,.94),.29*roadRelief);
+base=physicalReflectance(base,alphaMode);
+// Pixel-sized changes in curvature can turn a specular lobe into an on/off highlight.
+vec3 nx=dFdx(n),ny=dFdy(n);
+float roughSpan=abs(dFdx(r))+abs(dFdy(r));
+float footprint=min(.12,((dot(nx,nx)+dot(ny,ny))*.23+roughSpan*roughSpan*.42)*shadingFootprint*shadingFootprint);
+r=min(1.,sqrt(r*r+footprint));
+vec3 coatDx=dFdx(coatNormal),coatDy=dFdy(coatNormal);
+float coatSpan=abs(dFdx(coatRoughness))+abs(dFdy(coatRoughness));
+float coatFootprint=min(.10,((dot(coatDx,coatDx)+dot(coatDy,coatDy))*.175+
+ coatSpan*coatSpan*.38)*shadingFootprint*shadingFootprint);
+coatRoughness=min(1.,sqrt(coatRoughness*coatRoughness+coatFootprint));
+float coatDominance=smoothstep(.13,.74,coatAmount)*(1.-smoothstep(.20,.63,coatRoughness));
+vec3 reflectionNormal=safeNormal(mix(n,coatNormal,coatDominance),n);
+vec3 v=safeNormal(eye-P,n);
+if(abs(anisotropy)>.001)layerFrame(n);
+bool glass=thinGlass(alphaMode);
+vec3 lit=glass?base*mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.38:
+ deferIndirect!=0?vec3(0):indirectLighting(base,reflectionNormal,v,r,metal,P,orm.r,coatAmount,coatRoughness,indirectSpecular,false,probeReflectionsOnly!=0);
+if(sunIntensity!=0.){
+ vec3 l=normalize(sun);
+ float sunVisibility=0.;
+
+ if(dot(n,l)>-diffuseWrap){
+  float visibility=shadow(geometricNormal);
+  if(receiveShadow!=0 && shadowQuality==2 && visibility>.98 && linearDepths.y<16. && dot(geometricNormal,l)>.19)
+   visibility=mix(contactVisibility(geometricNormal,l,.20,5),visibility,smoothstep(7.,16.,linearDepths.y));
+  // Both paths describe visibility of the same emitter. Retain the darker estimate in their transition.
+  if(rtShadows!=0 && receiveShadow!=0)
+   visibility=min(visibility,texelFetch(rtShadowMask,ivec2(gl_FragCoord.xy),0).r);
+  lit+=layeredBrdf(base,n,v,l,r,metal,diffuseWrap)*sunColor*sunIntensity*visibility;
+  sunVisibility=visibility;
+ }
+ if(subsurface>0.){
+  float facing=dot(n,l);
+  // Wrap energy past the Lambert cutoff takes on the scattering tint; shadowed parts keep their terminator.
+  float wrapped=max(0.,(facing+.35)/1.35)-max(facing,0.);
+  vec3 scattered=subsurfaceColor*wrapped*max(sunVisibility,.15*step(.001,wrapped));
+  // Light crossing a thin part leaves through the far side, attenuated more strongly in the shorter wavelengths.
+  vec3 transmitted=vec3(0);
+  if(facing<.2){
+   float thickness=max(sunThickness(n),.004);
+   transmitted=subsurfaceColor*exp(-thickness/(subsurfaceRadius*vec3(1.6,.9,.55)))*clamp(.2-facing,0.,1.);
+  }
+  lit+=base/3.14159265*(scattered+transmitted)*sunColor*sunIntensity*subsurface;
+ }
+}
+vec3 local=localLighting(base,n,v,r,metal);
+ // Pack the screen-space scattering parameters in the otherwise unused direct-light alpha: strength and radius, 5 bits each.
+ float scatterCode=0.;
+ if(subsurface>0.){float q=floor(clamp(subsurface,0.,1.)*31.+.5);if(q>0.)scatterCode=q*32.+floor(clamp(subsurfaceRadius/.25,0.,1.)*31.+.5);}
+ direct=vec4(clamp(local,vec3(0),vec3(60000)),scatterCode);lit+=local;reservoir=reservoirResult;
+vec3 e=emissive*surfaceEmission()*roomShade;if(hasEmissive!=0)e*=mapped(emissiveMap).rgb;lit+=e;
+float opacity=glassAlpha(baseColor.a,alphaMode,geometricNormal,v);
+vec3 refractedLight=vec3(0);bool refracted=false;
+if(glass){
+ vec3 ray=reflect(-v,n);
+ vec3 reflected=probeSpecular(backgroundSpecular(ray,r),P,ray,r,probeWeights(P,true),probeReflectionsOnly!=0?.62:1.);
+ lit=thinGlassColor(lit,reflected,clamp(baseColor.a,0.,1.),thinGlassReflection(geometricNormal,v),opacity);
+ if(refraction!=0){refractedLight=refractedBackground(n,v,r);refracted=true;}
+}
+if(alphaMode>=2)lit=fogLayer(lit,P-eye,eye.y,alphaMode==3);
+else if(deferIndirect==0 && fogDensity>0.){
+ float fog=smoothstep(viewDistance*.35,viewDistance*(1.-.55*storm),length(P-eye))*fogDensity;
+ lit=mix(lit,mix(groundColor,skyColor,.65),clamp(fog,0.,1.));
+}
+// The snapshot already holds the scene the pane covers, so the pane replaces it instead of blending over it.
+if(refracted)lit=lit*opacity+refractedLight*(1.-opacity);
+color=vec4(clamp(lit,vec3(0),vec3(60000)),refracted?1.:alphaMode>=2?surfaceAlpha(opacity):1.);
+normal=vec4(reflectionNormal*.5+.5,packCoatRoughness(coatRoughness,probeReflectionsOnly!=0));albedo=vec4(base,coatAmount);
+surface=vec4(r,metal,orm.r,packSurfaceFlags(indirectSpecular,reactive!=0||alphaMode>=2,planarSurface!=0));
+motion=vec4(currentClip.xy/currentClip.w*.5-previousClip.xy/previousClip.w*.5,linearDepths);
+#ifdef JSD_OIT
+ {
+  // Weighted blended OIT (McGuire and Bavoil 2013): depth-weighted premultiplied colour plus coverage.
+  float a=clamp(color.a,0.,1.),z=max(linearDepths.y,.01);
+  float weight=a*clamp(1./(1.e-5+pow(z/5.,2.)+pow(z/200.,6.)),1.e-3,30.);
+  color=vec4(min(color.rgb,vec3(1024.))*a,a)*weight;reveal=a;
+ }
+#endif
+}
+)GLSL";
+inline const char *shadowFragment = R"GLSL(#version 460 core
+in vec2 texcoord;in vec4 tint;uniform sampler2D albedoMap;uniform int alphaMode,textured;uniform float alphaCutoff;
+void main(){if(alphaMode==1){float a=tint.a;if(textured!=0)a*=texture(albedoMap,texcoord).a;if(a<alphaCutoff)discard;}}
+)GLSL";
+inline const char *fullscreen = R"GLSL(#version 460 core
+out vec2 texcoord;void main(){texcoord=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(texcoord*2.-1.,0,1);})GLSL";
+inline const char *aoFragment = R"GLSL(#version 460 core
+in vec2 texcoord;out float value;
+uniform sampler2D depthMap,normalMap;
+uniform mat4 view;
+uniform vec4 projectionXY;
+uniform vec2 depthTerms;
+uniform int directions,steps;
+uniform float radius;
+float viewZ(float d){return -depthTerms.y/(d*2.-1.+depthTerms.x);}
+vec3 position(vec2 uv,float d){float z=viewZ(d);vec2 n=uv*2.-1.;return vec3(-z*(n.x+projectionXY.z)/projectionXY.x,-z*(n.y+projectionXY.w)/projectionXY.y,z);}
+void main(){
+ float d=texture(depthMap,texcoord).r;
+ if(d>=.999999){value=1.;return;}
+ vec3 p=position(texcoord,d),n=normalize(mat3(view)*(texture(normalMap,texcoord).xyz*2.-1.));
+ vec2 footprint=.5*projectionXY.xy*(radius/max(-p.z,.65));
+ float rotation=fract(dot(mod(floor(gl_FragCoord.xy),4.),vec2(.5,.75)));
+ float occ=0.;
+ for(int i=0;i<8;i++){
+  if(i>=directions)break;
+  float phase=6.2831853*(float(i)+rotation*.42)/float(directions);
+  vec2 ray=vec2(cos(phase),sin(phase))*footprint;
+  float horizon=0.;
+  for(int j=0;j<5;j++){
+   if(j>=steps)break;
+   float t=(float(j)+1.)/float(steps);
+   vec2 uv=texcoord+ray*(.12+.88*t*t);
+   if(any(lessThanEqual(uv,vec2(0)))||any(greaterThanEqual(uv,vec2(1))))break;
+   float sampleDepth=texture(depthMap,uv).r;
+   if(sampleDepth>=.999999)continue;
+   vec3 delta=position(uv,sampleDepth)-p;
+   float dist=length(delta);
+   float height=dot(n,delta)-.025;
+   float blocked=max(0.,height/max(dist,.03))*(1.-smoothstep(.20,radius,dist));
+   horizon=max(horizon,blocked);
+  }
+  occ+=horizon;
+ }
+ value=clamp(1.-1.45*occ/float(directions),.28,1.);
+})GLSL";
+inline const char *aoBlur = R"GLSL(#version 460 core
+in vec2 texcoord;out float value;uniform sampler2D source,depthMap,normalMap;uniform vec2 direction;uniform vec2 depthTerms;
+float linearDepth(vec2 uv){return depthTerms.y/(texture(depthMap,uv).r*2.-1.+depthTerms.x);}
+void main(){
+ float center=linearDepth(texcoord),sum=0.,weights=0.;
+ vec3 n=normalize(texture(normalMap,texcoord).xyz*2.-1.);
+ for(int j=-2;j<=2;j++){
+  vec2 uv=texcoord+direction*float(j);
+  vec3 other=normalize(texture(normalMap,uv).xyz*2.-1.);
+  float weight=exp(-float(j*j)*.28)*exp(-abs(linearDepth(uv)-center)/max(.10,center*.021));
+  weight*=pow(max(0.,dot(n,other)),8.);
+  sum+=texture(source,uv).r*weight;weights+=weight;
+ }
+ value=sum/max(weights,.001);
+})GLSL";
+inline const char *dofFragment = R"GLSL(#version 460 core
+in vec2 texcoord;
+out vec4 outputColor;
+uniform sampler2D source,depthMap,focusMap;
+uniform vec2 depthTerms,pixel,sceneJitter;
+uniform int autoFocus,physicalLens,samples;
+uniform float focusDistance,aperture,maxBlur,lensFocalLength,lensFNumber,lensSensorHeight,imageHeight;
+
+float depthAt(vec2 uv) {
+    float deviceDepth=texture(depthMap,uv+sceneJitter).r;
+    return depthTerms.y/(deviceDepth*2.-1.+depthTerms.x);
+}
+
+void main() {
+    vec3 center=texture(source,texcoord).rgb;
+    float depth=depthAt(texcoord);
+    float focus=autoFocus!=0?texelFetch(focusMap,ivec2(0),0).r:focusDistance;
+    float difference=(depth-focus)/max(depth,.08);
+    float scale=aperture*maxBlur;
+    if (physicalLens!=0) {
+        float denominator=max(lensFNumber*(focus-lensFocalLength)*lensSensorHeight,1e-7);
+        scale=.5*lensFocalLength*lensFocalLength*imageHeight/denominator;
+    }
+    float radius=min(abs(difference)*scale,maxBlur);
+    // In-focus pixels and subpixel circles require a single scene read.
+    if (radius<.46 || samples<=0) {
+        outputColor=vec4(center,1);
+        return;
+    }
+    vec2 ray=vec2(.91,.414608);
+    const mat2 turn=mat2(-.73737,.67549,-.67549,-.73737);
+    float edge=max(.045,depth*.027);
+    float nearBlur=float(difference<0.);
+    float taps=float(samples);
+    vec3 sum=center;
+    float total=1.;
+    for (int i=0;i<32;++i) {
+        if (i>=samples) break;
+        float ring=sqrt((float(i)+.5)/taps);
+        vec2 uv=clamp(texcoord+ray*pixel*(radius*ring),pixel*.5,vec2(1)-pixel*.5);
+        ray=turn*ray;
+        float delta=depthAt(uv)-depth;
+        float weight=smoothstep(-edge,-edge*.22,delta);
+        // A strongly defocused foreground can soften its edge. A far blur
+        // never borrows color from a nearer focused object.
+        float across=mix(.44,.82,nearBlur*smoothstep(.65,2.7,radius));
+        weight*=mix(1.,across,smoothstep(edge,edge*3.,delta));
+        weight*=1.-.32*ring;
+        sum+=texture(source,uv).rgb*weight;
+        total+=weight;
+    }
+    outputColor=vec4(mix(center,sum/total,smoothstep(.46,.94,radius)),1);
+})GLSL";
+// Read the depth footprint once per vertex of the fullscreen triangle.
+inline const char *tonemapVertex = R"GLSL(#version 460 core
+const int MaxFlares=6;
+uniform sampler2D depthMap;
+uniform int lensFlareCount;
+uniform vec4 flareSamples[MaxFlares];
+uniform vec2 pixel,flareJitter;
+uniform float flareAspect;
+out vec2 texcoord;
+flat out float flareVisibility[MaxFlares];
+void main(){
+    texcoord=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
+    gl_Position=vec4(texcoord*2.-1.,0.,1.);
+    for(int i=0;i<lensFlareCount;++i){
+        vec4 spot=flareSamples[i];
+        vec2 uv=spot.xy+flareJitter;
+        vec2 radius=max(pixel,vec2(spot.w/flareAspect,spot.w)*.44);
+        float visible=step(spot.z,textureLod(depthMap,uv,0.).r)*.40;
+        for(int j=0;j<4;++j){
+            vec2 tap=vec2(j==0?1.:j==1?-1.:0.,j==2?1.:j==3?-1.:0.);
+            visible+=step(spot.z,textureLod(depthMap,uv+tap*radius,0.).r)*.15;
+        }
+        flareVisibility[i]=visible;
+    }
+}
+)GLSL";
+inline const char *tonemapFragment = R"GLSL(#version 460 core
+in vec2 texcoord;out vec4 outputColor;uniform sampler2D source,depthMap,normalMap,bloomMap,exposureMap,luminanceMap;uniform vec2 pixel,sceneJitter;uniform float fusion,bloomStrength,exposureEV,contrast,saturation,temperature,vignette,localExposure;uniform int toneMapper,autoExposure;
+const int MaxFlares=6;
+uniform int lensFlareCount;
+uniform vec4 flareSamples[MaxFlares],flareColor[MaxFlares];
+uniform float flareAspect;
+flat in float flareVisibility[MaxFlares];
+vec3 lensArtifacts(vec2 image){
+    vec3 result=vec3(0.);
+    for(int i=0;i<lensFlareCount;++i){
+        float gain=flareColor[i].a*flareVisibility[i];
+        if(gain<=0.)continue;
+        vec4 spot=flareSamples[i];
+        vec2 scale=vec2(flareAspect,1.);
+        vec2 p=(image-spot.xy)*scale;
+        float size=.028+spot.w*.78;
+        float distance=length(p);
+        if(distance<size*5.2){
+            float d=distance/size;
+            float halo=exp(-d*d*1.75)*.76+exp(-d*d*.23)*.10;
+            float streak=exp(-abs(p.y)/(size*.085)-abs(p.x)/(size*1.1))*.29;
+            result+=(halo+streak)*gain*flareColor[i].rgb;
+        }
+        vec2 axis=spot.xy-vec2(.5);
+        float first=length((image-(.5-axis*.39))*scale);
+        float second=length((image-(.5-axis*.96))*scale);
+        float spread=smoothstep(.04,.18,length(axis));
+        if(first<size*1.7)
+            result+=vec3(.39,.66,1.)*gain*spread*.102*(1.-smoothstep(size*.27,size*1.7,first));
+        if(second<size*1.34)
+            result+=vec3(1.,.55,.29)*gain*spread*.12*exp(-abs(second/size-.61)*8.);
+    }
+    return result;
+}
+uniform vec4 windshieldOptions, windshieldUpper, windshieldLower;
+uniform float windshieldWiper;
+
+float windshieldHash(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float glassEdge(vec2 uv, vec2 a, vec2 b) {
+    vec2 edge = b - a, offset = uv - a;
+    return (edge.x * offset.y - edge.y * offset.x) / max(length(edge), 1e-4);
+}
+
+vec3 windshieldDrops(vec2 p, vec2 scale, float coverage, float stretch) {
+    vec2 grid = p * scale;
+    vec2 cell = floor(grid);
+    vec2 tiled = cell - floor(cell / 64.0) * 64.0;
+    float seed = windshieldHash(vec3(tiled, 0.36));
+    if (seed >= coverage) return vec3(0.0);
+    vec2 center = 0.34 + 0.32 * vec2(windshieldHash(vec3(tiled, 1.74)), windshieldHash(vec3(tiled, 7.13)));
+    vec2 local = (fract(grid) - center) * vec2(1.0, 1.0 / stretch);
+    float radius = 0.15 + 0.09 * windshieldHash(vec3(tiled, 3.28));
+    vec2 normal = local / radius;
+    float shape = 1.0 - smoothstep(0.28, 1.0, dot(normal, normal));
+    return vec3(normal * shape / scale, shape);
+}
+
+// XY is optical displacement, Z is drop coverage and W is the wiper blade.
+vec4 windshieldFlow(vec2 uv) {
+    vec2 a = windshieldUpper.xy, b = windshieldUpper.zw;
+    vec2 c = windshieldLower.zw, d = windshieldLower.xy;
+    float pane = min(min(glassEdge(uv, a, b), glassEdge(uv, c, d)),
+                     min(glassEdge(uv, b, c), glassEdge(uv, d, a)));
+    if (pane <= 0.0) return vec4(0.0);
+    float inset = smoothstep(0.0, 0.018, pane);
+    vec2 lo = min(a, d), hi = max(b, c);
+    vec2 p = (uv - lo) / max(hi - lo, 0.001);
+    vec2 fromPivot = (p - vec2(0.60, 1.045)) * vec2(1.38, 1.0);
+    float radius = length(fromPivot);
+    float angle = atan(-fromPivot.y, fromPivot.x);
+    const float sweepDuration = 0.84, firstAngle = 0.12, angleSpan = 2.64;
+    float wiperPhase = windshieldWiper;
+    float clearing = 1.0, blade = 0.0;
+    if (wiperPhase >= 0.0) {
+        float sweptAngle = clamp((angle - firstAngle) / angleSpan, 0.0, 1.0);
+        float passTime = acos(1.0 - sweptAngle * 2.0) * (sweepDuration / (6.28318530718));
+        float sincePass = min(fract(wiperPhase - passTime), fract(wiperPhase - sweepDuration + passTime));
+        float arc = smoothstep(firstAngle, firstAngle + 0.05, angle) *
+                    (1.0 - smoothstep(firstAngle + angleSpan - 0.05, firstAngle + angleSpan, angle));
+        float span = smoothstep(0.13, 0.21, radius) * (1.0 - smoothstep(0.92, 0.99, radius));
+        clearing -= arc * span * (1.0 - smoothstep(0.11, 0.51, sincePass));
+        float phase = clamp(wiperPhase / sweepDuration, 0.0, 1.0);
+        float arm = firstAngle + angleSpan * (0.5 - 0.5 * cos(6.28318530718 * phase));
+        blade = (1.0 - smoothstep(0.006, 0.023, abs(angle - arm) * radius)) *
+                smoothstep(0.08, 0.14, radius) * (1.0 - smoothstep(0.94, 1.0, radius));
+    }
+
+    vec4 rain = windshieldOptions;
+    vec3 beads = windshieldDrops(p, vec2(37.0, 24.0), rain.x * 0.48, 1.02);
+    vec2 flow = p + vec2(-p.y * rain.z * 0.31, rain.y / 20.0);
+    vec3 streaks = windshieldDrops(flow, vec2(31.0, 20.0), rain.x * 0.46, 1.37 + rain.w * 1.39);
+    vec3 drops = beads + streaks * (0.62 + rain.w * 0.27);
+    return vec4(drops.xy * (hi - lo) * (0.52 * clearing * inset),
+                  clamp(drops.z, 0.0, 1.0) * clearing * inset, blade * inset);
+}
+
+#define JSD_DISPLAY_RGB vec3
+)GLSL"
+#define JSD_DISPLAY_TEXT(...) #__VA_ARGS__
+#include "dx12/shaders/display_transfer.inc"
+#undef JSD_DISPLAY_TEXT
+R"GLSL(
+#undef JSD_DISPLAY_RGB
+
+void main(){vec3 color=texture(source,texcoord).rgb;if(fusion>0.){float d=texture(depthMap,texcoord+sceneJitter).r;vec3 n=texture(normalMap,texcoord+sceneJitter).xyz*2.-1.;vec3 sum=color;float weights=1.;for(int i=0;i<4;i++){vec2 uv=texcoord+vec2(i==0?1:i==1?-1:0,i==2?1:i==3?-1:0)*pixel;float delta=abs(texture(depthMap,uv+sceneJitter).r-d);vec3 nn=texture(normalMap,uv+sceneJitter).xyz*2.-1.;float w=clamp(1.-dot(n,nn),0.,1.)*exp(-delta*4000.)*fusion;sum+=texture(source,uv).rgb*w;weights+=w;}color=sum/weights;}
+if (windshieldOptions.x > 0.001 || windshieldWiper >= 0.0) {
+    vec4 wet = windshieldFlow(vec2(texcoord.x, 1.0 - texcoord.y));
+    if (wet.z > 0.001) {
+        vec3 direct = textureLod(source, texcoord, 0.0).rgb;
+        vec3 refracted = textureLod(source, texcoord - wet.xy * vec2(1.0, -1.0), 0.0).rgb;
+        color = max(vec3(0.0), color + (refracted - direct) * min(0.86, wet.z));
+        color *= 1.0 - wet.z * 0.035;
+    }
+    color *= 1.0 - 0.86 * wet.w;
+}
+if(bloomStrength>0.)color+=texture(bloomMap,texcoord).rgb*bloomStrength;
+if(lensFlareCount>0)color+=lensArtifacts(texcoord);
+float exposure=exp2(exposureEV)*(autoExposure!=0?texture(exposureMap,vec2(.5)).r:1.);if(localExposure>0.){
+ vec2 globalMeter=textureLod(luminanceMap,vec2(.5),7.).rg;float globalLog=globalMeter.x/max(globalMeter.y,.00001),localLog=0.,weights=0.;
+ float depth=texture(depthMap,texcoord+sceneJitter).r,linearDepth=1./max(.00001,1.-depth);
+ for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
+  vec2 uv=clamp(texcoord+vec2(x,y)/32.,vec2(0),vec2(1)),meter=textureLod(luminanceMap,uv,2.).rg;
+  float other=texture(depthMap,uv+sceneJitter).r,otherDepth=1./max(.00001,1.-other);
+  float w=exp(-float(x*x+y*y)*.5-abs(otherDepth-linearDepth)/max(1.,linearDepth*.08));
+  localLog+=meter.x/max(meter.y,.00001)*w;weights+=w;
+ }
+ float correction=clamp((globalLog-localLog/max(weights,.00001))*1.442695,-2.,2.);exposure*=exp2(correction*localExposure);
+}
+float lensTransmission=1.-vignette*smoothstep(.26,.70,length(texcoord-.5));
+outputColor=vec4(sceneToDisplay(color*lensTransmission,toneMapper,exposure,contrast,saturation,temperature),1.0);
+}
+)GLSL";
+inline const char *copyFragment = R"GLSL(#version 460 core
+in vec2 texcoord;out vec4 color;uniform sampler2D source;void main(){color=texture(source,texcoord);})GLSL";
+inline const char *fxaaFragment = R"GLSL(#version 460 core
+in vec2 texcoord;out vec4 color;uniform sampler2D source;uniform vec2 pixel;
+void main(){vec3 nw=texture(source,texcoord+vec2(-1,-1)*pixel).rgb,ne=texture(source,texcoord+vec2(1,-1)*pixel).rgb,sw=texture(source,texcoord+vec2(-1,1)*pixel).rgb,se=texture(source,texcoord+vec2(1,1)*pixel).rgb,m=texture(source,texcoord).rgb;vec3 lum=vec3(.299,.587,.114);float a=dot(nw,lum),b=dot(ne,lum),c=dot(sw,lum),d=dot(se,lum),e=dot(m,lum);float lo=min(e,min(min(a,b),min(c,d))),hi=max(e,max(max(a,b),max(c,d)));if(hi-lo<max(.0312,hi*.125)){color=vec4(m,1);return;}vec2 dir=vec2(-((a+b)-(c+d)),(a+c)-(b+d));float reduce=max((a+b+c+d)*.03125,.0078125);float reciprocal=1./(min(abs(dir.x),abs(dir.y))+reduce);dir=clamp(dir*reciprocal,vec2(-8),vec2(8))*pixel;vec3 A=.5*(texture(source,texcoord+dir*(1./3.-.5)).rgb+texture(source,texcoord+dir*(2./3.-.5)).rgb);vec3 B=A*.5+.25*(texture(source,texcoord+dir*-.5).rgb+texture(source,texcoord+dir*.5).rgb);float l=dot(B,lum);color=vec4(l<lo||l>hi?A:B,1);})GLSL";
+inline const char *uiVertex = R"GLSL(#version 460 core
+layout(location=0)in vec2 position;layout(location=1)in vec4 color;out vec4 tint;void main(){gl_Position=vec4(position.x/640.-1.,1.-position.y/360.,0,1);tint=color;})GLSL";
+inline const char *uiFragment = R"GLSL(#version 460 core
+in vec4 tint;out vec4 color;void main(){color=tint;})GLSL";
+inline const char *tessVertex = R"GLSL(#version 460 core
+layout(location=0)in vec3 position;void main(){gl_Position=vec4(position,1);})GLSL";
+inline const char *tessControl = R"GLSL(#version 460 core
+layout(vertices=4)out;uniform float tessLevel;uniform vec2 tileOrigin,cameraXZ;float level(vec2 p){return max(1.,round(tessLevel/(1.+length(p+tileOrigin-cameraXZ)/90.)));}void main(){gl_out[gl_InvocationID].gl_Position=gl_in[gl_InvocationID].gl_Position;if(gl_InvocationID==0){vec2 a=gl_in[0].gl_Position.xz,b=gl_in[1].gl_Position.xz,c=gl_in[2].gl_Position.xz,d=gl_in[3].gl_Position.xz;gl_TessLevelOuter[0]=level((a+d)*.5);gl_TessLevelOuter[1]=level((a+b)*.5);gl_TessLevelOuter[2]=level((b+c)*.5);gl_TessLevelOuter[3]=level((d+c)*.5);gl_TessLevelInner[0]=max(gl_TessLevelOuter[1],gl_TessLevelOuter[3]);gl_TessLevelInner[1]=max(gl_TessLevelOuter[0],gl_TessLevelOuter[2]);}})GLSL";
+inline const char *tessEvaluation = R"GLSL(#version 460 core
+invariant gl_Position;layout(quads,equal_spacing,ccw)in;uniform float windStrength,windTime;uniform vec3 windVector;uniform mat4 vp,previousVP,view,previousView;uniform sampler2D heightMap;uniform vec2 tileOrigin;uniform vec4 terrainTint;out vec3 N;out vec3 P,L;out vec4 tint;out vec2 texcoord;out vec4 currentClip,previousClip;out vec2 linearDepths;flat out ivec2 panelDamage;
+float height(vec2 local){vec2 size=vec2(textureSize(heightMap,0));vec2 uv=(clamp(local/32.,vec2(0),vec2(1))*(size-1.)+.5)/size;return textureLod(heightMap,uv,0.).r;}
+void main(){vec2 a=mix(gl_in[0].gl_Position.xz,gl_in[1].gl_Position.xz,gl_TessCoord.x),b=mix(gl_in[3].gl_Position.xz,gl_in[2].gl_Position.xz,gl_TessCoord.x),local=mix(a,b,gl_TessCoord.y);float h=height(local);L=P=vec3(tileOrigin.x+local.x,h,tileOrigin.y+local.y);float dx=height(local+vec2(.25,0))-height(local-vec2(.25,0)),dz=height(local+vec2(0,.25))-height(local-vec2(0,.25));N=normalize(vec3(-dx,.5,-dz));texcoord=P.xz*.125;tint=terrainTint;panelDamage=ivec2(-1,0);currentClip=vp*vec4(P,1);previousClip=previousVP*vec4(P,1);linearDepths=vec2(-(previousView*vec4(P,1)).z,-(view*vec4(P,1)).z);gl_Position=currentClip;})GLSL";
+} // namespace rf::gfx::shader

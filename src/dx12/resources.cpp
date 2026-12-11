@@ -1,0 +1,249 @@
+#include "resource_state.hpp"
+#include "../stream_request_order.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <stdexcept>
+#include <unordered_set>
+
+namespace rf::gfx {
+
+void Renderer::warmupDeferredShaders(const std::function<void(const ShaderBuildProgress&)>&) {
+    // The D3D12 backend prepares its standard scene pipeline states up front.
+}
+
+
+using namespace dx12;
+
+void Renderer::Impl::streamResources(bool preloadMeshes) {
+    auto& a=assets(*this);
+    if (observer && observer->recordOnly) {
+        a.meshRequests.clear();
+        a.textureRequests.clear();
+        ++a.frame;
+        return;
+    }
+
+    using Clock=std::chrono::steady_clock;
+    const bool profiling=report.effective.gpuProfiling;
+    const auto meshStarted=(!preloadMeshes || profiling)?Clock::now():Clock::time_point{};
+    const auto meshDeadline=meshStarted+std::chrono::microseconds(2500);
+    constexpr unsigned meshAllocationsPerFrame=96;
+    unsigned uploadedMeshes=0;
+    for (const auto& draw:draws)
+        if (const auto found=a.meshes.find(draw.mesh.value);found!=a.meshes.end() && meshes.contains(draw.mesh.value))
+            found->second.requestedFrame=a.frame;
+    const auto uploadBudget=preloadMeshes?meshLimit:meshBudget;
+    std::size_t meshBytes=0;
+    auto& disposableMeshes=a.disposableMeshes;
+    disposableMeshes.clear();
+    std::size_t disposableMeshBytes=0;
+    bool meshVictimsSorted=false;
+    const auto releaseMesh=[&](unsigned id) {
+        auto it=meshes.find(id);
+        retireMesh(gpu,it->second);
+        meshes.erase(it);
+    };
+    std::erase_if(a.residentMeshes,[&](unsigned id) {
+        const auto& source=a.meshes.at(id);
+        if (a.frame-source.requestedFrame>retainFrames) {
+            releaseMesh(id);
+            return true;
+        }
+        meshBytes+=source.bytes();
+        ++stats.streamedMeshes;
+        if (source.requestedFrame!=a.frame) {
+            disposableMeshes.push_back(id);
+            disposableMeshBytes+=source.bytes();
+        }
+        return false;
+    });
+    std::erase_if(a.meshRequests,[&](unsigned id){return !a.meshes.contains(id) || meshes.contains(id);});
+    sortMeshRequests(a.meshRequests,a.meshRequestPriorities,[&](unsigned id) {
+        return a.meshes.at(id).distance;
+    });
+    stats.pendingStreamedMeshes=static_cast<unsigned>(a.meshRequests.size());
+    for (const auto id:a.meshRequests) {
+        if (stats.meshUploadBytes>=uploadBudget) break;
+        // The byte budget alone admits many small committed-resource allocations in a driving
+        // frame. Keep making progress on eligible requests even if the driver or scan was slow.
+        if (!preloadMeshes && uploadedMeshes>=2u &&
+            (uploadedMeshes>=meshAllocationsPerFrame || Clock::now()>=meshDeadline)) break;
+        auto& source=a.meshes.at(id);
+        const auto bytes=source.bytes();
+        if (bytes>uploadBudget-stats.meshUploadBytes) continue;
+        // Keep the resident cache when even evicting every inactive mesh would not make room.
+        if (meshBytes+bytes>meshLimit+disposableMeshBytes) continue;
+        if (meshBytes+bytes>meshLimit && !meshVictimsSorted) {
+            std::ranges::sort(disposableMeshes,[&](unsigned x,unsigned y) {
+                const auto& left=a.meshes.at(x);const auto& right=a.meshes.at(y);
+                if (left.requestedFrame!=right.requestedFrame) return left.requestedFrame>right.requestedFrame;
+                return left.distance!=right.distance?left.distance<right.distance:x<y;
+            });
+            meshVictimsSorted=true;
+        }
+        while (meshBytes+bytes>meshLimit && !disposableMeshes.empty()) {
+            const auto victim=disposableMeshes.back();
+            disposableMeshes.pop_back();
+            const auto victimBytes=a.meshes.at(victim).bytes();
+            meshBytes-=victimBytes;
+            disposableMeshBytes-=victimBytes;
+            releaseMesh(victim);
+            a.residentMeshes.erase(victim);
+            --stats.streamedMeshes;
+        }
+        meshes.emplace(id,uploadMesh(gpu,source));
+        a.residentMeshes.insert(id);
+        meshBytes+=bytes;
+        stats.meshUploadBytes+=bytes;
+        ++stats.streamedMeshes;
+        ++uploadedMeshes;
+        --stats.pendingStreamedMeshes;
+    }
+    stats.streamedMeshBytes=meshBytes;
+    a.meshRequests.clear();
+    if (profiling) stats.meshStreamingCpuMilliseconds+=
+        std::chrono::duration<double,std::milli>(Clock::now()-meshStarted).count();
+
+    const int cap=std::min(caps.maxTextureSize,textureEdgeLimit(report.effective.textureQuality));
+    const auto desiredTop=[&](const TextureMipSource& source) {
+        return std::max(mipForEdge(source,cap),source.requestedTop);
+    };
+    const auto cancelPending=[&] {
+        gpu.retire(std::move(a.pendingTexture->resource));
+        a.pendingTexture.reset();
+    };
+    if (a.pendingTexture) {
+        const auto& build=*a.pendingTexture;
+        const auto found=a.textures.find(build.id);
+        if (found==a.textures.end() || found->second.requestedFrame!=a.frame ||
+            desiredTop(found->second)>build.top) cancelPending();
+    }
+    const auto reduceTexture=[&](unsigned id,TextureMipSource& source,int top) {
+        auto& current=textures.at(id);
+        auto smaller=newTexture(gpu,source,top);
+        copyMipTail(gpu,current,*smaller.Get(),source.residentTop,top,static_cast<int>(source.levels.size()));
+        publishTexture(gpu,current,std::move(smaller),source,top);
+        source.residentTop=top;
+    };
+    std::size_t textureDetail=0;
+    auto& disposableTextures=a.disposableTextures;
+    disposableTextures.clear();
+    bool textureVictimsSorted=false;
+    unsigned ambientReductions=0;
+    for (auto& [id,source]:a.textures) if (source.staged) {
+        const int base=coarseTop(source,cap);
+        const int allowed=mipForEdge(source,cap);
+        if (source.residentTop<allowed) {
+            if (a.pendingTexture && a.pendingTexture->id==id) cancelPending();
+            reduceTexture(id,source,allowed);
+        } else if (source.residentTop<base && a.frame-source.requestedFrame>retainFrames && ambientReductions<8) {
+            reduceTexture(id,source,base);
+            ++ambientReductions;
+        }
+        if (source.residentTop<base) {
+            textureDetail+=tailBytes(source,source.residentTop)-tailBytes(source,base);
+            if (source.requestedFrame!=a.frame) disposableTextures.push_back(id);
+        }
+    }
+    std::erase_if(a.textureRequests,[&](unsigned id){return !a.textures.contains(id);});
+    std::ranges::sort(a.textureRequests,[&](unsigned x,unsigned y){
+        const auto left=a.textures.at(x).distance,right=a.textures.at(y).distance;
+        return left==right?x<y:left<right;
+    });
+    std::size_t budget=textureBudget;
+    for (const auto id:a.textureRequests) {
+        if (a.pendingTexture && a.pendingTexture->id!=id) continue;
+        auto& source=a.textures.at(id);
+        const auto goal=desiredTop(source);
+        const auto base=coarseTop(source,cap);
+        const auto detailFor=[&](int level,std::size_t bytes) { return level<base?bytes:0u; };
+        const auto publish=[&](ComPtr<ID3D12Resource> resource,int top,std::size_t added) {
+            publishTexture(gpu,textures.at(id),std::move(resource),source,top);
+            source.residentTop=top;
+            textureDetail+=added;
+        };
+        while (budget && source.residentTop>goal) {
+            int newTop=source.residentTop-1;
+            const auto& nextMip=source.levels[static_cast<std::size_t>(newTop)];
+            auto uploadBytes=nextMip.data.size();
+            auto added=detailFor(newTop,uploadBytes);
+            if (!a.pendingTexture && uploadBytes<=budget) {
+                // Promote a complete group with one allocation, one tail copy and one publication.
+                while (newTop>goal) {
+                    const auto bytes=source.levels[static_cast<std::size_t>(newTop-1)].data.size();
+                    const auto detail=detailFor(newTop-1,bytes);
+                    if (bytes>budget-uploadBytes || textureDetail+added+detail>detailLimit) break;
+                    --newTop;
+                    uploadBytes+=bytes;
+                    added+=detail;
+                }
+            }
+            if (!a.pendingTexture && uploadBytes>budget) {
+                const auto rows=blockCompressed(source)?(nextMip.height+3u)/4u:nextMip.height;
+                if (uploadBytes/rows>budget) break;
+            }
+            if (textureDetail+added>detailLimit && !textureVictimsSorted) {
+                std::ranges::sort(disposableTextures,[&](unsigned x,unsigned y){
+                    const auto& left=a.textures.at(x);const auto& right=a.textures.at(y);
+                    return left.requestedFrame==right.requestedFrame?x<y:left.requestedFrame>right.requestedFrame;
+                });
+                textureVictimsSorted=true;
+            }
+            while (textureDetail+added>detailLimit && !disposableTextures.empty()) {
+                const auto victim=disposableTextures.back();
+                disposableTextures.pop_back();
+                auto& other=a.textures.at(victim);
+                const int to=coarseTop(other,cap);
+                textureDetail-=tailBytes(other,other.residentTop)-tailBytes(other,to);
+                reduceTexture(victim,other,to);
+            }
+            if (textureDetail+added>detailLimit) break;
+            if (!a.pendingTexture) {
+                auto resource=newTexture(gpu,source,newTop);
+                copyMipTail(gpu,textures.at(id),*resource.Get(),source.residentTop,newTop,
+                    static_cast<int>(source.levels.size()));
+                if (uploadBytes<=budget) {
+                    try {
+                        for (int level=source.residentTop-1;level>=newTop;--level)
+                            uploadMip(gpu,source,level,newTop,*resource.Get());
+                    } catch (...) {
+                        gpu.retire(std::move(resource));
+                        throw;
+                    }
+                    budget-=uploadBytes;
+                    stats.mipUploadBytes+=uploadBytes;
+                    publish(std::move(resource),newTop,added);
+                    continue;
+                }
+                a.pendingTexture.emplace(TextureBuild{id,newTop,0,std::move(resource)});
+            }
+            auto& build=*a.pendingTexture;
+            const auto copy=rowsFor(gpu,*build.resource.Get(),0);
+            const auto rows=static_cast<UINT>(std::min<std::size_t>(copy.rows-build.copiedRows,budget/copy.rowBytes));
+            if (!rows) break;
+            copyRows(gpu,nextMip,*build.resource.Get(),0,copy,build.copiedRows,rows,blockCompressed(source));
+            const auto bytes=std::size_t(rows)*copy.rowBytes;
+            budget-=bytes;
+            stats.mipUploadBytes+=bytes;
+            build.copiedRows+=rows;
+            if (build.copiedRows<copy.rows) break;
+            auto resource=std::move(build.resource);
+            a.pendingTexture.reset();
+            publish(std::move(resource),newTop,added);
+        }
+        if (a.pendingTexture || !budget) break;
+    }
+    a.textureRequests.clear();
+    ++a.frame;
+
+    std::size_t textureBytes=0;
+    for (const auto& [id,texture]:textures) {
+        textureBytes+=texture.bytes;
+        if (const auto it=a.textures.find(id);it!=a.textures.end() && blockCompressed(it->second))
+            stats.compressedTextureBytes+=texture.bytes;
+    }
+    stats.textureBytes=static_cast<unsigned>(std::min(textureBytes,std::size_t(std::numeric_limits<unsigned>::max())));
+}
+
+} // namespace rf::gfx

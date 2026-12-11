@@ -1,0 +1,485 @@
+#include "scene_state.hpp"
+#include "../tire_decals.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <limits>
+#include <stdexcept>
+
+namespace rf::gfx {
+
+namespace {
+using namespace dx12;
+
+Mat4 modelMatrix(const Draw& draw) {
+    if (draw.modelMatrix) return *draw.modelMatrix;
+    const auto& t=draw.transform;
+    if (t.yaw==0.f && t.pitch==0.f && t.roll==0.f) return compose(t.position,{},t.scale);
+    const auto axis=[](V3 v,float angle) {
+        return Quat{v.x*std::sin(angle*.5f),v.y*std::sin(angle*.5f),v.z*std::sin(angle*.5f),std::cos(angle*.5f)};
+    };
+    const auto mul=[](Quat a,Quat b) {
+        return Quat{a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,
+            a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w,a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z};
+    };
+    return compose(t.position,mul(axis({0,0,1},t.roll),mul(axis({1,0,0},t.pitch),axis({0,1,0},t.yaw))),t.scale);
+}
+Mat4 normalMatrix(const Mat4& m) {
+    const V3 a=matrixColumn(m,0),b=matrixColumn(m,1),c=matrixColumn(m,2);
+    const V3 bc=cross(b,c),ca=cross(c,a),ab=cross(a,b);
+    const float determinant=dot(a,bc);
+    if (std::abs(determinant)<1.e-10f) return Mat4::identity();
+    const auto x=bc/determinant,y=ca/determinant,z=ab/determinant;
+    return {{x.x,x.y,x.z,0,y.x,y.y,y.z,0,z.x,z.y,z.z,0,0,0,0,1}};
+}
+VisibilityBounds worldBounds(const Mesh& mesh,const Mat4& model,float padding=0.f,float localPadding=0.f) {
+    const auto extent=[&](int row) {
+        const auto axis=matrixRow(model,row);
+        return dot({std::abs(axis.x),std::abs(axis.y),std::abs(axis.z)},mesh.halfExtent+V3{localPadding,localPadding,localPadding})+padding;
+    };
+    return {transformPoint(model,mesh.center),{extent(0),extent(1),extent(2)}};
+}
+Mat4 depthConversion(bool reversed) {
+    auto matrix=Mat4::identity();
+    matrix.m[10]=reversed?-.5f:.5f;
+    matrix.m[14]=.5f;
+    return matrix;
+}
+
+const Texture* sceneTexture(const auto& impl,TextureId id) {
+    if (!id.value) return nullptr;
+    const auto found=impl.textures.find(id.value);
+    return found==impl.textures.end()?nullptr:&found->second;
+}
+unsigned textureIndex(const Texture* texture) {
+    return texture?texture->srv.index:noIndex;
+}
+
+Instance packInstance(const auto& impl,const Candidate& candidate,std::span<const Uint4> marks,
+    const GraphicsSettings& settings,const TemporalState* temporalState,bool decals) {
+    const auto& draw=*candidate.draw;
+    const auto& m=draw.material;
+    const bool lowest=settings.textureQuality==TextureQuality::Lowest;
+    const unsigned anisotropy=std::bit_width(static_cast<unsigned>(std::max(1,settings.anisotropy)))-1u;
+    unsigned flags=(m.doubleSided?1u:0u)|(m.receiveShadow?2u:0u)|(m.surfaceWorld?4u:0u)|
+        (m.surfaceUV?8u:0u)|(m.interiorDepthMetres>0.f && !lowest?16u:0u)|(std::min(anisotropy,4u)<<5u)|
+        (m.windWeightFromAlpha?1024u:0u);
+    Uint4 damage{};
+    if (draw.surfaceDamage.marks.value && draw.surfaceDamage.marks.value<=marks.size())
+        damage=marks[draw.surfaceDamage.marks.value-1];
+    damage[2]=draw.surfaceDamage.brittle?1u:0u;
+    damage[3]=m.surfaceSeed;
+    const Float4 movement={m.windStrength,m.waveStrength,float(m.waterMotion),m.depthBias};
+    const Float4 tire={draw.tireContact.radius,draw.tireContact.compression,m.dust,m.wetnessVariation};
+    if (!candidate.inCamera && m.alphaMode==AlphaMode::Opaque) {
+        // The position-only shadow shader still needs deformation and damage.
+        // Normal matrices, lighting fields and texture descriptors are unused.
+        Instance instance{};
+        instance.model=candidate.model;
+        instance.movement=movement;
+        instance.modes[3]=flags;
+        instance.tire=tire;
+        instance.damage=damage;
+        return instance;
+    }
+    Mat4 previous{};
+    if (temporalState && m.alphaMode<=AlphaMode::Mask) {
+        if (draw.staticTransform || !draw.objectId) previous=candidate.model;
+        else if (const auto found=temporalState->models.find(draw.objectId);found!=temporalState->models.end())
+            previous=found->second;
+        if (m.temporalReactive || m.windStrength>0.f || m.waveStrength>0.f)
+            previous.m[15]=0.f;
+    }
+    const auto* normal=lowest?nullptr:sceneTexture(impl,m.normalTexture);
+    if (normal && normal->normalXY) flags|=512u;
+    return {candidate.model,normalMatrix(candidate.model),color4(m.albedo),color4(m.emissive),
+        {m.roughness,m.metallic,m.occlusionStrength,m.alphaCutoff},
+        {lowest?0.f:m.clearcoat,m.clearcoatRoughness,m.wetness,m.normalScale},
+        {m.textureScale,lowest?0.f:m.macroVariation,m.diffuseWrap,m.indirectSpecular},
+        movement,
+        {m.glassIOR,m.glassReflectance,m.grazingOpacity,m.interiorDepthMetres},
+        {lowest?0.f:m.detail.cellsPerMetre,m.detail.color,m.detail.relief,m.detail.roughness},
+        tire,
+        {(!lowest && m.alphaMode==AlphaMode::Opaque && m.projection==TextureProjection::UV &&
+              m.interiorDepthMetres==0.f)?m.parallaxDepthMetres:0.f,
+            lowest?0.f:m.anisotropy,lowest?0.f:m.thinTransmission,m.subsurfaceRadius},
+        color4(m.subsurfaceColor,decals && m.receivesTireDecals && m.alphaMode==AlphaMode::Opaque?1.f:0.f),
+        {textureIndex(sceneTexture(impl,m.albedoTexture)),textureIndex(normal),
+            lowest?noIndex:textureIndex(sceneTexture(impl,m.ormTexture)),textureIndex(sceneTexture(impl,m.emissiveTexture))},
+        {static_cast<unsigned>(m.alphaMode),static_cast<unsigned>(m.projection),
+            lowest?0u:static_cast<unsigned>(m.surface),flags},
+        damage,previous};
+}
+
+unsigned style(const Material& material,bool wireframe) {
+    const auto alpha=material.alphaMode;
+    const unsigned mode=alpha==AlphaMode::Additive?3u:alpha==AlphaMode::Blend?2u:alpha==AlphaMode::Mask?1u:0u;
+    return 2u*mode+(material.doubleSided?1u:0u)+(wireframe?8u:0u);
+}
+bool transparent(AlphaMode alpha) {
+    return alpha==AlphaMode::Blend || alpha==AlphaMode::Additive;
+}
+void accumulateBatch(std::vector<Batch>& batches,const Mesh* mesh,unsigned first,unsigned pipeline,float nearDepth) {
+    if (!batches.empty()) {
+        auto& current=batches.back();
+        if (current.mesh==mesh && current.pipeline==pipeline && current.first+current.count==first) {
+            ++current.count;
+            current.nearDepth=std::min(current.nearDepth,nearDepth);
+            return;
+        }
+    }
+    batches.push_back({mesh,first,1,pipeline,nearDepth});
+}
+
+void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,const Camera& camera,
+    const GraphicsSettings& settings,const CullingFrustum* cameraFrustum,
+    const CullingFrustum* shadowFrustum,unsigned renderHeight,Statistics* stats,const TemporalState* temporalState=nullptr) {
+    auto& queue=scratch.queue;
+    queue.reset();
+    bool decals=false;
+    if (cameraFrustum && settings.textureQuality!=TextureQuality::Lowest && !impl.projectedTires.empty()) {
+        std::vector<detail::TireDecalRecord> packed;
+        detail::binTireDecals(camera.position,impl.projectedTires,packed);
+        queue.damage.reserve(packed.size());
+        for (const auto& words:packed) queue.damage.push_back({words[0],words[1],words[2]});
+        decals=!packed.empty();
+    }
+    auto& damage=scratch.damage;
+    damage.assign(impl.damageMarks.size(),{});
+    const float focal=float(renderHeight)/(2.f*std::tan(camera.fovDegrees*pi/360.f));
+    const float cameraRange=camera.farPlane>0?camera.farPlane:settings.viewDistance;
+    const auto cameraAxis=V3{std::abs(camera.direction.x),std::abs(camera.direction.y),std::abs(camera.direction.z)};
+    auto& candidates=scratch.candidates;
+    candidates.clear();
+    for (const auto& draw:draws) {
+        const auto found=impl.meshes.find(draw.mesh.value);
+        if (found==impl.meshes.end() || !found->second.count) continue;
+        const auto& mesh=found->second;
+        const auto& material=draw.material;
+        const bool cameraPass=!cameraFrustum || draw.drawInCamera;
+        const bool blended=transparent(material.alphaMode);
+        const bool shadowPass=shadowFrustum && material.castShadow && draw.shadowLightId==0 && !blended;
+        if (!cameraPass && !shadowPass) {
+            if (stats) ++stats->culledDraws;
+            continue;
+        }
+        const auto model=modelMatrix(draw);
+        const auto mark=draw.surfaceDamage.marks.value;
+        const float crumplePadding=mark && mark<=impl.damageMarks.size()?impl.damageMarks[mark-1].padding:0.f;
+        const auto bounds=worldBounds(mesh,model,std::max(0.f,material.windStrength)+
+            0.1f*material.waveStrength+draw.tireContact.compression,crumplePadding);
+        const bool inCamera=!cameraFrustum || (cameraPass &&
+            bounds.distanceSquared(camera.position)<=cameraRange*cameraRange && cameraFrustum->intersects(bounds));
+        const bool casts=shadowPass && shadowFrustum->intersects(bounds);
+        if (stats && !inCamera) ++stats->culledDraws;
+        if (!inCamera && !casts) continue;
+        auto* selected=&mesh;
+        const float viewDepth=dot(bounds.center-camera.position,camera.direction);
+        const float nearDepth=std::max(camera.nearPlane,viewDepth-dot(bounds.halfExtent,cameraAxis));
+        if (cameraFrustum && !mesh.lods.empty()) {
+            const float scale=std::max({length(matrixColumn(model,0)),length(matrixColumn(model,1)),length(matrixColumn(model,2))});
+            for (const auto& level:mesh.lods)
+                if (level.lodError*scale*focal<=mesh.lodPixelError*nearDepth) selected=&level;
+            if (stats && inCamera && selected!=&mesh) {
+                ++stats->lodInstances;
+                stats->lodTrianglesSaved+=(mesh.count-selected->count)/3u;
+            }
+        }
+        candidates.push_back({&draw,selected,model,viewDepth,nearDepth,style(material,settings.wireframe),inCamera,casts,
+            blended});
+    }
+    std::ranges::sort(candidates,[](const Candidate& a,const Candidate& b) {
+        if (a.inCamera!=b.inCamera) return a.inCamera;
+        if (a.blended!=b.blended) return !a.blended;
+        if (a.blended) {
+            if (a.viewDepth!=b.viewDepth) return a.viewDepth>b.viewDepth;
+        } else {
+            if (a.pipeline!=b.pipeline) return a.pipeline<b.pipeline;
+            if (a.mesh!=b.mesh) return std::less{}(a.mesh,b.mesh);
+        }
+        return a.draw<b.draw;
+    });
+    queue.instances.reserve(candidates.size());
+    for (const auto& candidate:candidates) {
+        const auto& draw=*candidate.draw;
+        const auto markId=draw.surfaceDamage.marks.value;
+        if (markId && markId<=damage.size() && damage[markId-1][1]==0u) {
+            const auto& group=impl.damageMarks[markId-1];
+            damage[markId-1]={static_cast<unsigned>(queue.damage.size()),group.count,0u,0u};
+            for (const auto& mark:std::span(group.marks).first(group.count))
+                queue.damage.push_back({vector4(mark.center,mark.radius),vector4(mark.offset,mark.abrasion),
+                    vector4(normalized(mark.travel),mark.crumple)});
+        }
+        const auto slot=static_cast<unsigned>(queue.instances.size());
+        queue.instances.push_back(packInstance(impl,candidate,damage,settings,temporalState,decals));
+        const auto alpha=draw.material.alphaMode;
+        if (candidate.castsShadow) {
+            const unsigned pipeline=(draw.material.doubleSided?1u:0u)+(alpha==AlphaMode::Mask?2u:0u);
+            accumulateBatch(queue.shadows,candidate.mesh,slot,pipeline,0.f);
+        }
+        if (candidate.inCamera) {
+            auto& target=candidate.blended?queue.transparent:queue.opaque;
+            accumulateBatch(target,candidate.mesh,slot,candidate.pipeline,candidate.nearDepth);
+            if (stats) ++stats->sceneDraws;
+        }
+    }
+    // Keep each instanced batch intact. Nearer batches build up depth coverage for the far scene.
+    if (cameraFrustum) std::ranges::sort(queue.opaque,[](const Batch& a,const Batch& b) {
+        if (a.nearDepth!=b.nearDepth) return a.nearDepth<b.nearDepth;
+        return a.first<b.first;
+    });
+}
+
+Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,const GraphicsSettings& settings,
+    const Mat4& glViewProjection,const Mat4& view,const SceneTargets& targets,bool preview,float presentationScale=1.f) {
+    Frame frame{};
+    frame.viewProjection=depthConversion(true)*glViewProjection;
+    frame.inverseViewProjection=inverse(frame.viewProjection);
+    frame.eyeTime=vector4(camera.position,env.atmosphere.time);
+    frame.skyAmbient=color4(env.skyColor,env.ambientIntensity);
+    frame.groundFog=color4(env.groundColor,env.fogDensity);
+    auto sun=normalized(env.sunDirection);
+    if (length(sun)<.01f) sun={0.f,1.f,0.f};
+    frame.sunDirection=vector4(sun,std::max(0.f,env.sunAngularRadius));
+    frame.sunColorIntensity=color4(env.sunColor,env.sunIlluminanceLux?*env.sunIlluminanceLux/95000.f:env.sunIntensity);
+    const float twilight=env.atmosphere.enabled?std::clamp((sun.y+.14f)/.22f,0.f,1.f):0.f;
+    const float starVisibility=1.f-twilight*twilight*(3.f-2.f*twilight);
+    frame.atmosphere={env.atmosphere.enabled?1.f:0.f,env.storm,env.atmosphere.clouds!=Quality::Off?
+        env.atmosphere.cloudCoverage:0.f,env.stars.enabled?std::clamp(env.stars.intensity,0.f,20.f)*starVisibility:0.f};
+    frame.resources={noIndex,noIndex,targets.srv.index,noIndex};
+    const auto panorama=impl.environments.find(env.image.value);
+    if (panorama!=impl.environments.end()) {
+        if (const auto texture=impl.textures.find(panorama->second.value);texture!=impl.textures.end()) {
+            frame.resources[0]=texture->second.srv.index;
+            frame.panorama={env.imageRotation,env.imageBackgroundWeight,
+                settings.globalIllumination==GlobalIllumination::Off?0.f:env.imageLightingWeight,
+                float(texture->second.resource->GetDesc().MipLevels-1u)};
+        }
+    }
+    const bool authoredFog=env.aerial.extinctionPerMetre>0.f;
+    const bool analyticFog=settings.volumetricFog!=Quality::Off && env.fogDensity>0.f;
+    const float extinction=authoredFog?env.aerial.extinctionPerMetre:analyticFog?settings.fogDensity*.18f:0.f;
+    const float scaleHeight=authoredFog?env.aerial.scaleHeightMetres:5.76f/std::max(.0001f,settings.fogHeightFalloff);
+    frame.aerial={extinction,env.aerial.referenceHeightMetres,scaleHeight,env.aerial.skyInfluence};
+    frame.aerialColor=color4(env.aerial.albedo,1.f/(camera.farPlane>0.f?camera.farPlane:settings.viewDistance));
+    frame.rightVector=vector4(matrixRow(view,0),2.f*std::tan(camera.fovDegrees*pi/360.f)/float(targets.height));
+    frame.upVector=vector4(matrixRow(view,1),std::max(1.f,presentationScale));
+    frame.outputOptions={std::exp2(settings.exposureCompensation),settings.contrast,settings.saturation,settings.temperature};
+    if (!preview && !settings.wireframe && settings.depthOfField!=Quality::Off && settings.maximumBlur>0.f &&
+        (camera.optics || settings.aperture>0.f)) {
+        const float farPlane=camera.farPlane>0.f?camera.farPlane:settings.viewDistance;
+        const float nearPlane=camera.nearPlane;
+        float focus=std::max(settings.focusDistance,nearPlane*2.f);
+        float circleScale=settings.aperture*settings.maximumBlur/1080.f;
+        if (camera.optics) {
+            const auto& optics=*camera.optics;
+            focus=std::max(optics.focusDistanceMetres.value_or(focus),optics.focalLengthMetres+.001f);
+            circleScale=.5f*optics.focalLengthMetres*optics.focalLengthMetres /
+                (optics.fNumber*(focus-optics.focalLengthMetres)*optics.sensorHeightMetres);
+        }
+        frame.postLens={focus,circleScale,settings.maximumBlur,nearPlane/farPlane};
+        frame.postLensRange={nearPlane,std::array{0.f,6.f,8.f,10.f,12.f}[int(settings.depthOfField)],0.f,0.f};
+    }
+    frame.bloomOptions={settings.bloomThreshold,settings.bloom==Quality::Off?0.f:settings.bloomStrength*env.bloomScale,
+        settings.vignette,settings.sharpening};
+    frame.sourceSize={float(targets.width),float(targets.height),1.f/float(targets.width),1.f/float(targets.height)};
+    frame.speedOptions={env.speedEffects.radialBlur,env.speedEffects.peripheralStreaks,
+        env.speedEffects.stretch,env.speedEffects.phase};
+    auto subject=env.speedEffects.subject;
+    if (subject[2]<=0 || subject[3]<=0) subject={.5f,.39f,.21f,.23f};
+    subject[1]=1.f-subject[1];
+    frame.speedSubject=subject;
+    frame.effects={env.speedEffects.vignette,preview?0.f:1.f,preview?1.f:0.f,float(settings.bloom)};
+    if (!preview && !settings.wireframe && settings.shadows>=Quality::High)
+        frame.sceneFeatures[1]=static_cast<unsigned>(settings.shadows);
+    if (!preview && !settings.wireframe)
+        frame.reflectionOptions[0]=static_cast<unsigned>(settings.reflections);
+    const auto& rain=camera.windshield;
+    frame.windshieldOptions={preview?0.f:rain.coverage,rain.flowPhase,rain.crosswind,rain.airSpeed};
+    frame.windshieldUpper=rain.upper;
+    frame.windshieldLower=rain.lower;
+    frame.windshieldWiper={rain.wiperPhase,0.f,0.f,0.f};
+    frame.displayModes={static_cast<unsigned>(settings.toneMapper),settings.antiAliasing==AntiAliasing::FXAA?1u:0u,
+        settings.upscaler==Upscaler::Spatial && settings.renderScale<1.f?1u:0u,
+        settings.sharpening>.001f?1u:0u};
+    return frame;
+}
+}
+
+void Renderer::Impl::drawScene() {
+    using namespace dx12;
+    auto& state=*sceneState;
+    const auto& settings=report.effective;
+    using Clock=std::chrono::steady_clock;
+    const auto preparationStart=settings.gpuProfiling?Clock::now():Clock::time_point{};
+    const auto [outputWidth,outputHeight]=gpu.outputSize();
+    const float renderScale=std::min(settings.renderScale,float(caps.maxTextureSize)/float(std::max(outputWidth,outputHeight)));
+    const auto width=static_cast<unsigned>(std::clamp(std::lround(float(outputWidth)*renderScale),1l,long(caps.maxTextureSize)));
+    const auto height=static_cast<unsigned>(std::clamp(std::lround(float(outputHeight)*renderScale),1l,long(caps.maxTextureSize)));
+    auto& temporal=state.temporal;
+    const auto displayWidth=static_cast<unsigned>(outputWidth),displayHeight=static_cast<unsigned>(outputHeight);
+    const bool temporalActive=settings.upscaler==Upscaler::Temporal &&
+        settings.antiAliasing==AntiAliasing::TAA && (width<displayWidth || height<displayHeight);
+    const bool dimensionsChanged=state.scene.width!=width || state.scene.height!=height ||
+        temporal.history.front().width!=displayWidth || temporal.history.front().height!=displayHeight;
+    if (!temporalActive || dimensionsChanged ||
+        distance(camera.position,temporal.previousCamera.position)>10.f ||
+        dot(normalized(camera.direction),normalized(temporal.previousCamera.direction))<.5f ||
+        std::abs(camera.fovDegrees-temporal.previousCamera.fovDegrees)>18.f)
+        temporal.valid=false;
+    state.scene.ensure(gpu,width,height);
+    const float farPlane=camera.farPlane>0.f?camera.farPlane:settings.viewDistance;
+    const auto view=lookAt(camera.position,camera.position+camera.direction);
+    const auto cameraProjection=perspective(camera.fovDegrees*pi/180.f,float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane);
+    const float presentationScale=std::max(float(width)/float(outputWidth),float(height)/float(outputHeight));
+    auto frame=makeFrame(*this,camera,environment,settings,cameraProjection*view,view,state.scene,false,presentationScale);
+    if (temporalActive) {
+        temporal.motion.ensure(gpu,width,height);
+        for (auto& history:temporal.history) history.ensure(gpu,displayWidth,displayHeight);
+        const auto unjittered=frame.viewProjection;
+        if (!temporal.valid) {
+            temporal.models.clear();
+            temporal.sequence=0;
+        }
+        const auto direction=normalized(camera.direction);
+        if (!temporal.valid || distance(camera.position,temporal.jitterAnchor.position)>.002f ||
+            distance(direction,temporal.jitterAnchor.direction)>.00022f ||
+            std::abs(camera.fovDegrees-temporal.jitterAnchor.fovDegrees)>.012f) {
+            temporal.jitterAnchor=camera;
+            temporal.jitterAnchor.direction=direction;
+            temporal.stationaryFrames=0;
+        } else if (temporal.stationaryFrames<16)
+            ++temporal.stationaryFrames;
+        const auto halton=[](unsigned n,unsigned radix) {
+            float value=0.f;
+            for (float weight=1.f;n;n/=radix) {
+                weight/=float(radix);
+                value+=float(n%radix)*weight;
+            }
+            return value;
+        };
+        auto projection=cameraProjection;
+        if (temporal.stationaryFrames<16) {
+            const unsigned sample=temporal.sequence++%16u+1u;
+            frame.temporalOptions[0]=(.5f-halton(sample,2))/float(width);
+            frame.temporalOptions[1]=(.5f-halton(sample,3))/float(height);
+            projection.m[8]-=2.f*frame.temporalOptions[0];
+            projection.m[9]+=2.f*frame.temporalOptions[1];
+            frame.viewProjection=depthConversion(true)*projection*view;
+            frame.inverseViewProjection=inverse(frame.viewProjection);
+        }
+        frame.previousViewProjection=temporal.valid?temporal.previousViewProjection:unjittered;
+        frame.temporalOptions[2]=settings.temporalWeight;
+        frame.temporalResources[0]=temporal.motion.srv.index;
+        frame.temporalResources[1]=temporal.valid?temporal.history[temporal.slot].srv.index:noIndex;
+        temporal.previousViewProjection=unjittered;
+        temporal.previousCamera=camera;
+    }
+    const auto shadowEdge=std::array{0u,512u,1024u,2048u,3072u}[static_cast<unsigned>(settings.shadows)];
+    Mat4 sunMatrix{};
+    std::optional<CullingFrustum> sunFrustum;
+    if (shadowEdge && (frame.sunColorIntensity[3]>.005f) && length(environment.sunDirection)>.001f) {
+        state.sun.ensure(gpu,shadowEdge);
+        sunMatrix=shadowMatrix(camera,environment,settings,shadowEdge,frame.shadow);
+        sunFrustum.emplace(sunMatrix);
+        frame.sunViewProjection=depthConversion(false)*sunMatrix;
+        frame.resources[1]=state.sun.srv.index;
+        stats.shadowResolution=shadowEdge;
+        stats.shadowCascades=1;
+    }
+    const CullingFrustum cameraFrustum(cameraVisibilityMatrix(camera.position,camera.direction,camera.fovDegrees,
+        float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane));
+    prepare(state.scratch,*this,draws,camera,settings,&cameraFrustum,sunFrustum?&*sunFrustum:nullptr,height,&stats,
+        temporalActive?&temporal:nullptr);
+    if (temporalActive) {
+        temporal.models.clear();
+        for (const auto& candidate:state.scratch.candidates)
+            if (candidate.inCamera && !candidate.draw->staticTransform && candidate.draw->objectId &&
+                !candidate.blended)
+                temporal.models.try_emplace(candidate.draw->objectId,candidate.model);
+    }
+    auto& queue=state.scratch.queue;
+    if (queue.shadows.empty()) {
+        frame.resources[1]=noIndex;
+        stats.shadowResolution=0;
+        stats.shadowCascades=0;
+    }
+    tileLights(state.scratch,frame,lights,view,cameraProjection,camera.nearPlane,farPlane,state.scene,&stats);
+    addSprites(state.scratch,sprites,camera,cameraFrustum,stats);
+    prepareFroxelFog(frame,state.scratch,fogRegions,cameraFrustum,settings,state.scene,farPlane);
+    stats.localLights=static_cast<unsigned>(queue.lights.size());
+    stats.renderWidth=width;
+    stats.renderHeight=height;
+    stats.sceneColorAttachments=1;
+    stats.lightweightRendering=settings.textureQuality==TextureQuality::Lowest;
+    const bool simpleSky=settings.textureQuality<=TextureQuality::Medium || settings.textureQuality==TextureQuality::Lowest;
+    if (settings.gpuProfiling)
+        stats.preparationMilliseconds=std::chrono::duration<double,std::milli>(Clock::now()-preparationStart).count();
+    renderScene(state,state.scene,frame,queue,gpu.outputView(),0,0,outputWidth,outputHeight,
+        gpu.supportsVrs() && simpleSky && !temporalActive,&stats);
+}
+
+TextureId Renderer::createMeshPreviews(int tileWidth,int tileHeight,V3 viewFrom,std::span<const MeshPreview> previews) {
+    using namespace dx12;
+    auto& i=*impl;
+    constexpr int columns=2;
+    if (tileWidth<16 || tileHeight<16 || tileWidth>512 || tileHeight>512 || previews.empty() || previews.size()>4 ||
+        !std::isfinite(dot(viewFrom,viewFrom)) || length(viewFrom)<.001f)
+        throw std::invalid_argument("Invalid mesh preview atlas");
+    const int width=tileWidth*columns,height=tileHeight*((static_cast<int>(previews.size())+columns-1)/columns);
+    if (width>i.caps.maxTextureSize || height>i.caps.maxTextureSize)
+        throw std::invalid_argument("Mesh preview atlas exceeds texture limit");
+    const auto eye=normalized(viewFrom);
+    const auto view=lookAt(eye,{});
+    constexpr float limit=std::numeric_limits<float>::infinity();
+    V3 lo{limit,limit,limit},hi{-limit,-limit,-limit};
+    for (const auto& preview:previews) for (const auto& draw:preview.parts) {
+        const auto& mesh=i.meshes.at(draw.mesh.value);
+        const auto bounds=worldBounds(mesh,view*modelMatrix(draw));
+        const auto a=bounds.center-bounds.halfExtent,b=bounds.center+bounds.halfExtent;
+        lo={std::min(lo.x,a.x),std::min(lo.y,a.y),std::min(lo.z,a.z)};
+        hi={std::max(hi.x,b.x),std::max(hi.y,b.y),std::max(hi.z,b.z)};
+    }
+    if (!std::isfinite(dot(hi-lo,hi-lo))) return {};
+    auto& state=*i.sceneState;
+    state.preview.ensure(i.gpu,static_cast<unsigned>(tileWidth),static_cast<unsigned>(tileHeight));
+    auto atlas=target(i.gpu,static_cast<unsigned>(width),static_cast<unsigned>(height),outputFormat,outputFormat,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET,{0,0,0,1});
+    const auto heap=viewHeap(i.gpu,D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const auto atlasView=heap->GetCPUDescriptorHandleForHeapStart();
+    i.gpu.device()->CreateRenderTargetView(atlas.Get(),nullptr,atlasView);
+    constexpr float empty[]={.038f,.062f,.095f,1.f};
+    i.gpu.commands()->ClearRenderTargetView(atlasView,empty,0,nullptr);
+    const float aspect=float(tileWidth)/float(tileHeight);
+    const auto center=(lo+hi)*.5f;
+    const float radius=std::max({.015f,(hi.y-lo.y)*.59f,(hi.x-lo.x)*.59f/aspect});
+    const auto projection=orthographic(center.x-radius*aspect,center.x+radius*aspect,center.y-radius,
+        center.y+radius,-hi.z-.10f,-lo.z+.10f)*view;
+    const Camera camera{transformPoint(inverse(view),{center.x,center.y,hi.z+std::max(2.f,length(hi-lo))}),eye*-1.f};
+    Environment studio;
+    studio.skyColor={.035f,.055f,.085f,1.f};
+    studio.groundColor={.20f,.24f,.32f,1.f};
+    studio.sunDirection=normalized(eye+V3{-.42f,.6f,.2f});
+    studio.sunIntensity=3.0f;
+    studio.ambientIntensity=.8f;
+    studio.fogDensity=0.f;
+    const std::array fill{Light{camera.position+V3{1.1f,.8f,-.5f},32.f,{.55f,.72f,1.f,1.f},11.f}};
+    auto settings=GraphicsSettings::high();
+    settings.antiAliasing=AntiAliasing::FXAA;
+    settings.bloom=Quality::Off;
+    settings.upscaler=Upscaler::Off;
+    settings.vignette=0.f;
+    auto frame=makeFrame(i,camera,studio,settings,projection,view,state.preview,true);
+    for (unsigned n=0;n<previews.size();++n) {
+        prepare(state.scratch,i,previews[n].parts,camera,settings,nullptr,nullptr,
+            static_cast<unsigned>(tileHeight),nullptr);
+        auto& queue=state.scratch.queue;
+        tileLights(state.scratch,frame,fill,view,projection*inverse(view),-hi.z-.10f,-lo.z+.10f,state.preview,nullptr);
+        renderScene(state,state.preview,frame,queue,atlasView,int(n%columns)*tileWidth,int(n/columns)*tileHeight,
+            tileWidth,tileHeight,false,nullptr);
+    }
+    i.gpu.transition(atlas.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    return i.addRenderTexture(std::move(atlas),width,height);
+}
+
+} // namespace rf::gfx

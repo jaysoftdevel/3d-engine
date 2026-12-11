@@ -1,0 +1,492 @@
+#include "surface_damage_tests.hpp"
+#include "mesh_streaming_tests.hpp"
+#include <frontier/platform.hpp>
+#include <frontier/renderer.hpp>
+#include "../src/dx12/windows_version.hpp"
+
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using rf::gfx::dx12::supportsWindowsD3D12;
+static_assert(!supportsWindowsD3D12({10,18362,2000}));
+static_assert(!supportsWindowsD3D12({10,18363,1349}));
+static_assert(supportsWindowsD3D12({10,18363,1350}));
+static_assert(!supportsWindowsD3D12({10,19041,{}}));
+static_assert(!supportsWindowsD3D12({10,19042,788}));
+static_assert(supportsWindowsD3D12({10,19041,789}));
+static_assert(supportsWindowsD3D12({10,19042,789}));
+static_assert(supportsWindowsD3D12({10,19045,{}}));
+static_assert(supportsWindowsD3D12({10,22000,{}}));
+
+void require(bool valid, const char* message) {
+    if (!valid) throw std::runtime_error(message);
+}
+}
+
+int main() {
+    try {
+        rf::Platform platform(true, 320, 180);
+        rf::gfx::surfaceDamageGraphicsTests(platform,require);
+        auto settings=rf::gfx::GraphicsSettings::minimal();
+        settings.renderScale=1.f;
+        rf::gfx::ShaderBuildProgress startupProgress;
+        rf::gfx::RendererStartup startup;
+        startup.cacheShaders=false;
+        startup.warmup=rf::gfx::ShaderWarmup::Configured;
+        startup.progress=[&](const auto& progress) { startupProgress=progress; };
+        rf::gfx::Renderer renderer(platform, settings,startup);
+        require(platform.graphicsDriver().isDirect3D12(), "Expected an active native Direct3D 12 driver");
+        require(renderer.capabilities().nativeDirect3D12 && renderer.capabilities().shaderModel>=0x66,
+                "Expected Shader Model 6.6 or higher");
+        const auto warmPipelines=renderer.shaderCacheStatistics().compiled;
+        require(warmPipelines>=18 && startupProgress.phase=="Graphics ready" &&
+                startupProgress.completed==startupProgress.planned && startupProgress.planned==warmPipelines,
+                "Expected the driving pipeline set to be ready before rendering");
+
+        renderer.begin({{0,0,-4}, {0,0,1}, 60.f, .08f, std::nullopt});
+        rf::gfx::Material material;
+        material.albedo={1.f,.06f,.01f,1.f};
+        material.emissive={1.f,.04f,0.f,1.f};
+        renderer.primitive(rf::gfx::Primitive::Box, {}, material);
+        renderer.rect(0,0,1280,720,{0,1,0,1});
+        renderer.render();
+        require(renderer.shaderCacheStatistics().compiled==warmPipelines,
+                "The first opaque scene draw should reuse its startup pipeline");
+        renderer.waitForGpu();
+        const auto scene=renderer.captureRgba();
+        require(scene.width==320 && scene.height==180 && scene.rgba.size()==320u*180u*4u,
+                "Expected full-resolution scene readback");
+        const auto center=(std::size_t(90)*320+160)*4;
+        require(scene.rgba[center]>scene.rgba[center+1]+24, "Expected the emissive mesh before the UI pass");
+
+        renderer.end();
+        const auto combined=renderer.captureRgba();
+        require(combined.rgba.size()==scene.rgba.size(), "Composited readback size changed");
+        require(combined.rgba[center+1]>200 && combined.rgba[center]<40,
+                "Expected the UI overlay after the scene pass");
+        platform.present();
+
+        auto profiling=settings;
+        profiling.gpuProfiling=true;
+        require(renderer.setSettings(profiling).effective.gpuProfiling,
+                "Direct3D 12 timestamp profiling is available in effective settings");
+        std::uint64_t measuredFrame=0;
+        for (int frame=0;frame<4;++frame) {
+            renderer.begin({{0,0,-4},{0,0,1},60.f,.08f,std::nullopt});
+            renderer.primitive(rf::gfx::Primitive::Box,{},material);
+            renderer.end();
+            const auto stats=renderer.statistics();
+            require(stats.frameId>measuredFrame && stats.gpuTimingFrameId<stats.frameId,
+                    "GPU timestamps must describe a submitted frame");
+            measuredFrame=stats.frameId;
+            platform.present();
+        }
+        renderer.waitForGpu();
+        const auto timed=renderer.statistics();
+        const auto passes=timed.gpuUploadMilliseconds+timed.shadowMilliseconds+timed.volumetricMilliseconds+
+            timed.geometryMilliseconds+timed.reflectionMilliseconds+timed.transparentMilliseconds+timed.postMilliseconds;
+        require(timed.gpuTimingFrameId==measuredFrame && timed.gpuMilliseconds>0.0 &&
+                std::abs(timed.gpuMilliseconds-passes)<.001 &&
+                timed.particleMilliseconds>=0.0 && timed.particleMilliseconds<=timed.transparentMilliseconds,
+                "Fence-complete timestamps describe the measured scene and its passes");
+
+        settings.shadows=rf::gfx::Quality::Low;
+        renderer.setSettings(settings);
+        const auto shadowPipelines=renderer.shaderCacheStatistics().compiled;
+        require(shadowPipelines>warmPipelines,"Expected newly enabled shadows to prepare their pipelines immediately");
+        const auto box=renderer.createMesh(rf::gfx::makeBox());
+        rf::gfx::Environment sunlight;
+        sunlight.sunDirection={0,0,-1};
+        sunlight.sunIntensity=3.f;
+        sunlight.ambientIntensity=.04f;
+        sunlight.fogDensity=0.f;
+        sunlight.shadowDistance=28.f;
+
+        const auto renderReceiver=[&](bool withCaster) {
+            renderer.begin({{0,0,-4},{0,0,1},60.f,.08f,std::nullopt},sunlight);
+            rf::gfx::Material receiver;
+            receiver.castShadow=false;
+            renderer.submit({box,{},receiver});
+
+            rf::gfx::Material cutout;
+            cutout.albedo={0,1,0,0};
+            cutout.emissive={0,1,0,1};
+            cutout.alphaMode=rf::gfx::AlphaMode::Mask;
+            cutout.castShadow=false;
+            renderer.submit({box,{{0,0,-1.7f}},cutout});
+
+            rf::gfx::Draw caster{box,{{0,0,-1.7f}},{}};
+            caster.drawInCamera=false;
+            caster.material.castShadow=withCaster;
+            caster.material.emissive={0,1,0,1};
+            renderer.submit(caster);
+            renderer.primitive(rf::gfx::Primitive::Box,{{-200,0,-4}},receiver);
+
+            renderer.render();
+            const auto stats=renderer.statistics();
+            require(stats.sceneDraws==2 && stats.culledDraws==2,
+                "Only camera-visible draws should enter the color pass");
+            require(stats.shadowCascades==(withCaster?1u:0u),
+                "Only frames with shadow casters should execute the shadow pass");
+            renderer.waitForGpu();
+            const auto image=renderer.captureRgba();
+            require(image.rgba.size()==320u*180u*4u,"Expected complete lighting test readback");
+            const int red=image.rgba[center],green=image.rgba[center+1];
+            require(green<red+12,"The alpha cutout or shadow-only draw wrote visible color");
+            renderer.end();
+            platform.present();
+            return red;
+        };
+        const int lit=renderReceiver(false);
+        const int shaded=renderReceiver(true);
+        require(lit>shaded+16,"An off-camera opaque caster must still shadow a visible receiver");
+        require(renderer.shaderCacheStatistics().compiled==shadowPipelines,
+                "First shadow draw must reuse the pipelines prepared with the settings");
+
+        // The small block does not enter the sun atlas. Any extra shading on
+        // its left is from the camera-depth contact pass.
+        const auto contactFrame=[&](rf::gfx::Quality quality) {
+            auto contactSettings=settings;
+            contactSettings.shadows=quality;
+            renderer.setSettings(contactSettings);
+            auto sceneLight=sunlight;
+            sceneLight.sunDirection={.78f,.62f,.02f};
+            renderer.begin({{0,1.7f,-3.3f},{0,-.32f,1},56.f,.08f},sceneLight);
+            rf::gfx::Material ground;
+            ground.albedo={.46f,.46f,.46f,1};
+            ground.castShadow=false;
+            renderer.submit({box,{{0,-.035f,0},{6,.07f,5}},ground});
+            rf::gfx::Material block=ground;
+            block.albedo={.09f,.09f,.09f,1};
+            renderer.submit({box,{{0,.114f,0},{.22f,.228f,.62f}},block});
+            renderer.render();
+            const auto stats=renderer.statistics();
+            require(stats.shadowCascades==0 && stats.opaqueDepthPrepass==(quality==rf::gfx::Quality::High),
+                "Camera depth is available for contacts independently of the sun atlas");
+            const auto image=renderer.captureRgba();
+            renderer.end();
+            platform.present();
+            return image;
+        };
+        const auto withoutContact=contactFrame(rf::gfx::Quality::Low);
+        const auto withContact=contactFrame(rf::gfx::Quality::High);
+        unsigned contactPixels=0;
+        for (std::size_t p=0;p<withContact.rgba.size();p+=4)
+            contactPixels+=int(withoutContact.rgba[p])-int(withContact.rgba[p])>7?1u:0u;
+        require(contactPixels>8,"Camera-depth contacts shade the road immediately next to the block");
+        renderer.setSettings(settings);
+
+        const auto reflectionFrame=[&](rf::gfx::Quality quality,bool board,bool contactDepth=false) {
+            auto reflectionSettings=rf::gfx::GraphicsSettings::minimal();
+            reflectionSettings.renderScale=1.f;
+            reflectionSettings.globalIllumination=rf::gfx::GlobalIllumination::AmbientProbe;
+            reflectionSettings.reflections=quality;
+            if (contactDepth) reflectionSettings.shadows=rf::gfx::Quality::High;
+            renderer.setSettings(reflectionSettings);
+            const auto preparedPipelines=renderer.shaderCacheStatistics().compiled;
+            rf::gfx::Environment studio;
+            studio.sunIntensity=studio.fogDensity=0.f;
+            studio.ambientIntensity=1.f;
+            studio.skyColor=studio.groundColor={.10f,.10f,.10f,1.f};
+            renderer.begin({{0,1.7f,-4},{0,-.23f,1},56.f,.08f},studio);
+            rf::gfx::Material floor;
+            floor.albedo={.24f,.24f,.24f,1.f};
+            floor.metallic=.8f;
+            floor.roughness=.14f;
+            renderer.submit({box,{{0,-.04f,1.5f},{8,.08f,15}},floor});
+            if (board) {
+                rf::gfx::Material emitter;
+                emitter.albedo={0,0,0,1};
+                emitter.roughness=1.f;
+                emitter.emissive={3.5f,.025f,.010f,1.f};
+                renderer.submit({box,{{0,1,3},{1.6f,1.64f,.16f}},emitter});
+            }
+            renderer.render();
+            require(renderer.shaderCacheStatistics().compiled==preparedPipelines,
+                    "First reflection draw must reuse the pipelines prepared with the settings");
+            const auto stats=renderer.statistics();
+            const bool enabled=quality!=rf::gfx::Quality::Off;
+            require(stats.screenReflectionPasses==(enabled?2u:0u) &&
+                stats.sceneColorAttachments==(enabled?2u:1u),
+                "Only reflection-enabled Direct3D frames allocate the opaque reflection attachment and trace/composite");
+            require(stats.opaqueDepthPrepass==contactDepth,
+                "Only camera-depth consumers during opaque shading should force a depth prepass");
+            const auto image=renderer.captureRgba();
+            renderer.end();
+            platform.present();
+            return image;
+        };
+        const auto noReflection=reflectionFrame(rf::gfx::Quality::Off,true);
+        const auto withReflection=reflectionFrame(rf::gfx::Quality::High,true);
+        const auto prepassReflection=reflectionFrame(rf::gfx::Quality::High,true,true);
+        require(withReflection.rgba==prepassReflection.rgba,
+            "Opaque depth written in the reflection draw should match a separate camera-depth pass");
+        unsigned reflectedPixels=0;
+        for (int y=95;y<130;++y) for (int x=125;x<195;++x) {
+            const auto p=(std::size_t(y)*withReflection.width+x)*4u;
+            reflectedPixels+=int(withReflection.rgba[p])-int(noReflection.rgba[p])>12 &&
+                int(withReflection.rgba[p])-int(withReflection.rgba[p+1])>15;
+        }
+        require(reflectedPixels>16,"Glossy pavement reflects the visible red sign below its direct image");
+        const auto missingBoard=reflectionFrame(rf::gfx::Quality::High,false);
+        const auto fallbackOnly=reflectionFrame(rf::gfx::Quality::Off,false);
+        require(missingBoard.rgba==fallbackOnly.rgba,"Rays missing opaque geometry leave the environment reflection intact");
+
+        auto temporalSettings=rf::gfx::GraphicsSettings::minimal();
+        temporalSettings.renderScale=.5f;
+        temporalSettings.upscaler=rf::gfx::Upscaler::Temporal;
+        renderer.setSettings(temporalSettings);
+        rf::gfx::Environment darkness;
+        darkness.sunIntensity=darkness.ambientIntensity=darkness.fogDensity=0.f;
+        darkness.skyColor=darkness.groundColor={0,0,0,1};
+        const auto movingLamp=[&](float x) {
+            renderer.begin({{0,0,-5},{0,0,1},60.f,.08f,std::nullopt},darkness);
+            rf::gfx::Material emitter;
+            emitter.albedo={0,0,0,1};
+            emitter.emissive={4.f,0.f,0.f,1.f};
+            renderer.submit({box,{{x,0,0}},emitter,77});
+            renderer.render();
+            const auto stats=renderer.statistics();
+            require(stats.temporalUpscaling && stats.temporalHistoryValid && !stats.spatialUpscaling &&
+                stats.opaqueDepthPrepass && stats.renderWidth==160 && stats.outputWidth==320,
+                "Half-scale Direct3D renders motion and resolves temporal HDR at display size");
+            const auto image=renderer.captureRgba();
+            renderer.end();
+            platform.present();
+            return image;
+        };
+        const auto brightX=[](const rf::gfx::FramePixels& image) {
+            int sum=0,count=0;
+            for (int x=0;x<image.width;++x) {
+                const auto p=(std::size_t(image.height/2)*image.width+x)*4u;
+                if (image.rgba[p]>140 && image.rgba[p]>image.rgba[p+1]+24) {
+                    sum+=x;
+                    ++count;
+                }
+            }
+            return count?sum/count:-1;
+        };
+        const int before=brightX(movingLamp(-1.35f));
+        const auto nextFrame=movingLamp(1.35f);
+        const int after=brightX(nextFrame);
+        require(before>=0 && after>=0 && std::abs(after-before)>40,
+            "The half-resolution emitter moves between reconstructed frames");
+        const auto disoccluded=(std::size_t(nextFrame.height/2)*nextFrame.width+before)*4u;
+        require(nextFrame.rgba[disoccluded]<12, "Temporal history rejects disoccluded Direct3D pixels");
+
+        rf::gfx::Environment skyline;
+        skyline.atmosphere.enabled=true;
+        skyline.atmosphere.clouds=rf::gfx::Quality::Off;
+        skyline.sunIntensity=0.f;
+        skyline.skyColor={.025f,.045f,.09f,1.f};
+        skyline.fogDensity=0.f;
+        skyline.stars.intensity=.7f;
+        const auto renderSky=[&](float altitude,bool stars) {
+            skyline.sunDirection={0.f,altitude,-1.f};
+            skyline.stars.enabled=stars;
+            renderer.begin({{0,0,0},{.04f,.45f,1.f},66.f,.08f,std::nullopt},skyline);
+            renderer.render();
+            renderer.waitForGpu();
+            auto image=renderer.captureRgba();
+            renderer.end();
+            platform.present();
+            return image.rgba;
+        };
+        for (const bool maximum:{false,true}) {
+            auto nightPreset=maximum?rf::gfx::GraphicsSettings::max():rf::gfx::GraphicsSettings::high();
+            nightPreset.renderScale=maximum?2.f:1.f;
+            nightPreset.toneMapper=maximum?rf::gfx::ToneMapper::Filmic:rf::gfx::ToneMapper::ACES;
+            nightPreset.bloom=maximum?rf::gfx::Quality::Ultra:rf::gfx::Quality::High;
+            renderer.setSettings(nightPreset);
+            const auto dayWithStars=renderSky(.75f,true);
+            const auto dayWithoutStars=renderSky(.75f,false);
+            require(dayWithStars==dayWithoutStars,"Daylight should hide the procedural stars");
+            const auto stars=renderSky(-.9f,true);
+            const auto sky=renderSky(-.9f,false);
+            unsigned starPixels=0;
+            for (std::size_t i=0;i<stars.size();i+=4)
+                starPixels+=stars[i+2]>sky[i+2]+3;
+            require(starPixels>0 && starPixels<stars.size()/100,
+                "The night sky should retain a sparse, faint star field");
+        }
+
+        const auto fogLuminance=[&](float altitude) {
+            auto nightFog=skyline;
+            nightFog.sunDirection={0.f,altitude,-1.f};
+            nightFog.aerial={.24f,0.f,40.f,{.8f,.89f,1.f,1.f},.20f};
+            renderer.begin({{0,0,-4},{0,0,1},60.f,.08f,std::nullopt},nightFog);
+            rf::gfx::Material wall;
+            wall.albedo={.14f,.15f,.17f,1.f};
+            renderer.submit({box,{{0,0,5}},wall});
+            renderer.render();
+            renderer.waitForGpu();
+            const auto image=renderer.captureRgba();
+            renderer.end();
+            platform.present();
+            return int(image.rgba[center+1]);
+        };
+        require(fogLuminance(.75f)>fogLuminance(-.9f)+45,
+            "Night mist should preserve silhouettes instead of filling the scene with daylight airlight");
+
+        auto clarity=rf::gfx::GraphicsSettings::max();
+        clarity.renderScale=2.f;
+        clarity.toneMapper=rf::gfx::ToneMapper::Filmic;
+        clarity.exposureCompensation=0.f;
+        clarity.vignette=0.f;
+        clarity.bloom=rf::gfx::Quality::Off;
+        renderer.setSettings(clarity);
+        const auto renderNeutral=[&](rf::gfx::Environment environment,rf::V3 position) {
+            renderer.begin({{0,0,-4},{0,0,1},60.f,.08f,std::nullopt},environment);
+            rf::gfx::Material material;
+            material.albedo={0,0,0,1};
+            material.emissive={.1f,.1f,.1f,1};
+            renderer.submit({box,{position},material});
+            renderer.render();
+            renderer.waitForGpu();
+            const auto image=renderer.captureRgba();
+            renderer.end();
+            platform.present();
+            return int(image.rgba[center+1]);
+        };
+        rf::gfx::Environment neutral;
+        neutral.sunIntensity=neutral.ambientIntensity=neutral.fogDensity=0.f;
+        const int gray=renderNeutral(neutral,{});
+        require(gray>=73 && gray<=81,"Linear Filmic midtones should receive one display transfer");
+        neutral.aerial={.006f,0.f,48.f,{.75f,.75f,.75f,1.f},0.f};
+        const rf::V3 distant{0,0,16.f};
+        const int authored=renderNeutral(neutral,distant);
+        require(authored>gray+10,"Explicit atmospheric extinction should still scatter light");
+        neutral.fogDensity=.85f;
+        require(authored==renderNeutral(neutral,distant),
+            "Legacy haze should not override the authored atmospheric density");
+
+        auto lensSettings=rf::gfx::GraphicsSettings::minimal();
+        lensSettings.renderScale=1.f;
+        lensSettings.antiAliasing=rf::gfx::AntiAliasing::Off;
+        lensSettings.bloom=lensSettings.shadows=lensSettings.reflections=rf::gfx::Quality::Off;
+        lensSettings.maximumBlur=10.f;
+        rf::gfx::Camera focusCamera{{0,0,-4},{0,0,1},60.f,.08f,std::nullopt};
+        rf::gfx::CameraOptics lens;
+        lens.fNumber=.15f;
+        lens.focalLengthMetres=.05f;
+        lens.sensorHeightMetres=.036f;
+        lens.focusDistanceMetres=3.97f;
+        focusCamera.optics=lens;
+        neutral.aerial={};
+        neutral.fogDensity=0.f;
+        const auto captureFocus=[&](rf::gfx::Quality quality) {
+            lensSettings.depthOfField=quality;
+            renderer.setSettings(lensSettings);
+            renderer.begin(focusCamera,neutral);
+            rf::gfx::Material emit;
+            emit.albedo={0,0,0,1};
+            emit.emissive={0,2,0,1};
+            renderer.primitive(rf::gfx::Primitive::Box,{{.70f,0,0},{.40f,1.10f,.06f}},emit);
+            emit.emissive={2,2,2,1};
+            for (float x=-.8f;x> -4.5f;x-=.53f)
+                renderer.primitive(rf::gfx::Primitive::Box,{{x,0,7.f},{.20f,3.8f,.08f}},emit);
+            renderer.render();
+            require(!renderer.statistics().opaqueDepthPrepass,"Lens-only rendering should reuse camera depth");
+            renderer.waitForGpu();
+            const auto pixels=renderer.captureRgba();
+            renderer.end();
+            platform.present();
+            return pixels;
+        };
+        const auto sharpFocus=captureFocus(rf::gfx::Quality::Off);
+        const auto blurredFocus=captureFocus(rf::gfx::Quality::High);
+        unsigned blurredPixels=0, sharpSubject=0;
+        for (int y=0;y<sharpFocus.height;++y) for (int x=0;x<sharpFocus.width;++x) {
+            const auto at=(std::size_t(y)*sharpFocus.width+x)*4;
+            if (x>sharpFocus.width/2 && std::abs(int(sharpFocus.rgba[at])-int(blurredFocus.rgba[at]))>8)
+                ++blurredPixels;
+            if (sharpFocus.rgba[at+1]>140 && sharpFocus.rgba[at+1]>sharpFocus.rgba[at]+40 &&
+                std::abs(int(sharpFocus.rgba[at+1])-int(blurredFocus.rgba[at+1]))<=3)
+                ++sharpSubject;
+        }
+        require(blurredPixels>100 && sharpSubject>200,"Thin-lens focus should soften the distant scene and keep the subject sharp");
+
+        auto bloomSettings=settings;
+        bloomSettings.shadows=rf::gfx::Quality::Off;
+        bloomSettings.renderScale=1.f;
+        bloomSettings.antiAliasing=rf::gfx::AntiAliasing::Off;
+        bloomSettings.bloomThreshold=1.f;
+        bloomSettings.bloomStrength=.36f;
+        bloomSettings.sharpening=0.f;
+        rf::gfx::Environment black;
+        black.sunIntensity=black.ambientIntensity=black.fogDensity=0.f;
+        black.skyColor=black.groundColor={0,0,0,1};
+        const auto renderEmitter=[&](rf::gfx::Quality quality,float energy) {
+            bloomSettings.bloom=quality;
+            renderer.setSettings(bloomSettings);
+            renderer.begin({{0,0,-4},{0,0,1},60.f,.08f,std::nullopt},black);
+            rf::gfx::Material emitter;
+            emitter.albedo={0,0,0,1};
+            emitter.emissive={energy,.06f*energy,.02f*energy,1};
+            renderer.submit({box,{{0,0,0},{.09f,.09f,.09f}},emitter});
+            renderer.render();
+            require(renderer.statistics().bloomPasses==(quality==rf::gfx::Quality::Off?0u:2u),
+                "Bloom should run HDR extraction and blur only when enabled");
+            renderer.waitForGpu();
+            const auto image=renderer.captureRgba();
+            renderer.end();
+            platform.present();
+            return image.rgba;
+        };
+        require(renderEmitter(rf::gfx::Quality::Ultra,.2f)==renderEmitter(rf::gfx::Quality::Off,.2f),
+            "Sub-threshold emitters should retain their original color and produce no halo");
+        const auto isolated=renderEmitter(rf::gfx::Quality::Off,24.f);
+        const auto bloom=renderEmitter(rf::gfx::Quality::Ultra,24.f);
+        unsigned haloPixels=0;
+        for (int dy=-8;dy<=8;++dy) for (int dx=-8;dx<=8;++dx) {
+            if (std::abs(dx)<=2 && std::abs(dy)<=2) continue;
+            const auto at=(std::size_t(90+dy)*320+std::size_t(160+dx))*4;
+            if (bloom[at]>isolated[at]+4 && bloom[at]>bloom[at+1]+4) ++haloPixels;
+        }
+        require(haloPixels>=12 && bloom[center]==isolated[center],
+            "Above-threshold bloom should spread the HDR emitter color and preserve its resolved core");
+        auto fogSettings=bloomSettings;
+        fogSettings.bloom=rf::gfx::Quality::Off;
+        fogSettings.volumetricFog=rf::gfx::Quality::Medium;
+        renderer.setSettings(fogSettings);
+        const auto renderFog=[&](bool withLight) {
+            renderer.begin({{0,0,0},{0,0,1},60.f,.08f,std::nullopt},black);
+            rf::gfx::FogVolume mist;
+            mist.position={0,0,7};
+            mist.halfExtent={2.f,2.f,5.f};
+            mist.density=.19f;
+            mist.albedo={.8f,.8f,.8f,1.f};
+            renderer.fogVolume(mist);
+            if (withLight) {
+                rf::gfx::Light beam;
+                beam.position={0.f,0.f,.5f};
+                beam.color={1,0,0,1};
+                beam.radius=23.f;
+                beam.intensity=70.f;
+                beam.type=rf::gfx::LightType::Spot;
+                beam.direction={0,0,1};
+                renderer.light(beam);
+            }
+            renderer.render();
+            require(renderer.statistics().froxelCells>0 && renderer.statistics().fogVolumes==1,
+                "Bounded mist must feed the integrated froxel pass");
+            const auto image=renderer.captureRgba();
+            renderer.end();
+            platform.present();
+            return std::array{image.rgba[center],image.rgba[center+1]};
+        };
+        const auto darkFog=renderFog(false);
+        const auto litFog=renderFog(true);
+        require(litFog[0]>darkFog[0]+15 && litFog[0]>litFog[1]+15,
+            "A local spot light must scatter its color through froxel mist");
+
+        renderer.destroyMesh(box);
+        rf::gfx::meshStreamingBudgetTests(renderer,require);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "Direct3D 12 render test failed: " << error.what() << '\n';
+        return 1;
+    }
+}

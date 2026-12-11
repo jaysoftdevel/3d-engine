@@ -1,0 +1,331 @@
+#include "internal.hpp"
+#include "stream_request_order.hpp"
+#include "texture_blocks.hpp"
+#include "texture_filter.hpp"
+
+#include <stdexcept>
+
+namespace rf::gfx {
+using namespace vl;
+void validateMesh(std::span<const Vertex>);
+void validateIndexedMesh(std::span<const Vertex>,std::span<const unsigned>);
+void observeIndexedMesh(SceneObserver&,MeshId,std::span<const Vertex>,std::span<const unsigned>);
+
+namespace {
+constexpr std::size_t meshBudget=3u*1024u*1024u;
+constexpr std::size_t meshLimit=96u*1024u*1024u;
+constexpr std::size_t mipBudget=512u*1024u;
+constexpr unsigned retainFrames=160;
+
+template<typename T>
+void compactMeshStorage(std::vector<T>& data) {
+    if (data.capacity()>data.size()+data.size()/8u) data.shrink_to_fit();
+}
+
+} // namespace
+
+MeshId Renderer::stageMesh(std::vector<Vertex> vertices) {
+    validateMesh(vertices);
+    if (vertices.size()*sizeof(Vertex)>meshBudget)
+        throw std::invalid_argument("Divide staged meshes into batches of at most 3 MiB");
+    compactMeshStorage(vertices);
+    const MeshId id{impl->nextMesh++};
+    if (impl->observer) impl->observer->meshCreated(id,vertices);
+    impl->stagedMeshes.emplace(id.value,Impl::StreamMesh{std::move(vertices),{}});
+    return id;
+}
+
+MeshId Renderer::stageIndexedMesh(std::vector<Vertex> vertices,std::vector<unsigned> triangles) {
+    validateIndexedMesh(vertices,triangles);
+    Impl::StreamMesh source{std::move(vertices),std::move(triangles)};
+    if (source.bytes()>meshBudget)
+        throw std::invalid_argument("Divide staged indexed meshes into batches of at most 3 MiB");
+    compactMeshStorage(source.vertices);
+    compactMeshStorage(source.indices);
+    const MeshId id{impl->nextMesh++};
+    if (impl->observer) observeIndexedMesh(*impl->observer,id,source.vertices,source.indices);
+    impl->stagedMeshes.emplace(id.value,std::move(source));
+    return id;
+}
+
+bool Renderer::requestMesh(MeshId id,float distanceMetres) {
+    auto& i=*impl;
+    if (auto it=i.stagedMeshes.find(id.value);it!=i.stagedMeshes.end()) {
+        if (!std::isfinite(distanceMetres) || distanceMetres<0.f)
+            throw std::invalid_argument("Invalid mesh streaming distance");
+        auto& source=it->second;
+        if (!source.requested || source.requestedFrame!=i.frameIndex) {
+            source.requested=true;
+            source.requestedFrame=i.frameIndex;
+            source.distance=distanceMetres;
+            i.meshRequests.push_back(id.value);
+        } else source.distance=std::min(distanceMetres,source.distance);
+    }
+    return i.meshes.contains(id.value);
+}
+
+void Renderer::preloadMeshes(std::span<const MeshId> meshes) {
+    auto& i=*impl;
+    if (i.observer && i.observer->recordOnly) return;
+    bool ready=true;
+    for (const auto mesh:meshes) ready=requestMesh(mesh,0.f) && ready;
+    if (!ready) i.streamResources(true);
+}
+
+TextureId Renderer::stageTexture(int w,int h,std::span<const unsigned char> rgba,bool srgb,bool compress,int coarseEdge) {
+    return stageTexture(w,h,rgba,srgb,compress?TextureBlocks::BC1:TextureBlocks::None,coarseEdge);
+}
+
+TextureId Renderer::stageTexture(int w,int h,std::span<const unsigned char> rgba,bool srgb,TextureBlocks format,
+                                 int coarseEdge) {
+    if (w<=0 || h<=0 || w>4096 || h>4096 || std::size_t(w)*h*4!=rgba.size())
+        throw std::invalid_argument("Invalid staged texture dimensions");
+    std::vector<std::vector<unsigned char>> levels;
+    levels.emplace_back(rgba.begin(),rgba.end());
+    for (int width=w,height=h;width>1 || height>1;) {
+        auto lower=detail::resizeRgba(levels.back(),width,height,std::max(1,width/2),std::max(1,height/2),srgb);
+        width=std::max(1,width/2);
+        height=std::max(1,height/2);
+        levels.push_back(std::move(lower));
+    }
+    return stageTextureMips(w,h,std::move(levels),srgb,format,coarseEdge);
+}
+
+TextureId Renderer::stageTextureMips(int w,int h,std::vector<std::vector<unsigned char>> levels,
+                                      bool srgb,bool compress,int coarseEdge,PreparedMipChain prepared) {
+    return stageTextureMips(w,h,std::move(levels),srgb,compress?TextureBlocks::BC1:TextureBlocks::None,
+        coarseEdge,std::move(prepared));
+}
+
+TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain levels,bool srgb,TextureBlocks format,
+                                      int coarseEdge,PreparedMipChain prepared) {
+    detail::validateTextureMipChain(w,h,levels,srgb,format,coarseEdge,prepared);
+    format=detail::compatibleTextureBlocks(format,levels,prepared);
+    auto& i=*impl;
+    GpuTexture texture;
+    texture.width=w;
+    texture.height=h;
+    texture.srgb=srgb;
+    texture.coarseEdge=coarseEdge;
+    switch (format) {
+    case TextureBlocks::BC1:
+        if (i.bc1 && (!srgb || i.bc1Srgb)) texture.compression=srgb?0x8c4c:0x83f0;
+        break;
+    case TextureBlocks::BC5Normal:
+        if (i.caps.major>=3) texture.compression=detail::glBc5Normal;
+        break;
+    case TextureBlocks::BC7:
+        if (i.caps.major>4 || (i.caps.major==4 && i.caps.minor>=2))
+            texture.compression=srgb?0x8e8d:0x8e8c; // GL_COMPRESSED_*_BPTC_UNORM
+        break;
+    case TextureBlocks::None:
+        break;
+    }
+    for (unsigned c=0;c<4;++c) texture.average[c]=float(levels.back()[c])/255.f;
+    texture.averageReady=true;
+    const TextureId id{i.nextTexture++};
+    if (i.observer) i.observer->textureCreated(id,w,h,levels.front(),srgb);
+    for (std::size_t level=0;level<levels.size();++level) {
+        auto data=texture.compression?
+            (prepared.empty()?compressTextureBlocks(format,w,h,levels[level]):std::move(prepared[level])):std::move(levels[level]);
+        texture.mips.push_back({w,h,std::move(data)});
+        w=std::max(1,w/2);
+        h=std::max(1,h/2);
+    }
+    i.refreshStreamTexture(texture);
+    i.textures.emplace(id.value,std::move(texture));
+    return id;
+}
+
+int Renderer::Impl::textureMip(const GpuTexture& t,int edge) const {
+    edge=std::clamp(edge,1,std::min(caps.maxTextureSize,textureEdgeLimit(settings().textureQuality)));
+    int level=0;
+    for (const auto& mip:t.mips) {
+        if (std::max(mip.width,mip.height)<=edge) return level;
+        ++level;
+    }
+    return level-1;
+}
+
+void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres) {
+    auto& i=*impl;
+    const auto found=i.textures.find(id.value);
+    if (found==i.textures.end() || found->second.mips.empty()) return;
+    if (!std::isfinite(distanceMetres) || distanceMetres<0)
+        throw std::invalid_argument("Invalid texture streaming distance");
+    auto& t=found->second;
+    const int level=i.textureMip(t,std::max(edgePixels,32));
+    t.lastRequested=i.frameIndex;
+    if (t.residentMip<=level) return;
+    if (t.requestedMip<0) {
+        i.textureRequests.push_back(id.value);
+        t.requestDistance=distanceMetres;
+    } else t.requestDistance=std::min(t.requestDistance,distanceMetres);
+    t.requestedMip=t.requestedMip<0?level:std::min(level,t.requestedMip);
+}
+
+void Renderer::Impl::uploadMip(GpuTexture& t,int level) {
+    const auto& mip=t.mips[level];
+    gl.BindTexture(GL_TEXTURE_2D,t.object);
+    if (t.compression)
+        gl.CompressedTexImage2D(GL_TEXTURE_2D,level,t.compression,mip.width,mip.height,0,
+            static_cast<int>(mip.bytes.size()),mip.bytes.data());
+    else
+        gl.TexImage2D(GL_TEXTURE_2D,level,t.srgb?0x8C43:GL_RGBA8,mip.width,mip.height,0,
+            GL_RGBA,GL_UNSIGNED_BYTE,mip.bytes.data());
+    stats.mipUploadBytes+=mip.bytes.size();
+    publishMip(t,level);
+}
+void Renderer::Impl::publishMip(GpuTexture& t,int level) {
+    const auto& mip=t.mips[level];
+    gl.TexParameteri(GL_TEXTURE_2D,0x813C,level);
+    t.residentMip=level;
+    t.uploadedWidth=mip.width;
+    t.uploadedHeight=mip.height;
+    t.residentBytes+=mip.bytes.size();
+    t.pendingMip=-1;t.uploadedRows=0;
+}
+bool Renderer::Impl::uploadMipPart(GpuTexture& t,int level,std::size_t budget) {
+    const auto& mip=t.mips[level];
+    const int rowHeight=t.compression?4:1,totalRows=(mip.height+rowHeight-1)/rowHeight;
+    const auto rowBytes=mip.bytes.size()/std::size_t(totalRows);
+    const int rows=std::min(totalRows-t.uploadedRows,int(budget/rowBytes));
+    if (rows<=0) return false;
+    gl.BindTexture(GL_TEXTURE_2D,t.object);
+    if (t.pendingMip!=level) {
+        if (t.compression)
+            gl.CompressedTexImage2D(GL_TEXTURE_2D,level,t.compression,mip.width,mip.height,0,
+                int(mip.bytes.size()),nullptr);
+        else
+            gl.TexImage2D(GL_TEXTURE_2D,level,t.srgb?0x8C43:GL_RGBA8,mip.width,mip.height,0,
+                GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+        t.pendingMip=level;
+    }
+    const int y=t.uploadedRows*rowHeight,height=std::min(rows*rowHeight,mip.height-y);
+    const auto* bytes=mip.bytes.data()+std::size_t(t.uploadedRows)*rowBytes;
+    if (t.compression)
+        gl.CompressedTexSubImage2D(GL_TEXTURE_2D,level,0,y,mip.width,height,t.compression,
+            int(std::size_t(rows)*rowBytes),bytes);
+    else
+        gl.TexSubImage2D(GL_TEXTURE_2D,level,0,y,mip.width,height,GL_RGBA,GL_UNSIGNED_BYTE,bytes);
+    t.uploadedRows+=rows;
+    stats.mipUploadBytes+=std::size_t(rows)*rowBytes;
+    if (t.uploadedRows<totalRows) return false;
+    publishMip(t,level);
+    return true;
+}
+
+void Renderer::Impl::refreshStreamTexture(GpuTexture& t) {
+    const int cap=textureMip(t,caps.maxTextureSize);
+    const int coarse=textureMip(t,t.coarseEdge);
+    if (!t.object || t.residentMip<cap) {
+        if (t.object) gl.DeleteTextures(1,&t.object);
+        gl.GenTextures(1,&t.object);
+        t.residentBytes=0;
+        t.residentMip=static_cast<int>(t.mips.size());
+        t.pendingMip=-1;t.uploadedRows=0;
+        gl.BindTexture(GL_TEXTURE_2D,t.object);
+        gl.TexParameteri(GL_TEXTURE_2D,0x813D,t.residentMip-1);
+    }
+    for (int level=t.residentMip-1;level>=coarse;--level) uploadMip(t,level);
+    gl.BindTexture(GL_TEXTURE_2D,t.object);
+    gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,0x2703);
+    gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    if (caps.anisotropicFiltering)
+        gl.TexParameterf(GL_TEXTURE_2D,0x84FE,settings().anisotropy);
+}
+
+void Renderer::Impl::streamResources(bool preloadMeshes) {
+    if (!stagedMeshes.empty()) {
+        const auto uploadBudget=preloadMeshes?meshLimit:meshBudget;
+        const auto retireMesh=[&](auto gpu,const StreamMesh& source) {
+            destroy(gpu->second);
+            meshes.erase(gpu);
+            streamedMeshBytes-=source.bytes();
+        };
+        // Eviction never removes a mesh requested or submitted in this frame.
+        std::erase_if(residentStreamedMeshes,[&](unsigned id) {
+            const auto& source=stagedMeshes.at(id);
+            if (frameIndex-source.requestedFrame<=retainFrames) return false;
+            retireMesh(meshes.find(id),source);
+            return true;
+        });
+        stats.streamedMeshes=static_cast<unsigned>(residentStreamedMeshes.size());
+        std::erase_if(meshRequests,[&](unsigned id){return !stagedMeshes.contains(id) || meshes.contains(id);});
+        sortMeshRequests(meshRequests,meshRequestPriorities,[&](unsigned id) {
+            return stagedMeshes.at(id).distance;
+        });
+        stats.pendingStreamedMeshes=static_cast<unsigned>(meshRequests.size());
+        std::vector<unsigned> inactive;
+        std::size_t inactiveBytes=0;
+        bool foundInactive=false;
+        for (const auto id:meshRequests) {
+            if (stats.meshUploadBytes>=uploadBudget) break;
+            const auto& source=stagedMeshes.at(id);
+            const auto bytes=source.bytes();
+            // A large request can wait without blocking smaller uploads this frame.
+            if (bytes>uploadBudget-stats.meshUploadBytes) continue;
+            if (streamedMeshBytes+bytes>meshLimit) {
+                if (!foundInactive) {
+                    for (const auto cached:residentStreamedMeshes) {
+                        const auto& entry=stagedMeshes.at(cached);
+                        if (entry.requestedFrame!=frameIndex) {
+                            inactive.push_back(cached);
+                            inactiveBytes+=entry.bytes();
+                        }
+                    }
+                    std::sort(inactive.begin(),inactive.end(),[&](unsigned a,unsigned b) {
+                        const auto& x=stagedMeshes.at(a);
+                        const auto& y=stagedMeshes.at(b);
+                        const auto ageX=frameIndex-x.requestedFrame, ageY=frameIndex-y.requestedFrame;
+                        if (ageX!=ageY) return ageX<ageY;
+                        return x.distance==y.distance?a>b:x.distance<y.distance;
+                    });
+                    foundInactive=true;
+                }
+                // Retain the cache when the active set cannot fit the requested batch.
+                if (streamedMeshBytes+bytes>meshLimit+inactiveBytes) continue;
+                while (streamedMeshBytes+bytes>meshLimit) {
+                    const auto victim=inactive.back();
+                    inactive.pop_back();
+                    const auto& entry=stagedMeshes.at(victim);
+                    inactiveBytes-=entry.bytes();
+                    retireMesh(meshes.find(victim),entry);
+                    residentStreamedMeshes.erase(victim);
+                    --stats.streamedMeshes;
+                }
+            }
+            meshes.emplace(id,source.indices.empty()?upload(source.vertices):upload(source.vertices,source.indices));
+            residentStreamedMeshes.insert(id);
+            streamedMeshBytes+=bytes;
+            stats.meshUploadBytes+=bytes;
+            ++stats.streamedMeshes;
+            --stats.pendingStreamedMeshes;
+        }
+        stats.streamedMeshBytes=streamedMeshBytes;
+    }
+    std::erase_if(textureRequests,[&](unsigned id){return !textures.contains(id);});
+    std::sort(textureRequests.begin(),textureRequests.end(),[&](unsigned a,unsigned b) {
+        const auto& x=textures.at(a);
+        const auto& y=textures.at(b);
+        return x.requestDistance==y.requestDistance?a<b:x.requestDistance<y.requestDistance;
+    });
+    for (const auto id:textureRequests) {
+        auto& t=textures.at(id);
+        const int desired=std::max(t.requestedMip,textureMip(t,caps.maxTextureSize));
+        for (int level=t.residentMip-1;level>=desired;--level) {
+            const auto budget=mipBudget-std::min(mipBudget,stats.mipUploadBytes);
+            if (t.pendingMip<0 && t.mips[level].bytes.size()<=budget) uploadMip(t,level);
+            else if (!uploadMipPart(t,level,budget)) break;
+        }
+    }
+    if (frameIndex%32u==0) for (auto& [id,t]:textures) {
+        (void)id;
+        if (t.mips.empty() || frameIndex-t.lastRequested<=retainFrames ||
+            (t.pendingMip<0 && t.residentMip>=textureMip(t,t.coarseEdge))) continue;
+        gl.DeleteTextures(1,&t.object);
+        t.object=0;
+        refreshStreamTexture(t);
+    }
+}
+}

@@ -1,0 +1,42 @@
+JSD renderer source acknowledgments
+
+Godot 4.5-stable
+Copyright (c) 2014-present Godot Engine contributors.
+Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.
+Forward+ tile/depth lookup and HDR glow threshold adapted from:
+https://github.com/godotengine/godot/blob/4.5-stable/servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl
+https://github.com/godotengine/godot/blob/4.5-stable/servers/rendering/renderer_rd/shaders/effects/copy.glsl
+https://github.com/godotengine/godot/blob/4.5-stable/LICENSE.txt
+
+Bevy v0.18.1
+Copyright (c) Bevy contributors.
+HDR temporal color processing and layered clear coat adapted under the MIT license from:
+https://github.com/bevyengine/bevy/blob/v0.18.1/crates/bevy_anti_alias/src/taa/taa.wgsl
+https://github.com/bevyengine/bevy/blob/v0.18.1/crates/bevy_pbr/src/render/pbr_lighting.wgsl
+https://github.com/bevyengine/bevy/blob/v0.18.1/LICENSE-MIT
+The upstream clear-coat model cites Google Filament:
+https://google.github.io/filament/Filament.html#materialsystem/clearcoatmodel
+
+Playdead Temporal Reprojection
+Copyright (c) [2015] [Playdead]
+Bevy's shader credits Playdead for its ray-to-box history clipping and YCoCg transforms.
+https://github.com/playdeadgames/temporal/blob/master/Assets/Shaders/TemporalReprojection.shader
+https://github.com/playdeadgames/temporal/blob/master/LICENSE.txt
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

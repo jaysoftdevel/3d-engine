@@ -1,0 +1,7 @@
+bin
+build
+lib
+share
+include/Jolt/
+include/SDL2/
+.jsd-update-backups/

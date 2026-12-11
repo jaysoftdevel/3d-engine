@@ -1,0 +1,86 @@
+#pragma once
+
+#include "renderer_internal.hpp"
+
+#include <unordered_set>
+
+namespace rf::gfx::dx12 {
+
+struct Mip {
+    unsigned width,height;
+    std::vector<unsigned char> data;
+};
+struct TextureMipSource {
+    std::vector<Mip> levels;
+    DXGI_FORMAT storageFormat,viewFormat,rawFormat;
+    int coarseEdge;
+    int residentTop,requestedTop;
+    std::uint64_t requestedFrame{};
+    float distance{};
+    bool staged;
+};
+struct MeshBounds {
+    V3 center;
+    V3 halfExtent;
+    float radius;
+};
+struct MeshSource {
+    std::vector<Vertex> vertices;
+    std::vector<unsigned> indices;
+    std::uint64_t requestedFrame{};
+    float distance{};
+    std::optional<MeshBounds> bounds{};
+    std::size_t bytes() const noexcept {
+        return vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned);
+    }
+};
+struct TextureBuild {
+    unsigned id{};
+    int top{};
+    UINT copiedRows{};
+    ComPtr<ID3D12Resource> resource;
+};
+struct ResourceState {
+    std::unordered_map<unsigned,MeshSource> meshes;
+    std::unordered_set<unsigned> residentMeshes;
+    std::unordered_map<unsigned,TextureMipSource> textures;
+    std::vector<unsigned> meshRequests,textureRequests,disposableMeshes,disposableTextures;
+    std::vector<std::pair<float,unsigned>> meshRequestPriorities;
+    std::optional<TextureBuild> pendingTexture;
+    std::uint64_t frame=1;
+};
+
+inline constexpr auto textureRead=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+inline constexpr std::size_t meshBudget=3u*1024u*1024u,meshLimit=96u*1024u*1024u;
+// Reserve headroom for frame targets, default opaque meshes and device allocations.
+inline constexpr std::size_t textureBudget=2u*1024u*1024u,detailLimit=384u*1024u*1024u;
+inline constexpr std::uint64_t retainFrames=160;
+
+inline ResourceState& assets(auto& renderer) {
+    if (!renderer.resourceState) renderer.resourceState=std::make_shared<ResourceState>();
+    return *renderer.resourceState;
+}
+
+Mesh uploadMesh(Device& gpu,std::span<const Vertex> vertices,std::span<const unsigned> indices={},std::size_t capacity=0);
+Mesh uploadMesh(Device& gpu,MeshSource& source);
+void retireMesh(Device& gpu,Mesh& mesh);
+int mipForEdge(const TextureMipSource& source,int edge);
+std::size_t tailBytes(const TextureMipSource& source,int from);
+ComPtr<ID3D12Resource> newTexture(Device& gpu,const TextureMipSource& source,int top);
+struct CopyRows {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+    UINT rows{};
+    std::size_t rowBytes{};
+};
+CopyRows rowsFor(Device& gpu,ID3D12Resource& resource,unsigned subresource);
+void copyRows(Device& gpu,const Mip& mip,ID3D12Resource& texture,UINT targetLevel,
+              CopyRows copy,UINT first,UINT rows,bool compressed);
+bool blockCompressed(const TextureMipSource& source);
+void uploadMip(Device& gpu,const TextureMipSource& source,int level,int top,ID3D12Resource& resource);
+void copyMipTail(Device& gpu,const Texture& old,ID3D12Resource& result,int oldTop,int newTop,int levels);
+void retireTexture(Device& gpu,Texture& texture);
+void publishTexture(Device& gpu,Texture& dst,ComPtr<ID3D12Resource> resource,const TextureMipSource& source,int top);
+void finishImmediate(Device& gpu,Texture& result,TextureMipSource& source,int top);
+int coarseTop(const TextureMipSource& source,int cap);
+
+} // namespace rf::gfx::dx12

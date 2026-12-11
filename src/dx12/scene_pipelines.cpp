@@ -1,0 +1,291 @@
+#include "scene_state.hpp"
+#include "dx12_shaders.hpp"
+
+#include <cstddef>
+
+namespace rf::gfx::dx12 {
+
+namespace {
+template<std::size_t N> D3D12_SHADER_BYTECODE bytecode(const std::array<unsigned char,N>& shader) {
+    return {shader.data(),shader.size()};
+}
+D3D12_STATIC_SAMPLER_DESC sampler(unsigned index,D3D12_FILTER filter,D3D12_TEXTURE_ADDRESS_MODE address) {
+    D3D12_STATIC_SAMPLER_DESC result{};
+    result.Filter=filter;
+    result.AddressU=result.AddressV=result.AddressW=address;
+    result.MaxAnisotropy=1;
+    result.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;
+    result.MaxLOD=D3D12_FLOAT32_MAX;
+    result.ShaderRegister=index;
+    result.ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+    return result;
+}
+ComPtr<ID3D12RootSignature> createRoot(Device& gpu,std::uint64_t& key) {
+    std::array<D3D12_ROOT_PARAMETER1,9> definitions{};
+    definitions[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
+    definitions[0].Descriptor={0,0,D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
+    definitions[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    definitions[1].Constants={1,0,1};
+    for (unsigned i=0;i<definitions.size()-2u;++i) {
+        definitions[i+2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+        definitions[i+2].Descriptor={i,0,D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
+    }
+    std::array samplers{
+        sampler(0,D3D12_FILTER_ANISOTROPIC,D3D12_TEXTURE_ADDRESS_MODE_WRAP),
+        sampler(1,D3D12_FILTER_MIN_MAG_MIP_LINEAR,D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+        sampler(2,D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+        sampler(3,D3D12_FILTER_MIN_MAG_MIP_LINEAR,D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+        sampler(4,D3D12_FILTER_MIN_MAG_MIP_LINEAR,D3D12_TEXTURE_ADDRESS_MODE_WRAP),
+        sampler(5,D3D12_FILTER_ANISOTROPIC,D3D12_TEXTURE_ADDRESS_MODE_WRAP),
+        sampler(6,D3D12_FILTER_ANISOTROPIC,D3D12_TEXTURE_ADDRESS_MODE_WRAP),
+        sampler(7,D3D12_FILTER_ANISOTROPIC,D3D12_TEXTURE_ADDRESS_MODE_WRAP)
+    };
+    samplers[0].MaxAnisotropy=16;
+    samplers[5].MaxAnisotropy=2;
+    samplers[6].MaxAnisotropy=4;
+    samplers[7].MaxAnisotropy=8;
+    samplers[2].ComparisonFunc=D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    samplers[3].AddressU=D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
+    desc.Version=D3D_ROOT_SIGNATURE_VERSION_1_1;
+    desc.Desc_1_1={static_cast<unsigned>(definitions.size()),definitions.data(),
+        static_cast<unsigned>(samplers.size()),samplers.data(),
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT|
+        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
+    ComPtr<ID3DBlob> serialized,errors;
+    const auto status=D3D12SerializeVersionedRootSignature(&desc,&serialized,&errors);
+    if (FAILED(status) && errors) throw std::runtime_error(static_cast<const char*>(errors->GetBufferPointer()));
+    require(status,"Serialize scene root signature");
+    key=PipelineCache::fingerprint({static_cast<const std::byte*>(serialized->GetBufferPointer()),
+        serialized->GetBufferSize()});
+    ComPtr<ID3D12RootSignature> root;
+    require(gpu.device()->CreateRootSignature(0,serialized->GetBufferPointer(),serialized->GetBufferSize(),
+        IID_PPV_ARGS(&root)),"Create scene root signature");
+    return root;
+}
+
+enum class Depth { Off,Read,Write,Shadow,Sky };
+using Blend=AlphaMode;
+enum class Attachment { Color, ReflectionSurface, PreserveAlpha };
+ComPtr<ID3D12PipelineState> makePipeline(SceneState& state,std::string_view name,D3D12_SHADER_BYTECODE vertex,
+    D3D12_SHADER_BYTECODE pixel,DXGI_FORMAT format,Depth depth,Blend blend=Blend::Opaque,
+    bool layout=false,bool twoSided=false,bool wireframe=false,Attachment attachment=Attachment::Color) {
+    static constexpr D3D12_INPUT_ELEMENT_DESC columns[]={{"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,
+        0,offsetof(Vertex,p),D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+        {"NORMAL",0,DXGI_FORMAT_R32G32B32_FLOAT,0,offsetof(Vertex,n),D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+        {"COLOR",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,offsetof(Vertex,c),D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+        {"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,offsetof(Vertex,u),D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0}};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature=state.root.Get();
+    desc.VS=vertex;
+    desc.PS=pixel;
+    if (layout) desc.InputLayout={columns,static_cast<unsigned>(std::size(columns))};
+    desc.SampleMask=~0u;
+    desc.SampleDesc.Count=1;
+    desc.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    if (format!=DXGI_FORMAT_UNKNOWN) {
+        desc.NumRenderTargets=1;
+        desc.RTVFormats[0]=format;
+    }
+    desc.RasterizerState.FillMode=wireframe?D3D12_FILL_MODE_WIREFRAME:D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode=layout && !twoSided?D3D12_CULL_MODE_BACK:D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.FrontCounterClockwise=TRUE;
+    desc.RasterizerState.DepthClipEnable=TRUE;
+    if (depth==Depth::Shadow) {
+        desc.RasterizerState.DepthBias=32;
+        desc.RasterizerState.SlopeScaledDepthBias=1.2f;
+    }
+    const auto stencil=D3D12_DEPTH_STENCILOP_DESC{D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,
+        D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
+    desc.DepthStencilState.FrontFace=desc.DepthStencilState.BackFace=stencil;
+    desc.DepthStencilState.StencilReadMask=desc.DepthStencilState.StencilWriteMask=0xff;
+    desc.DepthStencilState.DepthEnable=depth!=Depth::Off;
+    desc.DepthStencilState.DepthWriteMask=depth==Depth::Write || depth==Depth::Shadow?
+        D3D12_DEPTH_WRITE_MASK_ALL:D3D12_DEPTH_WRITE_MASK_ZERO;
+    desc.DepthStencilState.DepthFunc=depth==Depth::Shadow?D3D12_COMPARISON_FUNC_LESS_EQUAL:
+        depth==Depth::Sky?D3D12_COMPARISON_FUNC_EQUAL:D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    if (depth!=Depth::Off) desc.DSVFormat=depthFormat;
+    auto& output=desc.BlendState.RenderTarget[0];
+    output.BlendEnable=blend==Blend::Blend || blend==Blend::Additive;
+    output.SrcBlend=output.BlendEnable?D3D12_BLEND_SRC_ALPHA:D3D12_BLEND_ONE;
+    output.DestBlend=blend==Blend::Additive?D3D12_BLEND_ONE:blend==Blend::Blend?
+        D3D12_BLEND_INV_SRC_ALPHA:D3D12_BLEND_ZERO;
+    output.BlendOp=output.BlendOpAlpha=D3D12_BLEND_OP_ADD;
+    output.SrcBlendAlpha=D3D12_BLEND_ONE;
+    output.DestBlendAlpha=D3D12_BLEND_ZERO;
+    output.LogicOp=D3D12_LOGIC_OP_NOOP;
+    output.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
+    if (attachment==Attachment::ReflectionSurface) {
+        desc.NumRenderTargets=2;
+        desc.RTVFormats[1]=reflectionSurfaceFormat;
+        desc.BlendState.IndependentBlendEnable=TRUE;
+        desc.BlendState.RenderTarget[1]=output;
+    }
+    if (attachment==Attachment::PreserveAlpha)
+        output.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
+    return state.cache.create(name,desc,state.rootKey);
+}
+}
+
+SceneState::SceneState(Device& device,const GraphicsSettings& settings,const RendererStartup& options,
+    ShaderCacheStatistics& stats):gpu(device),cache(device,options,stats),root(createRoot(gpu,rootKey)) {
+    const bool warmShadows=options.warmup==ShaderWarmup::All || settings.shadows!=Quality::Off;
+    const bool warmReflections=options.warmup==ShaderWarmup::All || settings.reflections!=Quality::Off;
+    const unsigned meshCount=settings.wireframe?16u:8u;
+    const unsigned planned=8u+meshCount*5u/2u+static_cast<unsigned>(particlePipelines.size())+
+        (warmShadows?static_cast<unsigned>(shadowPipelines.size()):0u)+
+        (warmReflections?static_cast<unsigned>(reflectionSurfacePipelines.size()):0u);
+    const auto progress=[&] {
+        if (options.progress) options.progress({"Preparing Direct3D 12 pipelines",stats.loaded+stats.compiled,
+            stats.loaded,stats.compiled,stats.enabled,planned});
+    };
+    progress();
+    D3D12_COMPUTE_PIPELINE_STATE_DESC fog{};
+    fog.pRootSignature=root.Get();
+    fog.CS=bytecode(integrateFogCs);
+    integrateFog=cache.create("fog-integration",fog,rootKey);
+    progress();
+    sky=makePipeline(*this,"sky",bytecode(fullscreenVs),bytecode(skyPs),hdrFormat,Depth::Sky);
+    progress();
+    bloomPrefilter=makePipeline(*this,"bloom-prefilter",bytecode(fullscreenVs),bytecode(bloomPrefilterPs),hdrFormat,Depth::Off);
+    progress();
+    bloom=makePipeline(*this,"bloom",bytecode(fullscreenVs),bytecode(bloomPs),hdrFormat,Depth::Off);
+    progress();
+    auto resolveShader=bytecode(resolvePs);
+#ifdef JSD_D3D12_AGILITY
+    if (gpu.adapterInfo().d3d12ShaderModel>=0x6a) resolveShader=bytecode(resolvePs610);
+#endif
+    resolve=makePipeline(*this,"resolve",bytecode(fullscreenVs),resolveShader,outputFormat,Depth::Off);
+    progress();
+    temporalResolve=makePipeline(*this,"temporal-reconstruct",bytecode(fullscreenVs),bytecode(temporalPs),hdrFormat,Depth::Off);
+    progress();
+    traceReflection=makePipeline(*this,"screen-reflection-trace",bytecode(fullscreenVs),bytecode(screenReflectionPs),
+        hdrFormat,Depth::Off);
+    progress();
+    compositeReflection=makePipeline(*this,"screen-reflection-composite",bytecode(fullscreenVs),
+        bytecode(compositeReflectionPs),hdrFormat,Depth::Off,Blend::Additive,false,false,false,Attachment::PreserveAlpha);
+    progress();
+    // Opaque, alpha-mask (foliage), and both kinds of transparent material are used in normal driving.
+    for (unsigned index=0;index<meshCount;++index) {
+        pipeline(index);
+        progress();
+        if ((index&4u)==0) {
+            cameraDepthPipeline(index);
+            progress();
+            motionPipeline(index);
+            progress();
+            pipeline(index,true);
+            progress();
+        }
+    }
+    if (warmShadows) for (unsigned index=0;index<shadowPipelines.size();++index) {
+        shadowPipeline(index);
+        progress();
+    }
+    if (warmReflections) for (unsigned index=0;index<reflectionSurfacePipelines.size();++index) {
+        reflectionPipeline(index,index<4u);
+        progress();
+    }
+    for (unsigned index=0;index<particlePipelines.size();++index) {
+        particlePipeline(index);
+        progress();
+    }
+    if (options.progress) options.progress({"Graphics ready",planned,stats.loaded,stats.compiled,stats.enabled,planned});
+}
+
+void SceneState::prepareConfiguredPipelines(const GraphicsSettings& settings) {
+    if (settings.shadows!=Quality::Off)
+        for (unsigned index=0;index<shadowPipelines.size();++index) shadowPipeline(index);
+    if (settings.reflections!=Quality::Off)
+        for (unsigned index=0;index<reflectionSurfacePipelines.size();++index) reflectionPipeline(index,index<4u);
+    if (!settings.wireframe) return;
+    for (unsigned index=8;index<meshPipelines.size();++index) {
+        pipeline(index);
+        if ((index&4u)!=0) continue;
+        cameraDepthPipeline(index);
+        motionPipeline(index);
+        pipeline(index,true);
+    }
+}
+
+SceneState::~SceneState() {
+    try {
+        scene.release(gpu);
+        preview.release(gpu);
+        froxels.release(gpu);
+        if (temporal.motion.color) gpu.retire(std::move(temporal.motion.color),temporal.motion.srv);
+        for (auto& history:temporal.history)
+            if (history.color) gpu.retire(std::move(history.color),history.srv);
+        if (sun.depth) gpu.retire(std::move(sun.depth),sun.srv);
+        if (bloomPrefilterTarget.color) gpu.retire(std::move(bloomPrefilterTarget.color),bloomPrefilterTarget.srv);
+        if (bloomTarget.color) gpu.retire(std::move(bloomTarget.color),bloomTarget.srv);
+        reflectionSurface.release(gpu);
+        reflectionTrace.release(gpu);
+    } catch (...) {}
+}
+
+ID3D12PipelineState* SceneState::reflectionPipeline(unsigned index,bool depthReadOnly) {
+    auto& handle=reflectionSurfacePipelines[(index&3u)+(depthReadOnly?0u:4u)];
+    if (!handle) {
+        const auto pixel=(index&2u)!=0?bytecode(reflectionSurfaceMaskPs):bytecode(reflectionSurfacePs);
+        handle=makePipeline(*this,(depthReadOnly?"reflection-surface-":"reflection-write-depth-")+std::to_string(index&3u),
+            bytecode(sceneVs),pixel,hdrFormat,depthReadOnly?Depth::Read:Depth::Write,Blend::Opaque,true,
+            (index&1u)!=0,false,Attachment::ReflectionSurface);
+    }
+    return handle.Get();
+}
+
+ID3D12PipelineState* SceneState::pipeline(unsigned index,bool depthReadOnly) {
+    const auto alpha=static_cast<AlphaMode>((index/2)%4);
+    const bool blended=alpha==AlphaMode::Blend || alpha==AlphaMode::Additive;
+    const bool readVariant=depthReadOnly && !blended;
+    auto& handle=readVariant?readDepthPipelines[(index&3u)+(index>=8u?4u:0u)]:meshPipelines[index];
+    if (!handle) {
+        const bool cutout=alpha==AlphaMode::Mask;
+        handle=makePipeline(*this,(readVariant?"mesh-read-depth-":"mesh-")+std::to_string(index),
+            bytecode(sceneVs),cutout?bytecode(sceneMaskPs):bytecode(scenePs),hdrFormat,
+            blended || readVariant?Depth::Read:Depth::Write,blended?alpha:Blend::Opaque,true,(index&1)!=0,index>=8);
+    }
+    return handle.Get();
+}
+
+ID3D12PipelineState* SceneState::cameraDepthPipeline(unsigned index) {
+    auto& handle=cameraDepthPipelines[(index&3u)+(index>=8u?4u:0u)];
+    if (!handle) {
+        const bool cutout=(index&2u)!=0;
+        handle=makePipeline(*this,"camera-depth-"+std::to_string(index),bytecode(sceneVs),
+            cutout?bytecode(cameraDepthPs):D3D12_SHADER_BYTECODE{},DXGI_FORMAT_UNKNOWN,Depth::Write,
+            Blend::Opaque,true,(index&1u)!=0,index>=8u);
+    }
+    return handle.Get();
+}
+
+ID3D12PipelineState* SceneState::motionPipeline(unsigned index) {
+    auto& handle=motionPipelines[(index&3u)+(index>=8u?4u:0u)];
+    if (!handle) {
+        const auto pixel=(index&2u)!=0?bytecode(motionMaskPs):bytecode(motionPs);
+        handle=makePipeline(*this,"camera-motion-"+std::to_string(index),bytecode(motionVs),pixel,hdrFormat,Depth::Write,
+            Blend::Opaque,true,(index&1u)!=0,index>=8u);
+    }
+    return handle.Get();
+}
+
+ID3D12PipelineState* SceneState::shadowPipeline(unsigned index) {
+    auto& handle=shadowPipelines[index];
+    if (!handle) {
+        const bool cutout=(index&2u)!=0;
+        handle=makePipeline(*this,"shadow-"+std::to_string(index),cutout?bytecode(shadowVs):bytecode(solidShadowVs),
+            cutout?bytecode(shadowPs):D3D12_SHADER_BYTECODE{},
+            DXGI_FORMAT_UNKNOWN,Depth::Shadow,Blend::Opaque,true,(index&1u)!=0);
+    }
+    return handle.Get();
+}
+
+ID3D12PipelineState* SceneState::particlePipeline(unsigned index) {
+    auto& handle=particlePipelines[index];
+    if (!handle) handle=makePipeline(*this,"particles-"+std::to_string(index),bytecode(particleVs),bytecode(particlePs),hdrFormat,
+        Depth::Read,index==0?Blend::Blend:Blend::Additive);
+    return handle.Get();
+}
+
+} // namespace rf::gfx::dx12

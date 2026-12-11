@@ -1,0 +1,488 @@
+float filteredCut(float distance, float width, float footprint) {
+    footprint = max(0.0004, footprint);
+    return (1.0 - smoothstep(max(0.0, width - 0.5 * footprint), width + 0.5 * footprint, distance)) *
+        min(1.0, 2.0 * width / footprint);
+}
+
+float4 paintLayers(float2 p, float radius, float abrasion, float coverage, float seed, float footprint) {
+    float across = p.y + 0.0024 * sin(p.x * 31.0 + seed * 6.0) + 0.0011 * sin(p.x * 84.0 + seed * 13.0);
+    float pitch = clamp(radius * 0.17, 0.014, 0.049);
+    float track = across / pitch + seed * 3.0;
+    float grain = frac(floor(track) * 0.517 + seed * 0.773);
+    float distance = abs(frac(track) - (0.32 + 0.36 * grain)) * pitch;
+    float run = radius * (0.54 + 0.43 * grain);
+    float taper = 1.0 - smoothstep(run * 0.58, run, abs(p.x + radius * (grain - 0.5) * 0.26));
+    float scratch = filteredCut(distance, 0.0014 + 0.0038 * abrasion * grain, footprint) * taper;
+    float scuff = coverage * (0.62 + 0.38 * sin(p.x * 59.0 + across * 81.0 + seed * 11.0) *
+        (1.0 - smoothstep(0.003, 0.018, footprint)));
+    float transfer = coverage * smoothstep(0.22, 0.86, 0.54 + 0.31 * sin(p.x * 23.0 + across * 36.0 + seed * 8.0));
+    float primer = coverage * scratch * smoothstep(0.13, 0.57, abrasion);
+    float substrate = coverage * filteredCut(distance, 0.0006 + 0.0018 * abrasion * grain, footprint) *
+        taper * smoothstep(0.53, 0.91, abrasion) * smoothstep(0.18, 0.72, grain);
+    return float4(scuff, transfer, primer, substrate);
+}
+
+float fracturedGlass(float2 p, float coverage, float seed, float footprint) {
+    float radius = length(p);
+    float angle = atan2(p.y, p.x + 0.00001);
+    float spokes = abs(sin(angle * 6.0 + 0.23 * sin(angle * 11.0 + seed * 6.0))) * radius * 0.166667;
+    float spacing = 0.034 + 0.015 * seed;
+    float ring = abs(frac((radius + 0.006 * sin(angle * 7.0)) / spacing + seed) - 0.5) * spacing;
+    float branches = filteredCut(ring, 0.0016, footprint) * (0.26 + 0.36 * sin(angle * 9.0 + radius * 31.0));
+    return coverage * max(filteredCut(spokes, 0.0014, footprint), branches);
+}
+
+float panelWear(Instance d, float3 localPoint, inout float4 base, inout float rough, inout float metal) {
+    [branch] if (d.damage.y == 0) return 0.0;
+    float3 dx = ddx(localPoint), dy = ddy(localPoint);
+    // Compose scuff, paint transfer, primer and exposed metal across overlapping impacts.
+    float4 wear = 0.0;
+    float cracks = 0.0;
+    [loop] for (uint i = 0; i < d.damage.y; ++i) {
+        Mark mark = marks[d.damage.x + i];
+        float4 sphere = mark.centerRadius;
+        float3 delta = localPoint - sphere.xyz;
+        float falloff = 1.0 - dot(delta, delta) / (sphere.w * sphere.w);
+        if (falloff <= 0.0 || mark.offsetAbrasion.w <= 0.001) continue;
+        float3 inward = normalizeOr(mark.offsetAbrasion.xyz, float3(0, 1, 0));
+        float3 travel = mark.travel.xyz;
+        float3 fallback = abs(inward.y) < 0.8 ? float3(0, 1, 0) : float3(1, 0, 0);
+        float3 axis = normalizeOr(travel - inward * dot(travel, inward), normalize(cross(fallback, inward)));
+        float3 across = cross(axis, inward);
+        float2 p = float2(dot(delta, axis), dot(delta, across));
+        float coverage = mark.offsetAbrasion.w * smoothstep(0.0, 0.66, falloff);
+        float seed = frac(dot(sphere.xyz, float3(0.697, 0.271, 0.459)) + 0.324);
+        float footprint = abs(dot(dx, across)) + abs(dot(dy, across));
+        if (d.damage.z != 0)
+            cracks = max(cracks, fracturedGlass(p, coverage, seed, length(dx) + length(dy)));
+        else
+            wear = max(wear, paintLayers(p, sphere.w, mark.offsetAbrasion.w, coverage, seed, footprint));
+    }
+    if (d.damage.z != 0) {
+        base.rgb = lerp(base.rgb, float3(0.70, 0.77, 0.81), min(0.87, cracks * 1.34));
+        rough = lerp(rough, 0.68, cracks);
+        base.a += max(0.0, 1.0 - base.a) * cracks * 0.78;
+        return cracks;
+    }
+    base.rgb = lerp(base.rgb, base.rgb * float3(0.72, 0.76, 0.80), wear.x);
+    base.rgb = lerp(base.rgb, float3(0.13, 0.115, 0.096), wear.y * 0.77);
+    base.rgb = lerp(base.rgb, float3(0.23, 0.22, 0.20), wear.z * 0.91);
+    base.rgb = lerp(base.rgb, float3(0.53, 0.55, 0.57), wear.w * 0.96);
+    rough = lerp(rough, 0.86, max(wear.x * 0.78, wear.z));
+    metal = lerp(lerp(metal, 0.05, wear.z * 0.86), 0.83, wear.w);
+    return saturate(max(wear.x * 0.82, wear.z + wear.w * 0.28));
+}
+
+float detailNoise(float3 p, out float3 gradient) {
+    float3 cell = floor(p);
+    float3 f = frac(p);
+    float3 u = f * f * (3.0 - 2.0 * f);
+    float4 lower = float4(noiseHash(cell), noiseHash(cell + float3(1, 0, 0)),
+                         noiseHash(cell + float3(0, 1, 0)), noiseHash(cell + float3(1, 1, 0)));
+    cell.z += 1.0;
+    float4 upper = float4(noiseHash(cell), noiseHash(cell + float3(1, 0, 0)),
+                         noiseHash(cell + float3(0, 1, 0)), noiseHash(cell + float3(1, 1, 0)));
+    float2 lowBand = lerp(lower.xz, lower.yw, u.x);
+    float2 highBand = lerp(upper.xz, upper.yw, u.x);
+    float low = lerp(lowBand.x, lowBand.y, u.y);
+    float high = lerp(highBand.x, highBand.y, u.y);
+    // Reuse the eight noise samples for the complete slope of the interpolation.
+    float x0 = lerp(lower.y - lower.x, lower.w - lower.z, u.y);
+    float x1 = lerp(upper.y - upper.x, upper.w - upper.z, u.y);
+    gradient = float3(lerp(x0, x1, u.z), lerp(lowBand.y - lowBand.x, highBand.y - highBand.x, u.z),
+                      high - low) * (6.0 * f * (1.0 - f));
+    return lerp(low, high, u.z);
+}
+
+float crackDepth(float2 p) {
+    p *= float2(0.93, 1.08);
+    float a = abs(frac(p.x + 0.21 * sin(p.y * 2.7 + 0.13 * p.x) + 0.05 * sin(p.y * 7.9) * cos(p.x * 3.1)) - 0.5);
+    float b = abs(frac(p.y * 0.78 + 0.23 * cos(p.x * 3.3 - 0.16 * p.y) + 0.07 * sin(p.x * 9.1)) - 0.5);
+    float aOpen = smoothstep(-0.30, 0.42, sin(p.y * 2.9 + p.x * 0.72));
+    float bOpen = smoothstep(0.04, 0.67, cos(p.x * 3.7 - p.y * 0.95));
+    return max((1.0 - smoothstep(0.007, 0.036, a)) * aOpen, (1.0 - smoothstep(0.006, 0.026, b)) * bOpen * 0.78);
+}
+
+float sampleRelief(SceneVertex input, float3 n, float depthMetres, float uvScale, inout float2 uv) {
+    [branch] if (depthMetres <= 0.0) return 0.0;
+    float3 dx = ddx(input.world), dy = ddy(input.world);
+    float2 gx = ddx(input.uv) * uvScale, gy = ddy(input.uv) * uvScale;
+    float footprint = max(length(dx), length(dy)) * upVector.w;
+    float3 ray = normalizeOr(eyeTime.xyz - input.world, n);
+    float facing = dot(ray, n);
+    float fade = (1.0 - smoothstep(0.016, 0.052, footprint)) *
+        smoothstep(0.42, 0.91, n.y) * smoothstep(0.07, 0.20, facing);
+    if (fade <= 0.0) return 0.0;
+    float3 a = cross(dy, n), b = cross(n, dx);
+    float area = dot(a, dx);
+    if (abs(area) < 1e-10) return 0.0;
+    float3 travel = -(ray - n * facing) * (depthMetres * fade / max(0.14, facing));
+    float2 origin = input.world.xz;
+    float depth = crackDepth(origin);
+    if (depth <= 0.0) return 0.0;
+    float previousDepth = depth, layer = 0.0;
+    const float stepSize = 0.125;
+    [loop] for (uint i = 0; i < 8; ++i) {
+        if (layer >= depth) break;
+        previousDepth = depth;
+        layer += stepSize;
+        depth = crackDepth(origin + travel.xz * layer);
+    }
+    float before = max(0.0, previousDepth - layer + stepSize), after = max(0.0, layer - depth);
+    float hit = layer - stepSize * after / max(1e-6, before + after);
+    uv += (gx * dot(a, travel) + gy * dot(b, travel)) * (hit / area);
+    return crackDepth(origin + travel.xz * hit) * fade;
+}
+
+float3 materialTangent(SceneVertex input, float3 n) {
+    float3 dx = ddx(input.world), dy = ddy(input.world);
+    float2 gx = ddx(input.uv), gy = ddy(input.uv);
+    float3 flow = dy * gx.x - dx * gy.x;
+    float3 fallback = abs(n.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0);
+    return normalizeOr(flow - n * dot(n, flow), normalize(cross(fallback, n)));
+}
+
+float3 surfaceReflectance(float3 n, float3 coatNormal, float3 uvTangent, float anisotropy,
+    float3 v, float3 l, float3 specularDirection, float3 base, float metal, float roughAlpha,
+    float coat, float coatAlpha, float wrap) {
+    float nl = dot(n, l);
+    float diffuse = saturate((nl + wrap * 0.6) / (1.0 + wrap * 0.6));
+    if (diffuse <= 0.0) return 0.0;
+    float3 h = normalizeOr(v + specularDirection, n);
+    float specularNl = saturate(dot(n, specularDirection)), nv = max(0.001, saturate(dot(n, v)));
+    float nh = saturate(dot(n, h)), vh = saturate(dot(v, h));
+    float3 f = fresnel(lerp(0.04, base, metal), vh);
+    float squaredAlpha = roughAlpha * roughAlpha;
+    float distribution = filteredDistribution(nh, squaredAlpha);
+    [branch] if (abs(anisotropy) > 0.001) {
+        float3 across = cross(n, uvTangent);
+        float aspect = sqrt(1.0 - 0.9 * abs(anisotropy));
+        float2 alpha = min(1.0, float2(roughAlpha / aspect, roughAlpha * aspect));
+        if (anisotropy < 0.0) alpha = alpha.yx;
+        float2 slope = float2(dot(h, uvTangent), dot(h, across)) / alpha;
+        float shape = dot(slope, slope) + nh * nh;
+        distribution = rcp(max(1e-9, pi * alpha.x * alpha.y * shape * shape + 0.021));
+    }
+    float gl = sqrt(max(1e-7, (1.0 - squaredAlpha) * specularNl * specularNl + squaredAlpha));
+    float gv = sqrt(max(1e-7, (1.0 - squaredAlpha) * nv * nv + squaredAlpha));
+    float specular = distribution * 0.5 * specularNl / max(nv * gl + specularNl * gv, 0.001);
+    float3 substrateDiffuse = (1.0 - f) * base * ((1.0 - metal) * diffuse / pi);
+    float3 substrateSpecular = f * specular;
+    [branch] if (coat <= 0.0) return substrateDiffuse + substrateSpecular;
+    float3 coatHalf = normalizeOr(v + specularDirection, coatNormal);
+    float coatD = filteredDistribution(saturate(dot(coatNormal, coatHalf)), coatAlpha * coatAlpha);
+    float lightHalf = saturate(dot(specularDirection, coatHalf));
+    float coatF = coat * (0.04 + 0.96 * pow(1.0 - lightHalf, 5.0));
+    // The varnish has its own visibility term. Substrate specular crosses
+    // the layer twice, so it loses more energy than diffuse as the angle closes.
+    float coatVisibility = 0.25 / max(lightHalf * lightHalf, 0.0144);
+    float transmitted = 1.0 - coatF;
+    float topSpecular = coatD * coatVisibility * coatF * saturate(dot(coatNormal, specularDirection));
+    return (substrateDiffuse + substrateSpecular * transmitted) * transmitted + topSpecular;
+}
+
+float3 thinScatter(Instance d, float facing, float3 base) {
+    [branch] if (d.optics.z <= 0.0) return 0.0;
+    float scatter = smoothstep(-0.50, 0.24, facing) * (1.0 - smoothstep(0.08, 0.70, facing));
+    float path = 0.0032 / max(0.28, abs(facing));
+    float3 tint = d.transmission.rgb * exp(-path / (d.optics.w * float3(1.7, 0.84, 0.50)));
+    return tint * d.optics.z * scatter * (0.034 + 0.066 * sqrt(saturate(dot(base, float3(0.2126, 0.7152, 0.0722)))));
+}
+float treadDecal(SceneVertex input, float3 normal, float enabled) {
+    [branch] if (enabled <= 0.0) return 0.0;
+    float2 position = input.world.xz;
+    float footprint = max(length(ddx(position)), length(ddy(position))) * upVector.w;
+    float fade = (1.0 - smoothstep(0.055, 0.175, footprint)) * smoothstep(0.46, 0.79, normal.y) *
+        (1.0 - smoothstep(42.0, 60.0, length(position - eyeTime.xz)));
+    if (fade <= 0.0) return 0.0;
+    float4 grid = marks[0].centerRadius;
+    int2 cell = int2(floor((position - grid.xy) / grid.w));
+    int side = int(grid.z);
+    if (any(cell < 0) || any(cell >= side)) return 0.0;
+    float4 tile = marks[1 + cell.y * side + cell.x].centerRadius;
+    float result = 0.0;
+    [loop] for (uint i = 0; i < uint(tile.y); ++i) {
+        Mark decal = marks[uint(tile.x) + i];
+        float4 a = decal.centerRadius, b = decal.offsetAbrasion, data = decal.travel;
+        float2 axis = b.xz - a.xz, from = position - a.xz;
+        float q = saturate(dot(axis, from) / dot(axis, axis));
+        float height = abs(input.world.y - lerp(a.y, b.y, q));
+        float width = lerp(data.x, data.y, q), edge = length(from - axis * q);
+        if (edge > width + 0.075 || height >= 0.15) continue;
+        float across = saturate(edge / width);
+        float run = length(axis) * q + data.z;
+        float grain = 1.0 - 0.24 * pow(0.5 + 0.5 * cos(across * 12.5663706), 5.0);
+        grain *= 0.87 + 0.13 * sin(run * 19.6 + across * 4.8);
+        grain = lerp(grain, 0.85, smoothstep(0.011, 0.035, footprint));
+        float shape = 1.0 - smoothstep(width * 0.70 - footprint * 0.23, width + footprint * 0.42, edge);
+        float opacity = lerp(a.w, b.w, q) * shape * grain * (1.0 - smoothstep(0.055, 0.15, height));
+        result = max(opacity, result);
+    }
+    return result * fade;
+}
+
+uint2 packReflectionSurface(float3 normal, float roughness, float3 response) {
+    float2 encoding = normal.xy / max(1e-5, abs(normal.x) + abs(normal.y) + abs(normal.z));
+    if (normal.z < 0.0)
+        encoding = (1.0 - abs(encoding.yx)) * (step(0.0, encoding) * 2.0 - 1.0);
+    uint2 oct = uint2(round(saturate(encoding * 0.5 + 0.5) * 4095.0));
+    uint rough = uint(round(saturate(roughness) * 255.0));
+    uint3 fresnelResponse = uint3(round(saturate(response) * 1023.0));
+    return uint2(oct.x | (oct.y << 12) | (rough << 24),
+        fresnelResponse.x | (fresnelResponse.y << 10) | (fresnelResponse.z << 20));
+}
+
+template<bool Cutout, bool CaptureReflection>
+float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface) {
+    Instance d = instances[input.instance];
+    float3 geometricNormal = normalizeOr(input.normal, float3(0, 1, 0));
+    if (!frontFace && (d.modes.w & 1) != 0) geometricNormal = -geometricNormal;
+    float2 uv = input.uv * d.mapping.x;
+    float roomGlow;
+    sampledRoom(input, d, uv, roomGlow);
+    float roadRelief = sampleRelief(input, geometricNormal, d.optics.x, d.mapping.x, uv);
+    float4 base = input.color;
+    if (d.images.x != noImage) {
+        Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(d.images.x)];
+        base *= sampleMap(map, input, d, geometricNormal, uv);
+    }
+    if (Cutout) clip(base.a - d.surface.w);
+    base.rgb *= 1.0 - 0.33 * roadRelief;
+    float3 normal = geometricNormal;
+    float mipNormalVariation = 0;
+    if (d.images.y != noImage) {
+        Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(d.images.y)];
+        float2 normalUv = d.optics.x > 0.0 ? uv : input.uv * d.mapping.x;
+        normal = mappedNormal(map, input, d, normal, normalUv, mipNormalVariation);
+    }
+    float4 orm = 1.0;
+    if (d.images.z != noImage) {
+        Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(d.images.z)];
+        orm = sampleMap(map, input, d, geometricNormal, uv);
+    }
+    float rough = clamp(d.surface.x * orm.g, 0.07, 1.0);
+    float metallic = saturate(d.surface.y * orm.b);
+    float occlusion = lerp(1.0, orm.r, d.surface.z);
+    float wet = saturate(d.coating.z * lerp(1.0, orm.a, d.tire.w));
+    base.rgb *= 1.0 - wet * 0.19;
+    base.rgb = lerp(base.rgb, float3(0.33, 0.26, 0.17), saturate(d.tire.z) * 0.36);
+    rough = lerp(rough, max(0.085, rough * 0.45), wet);
+    float coat = max(d.coating.x, wet * 0.68);
+    bool worldSurface = (d.modes.w & 4) != 0;
+    float3 surfacePosition = worldSurface ? input.world : input.local;
+    if ((d.modes.w & 8) != 0) surfacePosition = float3(input.uv, 0);
+    float detailScale = max(0.01, d.detail.x);
+    float3 dx = ddx(surfacePosition);
+    float3 dy = ddy(surfacePosition);
+    float3 surfaceX = ddx(input.world), surfaceY = ddy(input.world);
+    float footprint = max(length(dx), length(dy)) * upVector.w;
+    float coverage = 1.0 - smoothstep(0.30, 0.92, detailScale * footprint);
+    if (d.modes.z != 0 || d.mapping.y > 0 || d.detail.x > 0) {
+        float macroStrength = d.mapping.y * 0.57 + (d.modes.z == 0 ? 0.0 : 0.14);
+        float variation = 0.0;
+        [branch] if (macroStrength != 0.0) {
+            // Road and ground chunks share one continuous variation field.
+            float seed = worldSurface ? 0.0 : 0.01 * d.damage.w;
+            float3 offset = float3(seed, 0.31, 0.71);
+            float broad = (valueNoise(surfacePosition * 0.046 + offset) - 0.5) *
+                (1.0 - smoothstep(0.30, 0.92, footprint * 0.046));
+            float patch = (valueNoise(surfacePosition * 0.18 + offset.zxy) - 0.5) *
+                (1.0 - smoothstep(0.30, 0.92, footprint * 0.18));
+            variation = 0.68 * broad + 0.52 * patch;
+        }
+        float micro = 0.0;
+        float3 grainSlope = 0.0;
+        bool relief = d.detail.z > 0.0 && coverage > 0.0;
+        [branch] if (relief)
+            micro = detailNoise(surfacePosition * detailScale + 0.19, grainSlope) - 0.5;
+        else if (coverage > 0.0 && (d.detail.y != 0.0 || d.detail.w != 0.0))
+            micro = valueNoise(surfacePosition * detailScale + 0.19) - 0.5;
+        base.rgb *= 1.0 + variation * macroStrength + micro * d.detail.y * coverage * 0.76;
+        rough = clamp(rough + micro * d.detail.w * coverage * 0.23, 0.07, 1.0);
+        if (relief) {
+            float3 areaX = cross(surfaceY, normal), areaY = cross(normal, surfaceX);
+            float area = dot(surfaceX, areaX);
+            if (abs(area) > 1e-10) {
+                float3 gradient = (areaX * dot(dx, grainSlope) + areaY * dot(dy, grainSlope)) / area;
+                normal = normalizeOr(normal - gradient * (0.18 * d.detail.z * coverage), normal);
+            }
+        }
+    }
+    coat *= 1.0 - 0.91 * panelWear(d, input.source, base, rough, metallic);
+    float tread = treadDecal(input, geometricNormal, d.transmission.w);
+    base.rgb *= 1.0 - tread * 0.79;
+    rough = lerp(rough, max(rough, 0.82), tread * 0.52);
+    coat *= 1.0 - tread * 0.68;
+    rough = lerp(rough, max(rough, 0.94), 0.29 * roadRelief);
+    float coatMix = max(wet * 0.70, d.coating.x * 0.62);
+    float3 coatNormal = normalizeOr(lerp(normal, geometricNormal, coatMix), normal);
+    float3 ddxNormal = ddx(normal), ddyNormal = ddy(normal);
+    // Both lobes need the footprint of a presentation pixel, also when the source is supersampled.
+    float footprintScale = upVector.w * upVector.w;
+    float slopeVariance = (dot(ddxNormal, ddxNormal) + dot(ddyNormal, ddyNormal)) * footprintScale;
+    float roughSpan = abs(ddx(rough)) + abs(ddy(rough));
+    float mipVariance = mipNormalVariation * saturate(d.coating.w * d.coating.w);
+    float roughAlpha = saturate(rough * rough + min(0.12, slopeVariance * 0.24 + mipVariance * 0.45 +
+        roughSpan * roughSpan * 0.42 * footprintScale));
+    rough = sqrt(roughAlpha);
+    float authoredCoat = max(0.08, d.coating.y);
+    float3 coatDx = ddx(coatNormal), coatDy = ddy(coatNormal);
+    float coatSlope = (dot(coatDx, coatDx) + dot(coatDy, coatDy)) * footprintScale;
+    float coatAlpha = saturate(authoredCoat * authoredCoat + min(0.10, coatSlope * 0.18 + mipVariance * 0.32));
+    float3 uvTangent = abs(d.optics.y) > 0.001 ? materialTangent(input, normal) : float3(0, 0, 0);
+    float3 delta = eyeTime.xyz - input.world;
+    float3 view = normalizeOr(delta, float3(0, 0, 1));
+    float3 baseLinear = max(base.rgb, 0);
+    float diffuse = (1.0 - metallic) * skyAmbient.a * occlusion;
+    float3 ambient = lerp(groundFog.rgb, skyAmbient.rgb, normal.y * 0.5 + 0.5);
+    if (resources.x != noImage && panorama.z > 0) {
+        Texture2D<float4> image = ResourceDescriptorHeap[resources.x];
+        float3 ambientMap = image.SampleLevel(panoramaSampler, panoramaUv(normal), max(0.0, panorama.w - 1.0)).rgb;
+        ambient = lerp(ambient, min(ambientMap, 4.0), panorama.z * 0.58);
+    }
+    float3 irradiance = ambient * diffuse * baseLinear;
+    float facing = saturate(dot(view, normal));
+    bool glass = d.modes.x == 2 && d.glass.x > 0.0;
+    float indirect = skyAmbient.a * d.mapping.w * occlusion * 0.55;
+    float3 reflected = 0;
+    float3 receiverNormal = normal;
+    float receiverRoughness = rough;
+    float3 receiverResponse = 0.0;
+    [branch] if (glass || indirect != 0.0) {
+        ReflectionRay ray = reflectionRay(reflect(-view, normal));
+        reflected = environmentReflection(ray, rough);
+        [branch] if (indirect != 0.0) {
+            float3 f0 = lerp(0.04, baseLinear, metallic);
+            float3 baseFresnel = fresnel(f0, facing);
+            float3 coatedReflection = reflected * baseFresnel;
+            if (CaptureReflection && !Cutout && d.glass.w <= 0.0)
+                receiverResponse = baseFresnel * (1.0 - smoothstep(0.38, 0.64, rough));
+            [branch] if (coat > 0.001) {
+                float coatF = 0.04 + 0.96 * pow(1.0 - facing, 5.0);
+                float coatRoughness = max(sqrt(coatAlpha), rough * 0.35);
+                ReflectionRay coatRay = reflectionRay(reflect(-view, coatNormal));
+                float coatWeight = coat * coatF;
+                coatedReflection = coatedReflection * (1.0 - coatWeight) +
+                    environmentReflection(coatRay, coatRoughness) * coatWeight;
+                if (CaptureReflection && !Cutout && d.glass.w <= 0.0) {
+                    float coatResponse = coatWeight * (1.0 - smoothstep(0.38, 0.64, coatRoughness));
+                    receiverResponse *= 1.0 - coatWeight;
+                    float share = coatResponse / max(0.001, coatResponse +
+                        dot(receiverResponse, float3(0.2126, 0.7152, 0.0722)));
+                    receiverNormal = normalizeOr(lerp(normal, coatNormal, share), normal);
+                    receiverRoughness = lerp(rough, coatRoughness, share);
+                    receiverResponse += coatResponse;
+                }
+            }
+            irradiance += coatedReflection * indirect;
+        }
+    }
+    [branch] if (sunColorIntensity.a != 0.0 && (dot(normal, sunDirection.xyz) > -d.mapping.z * 0.6 || d.optics.z > 0.0)) {
+        float shadowFactor = (d.modes.w & 2) != 0 ?
+            min(sunVisibility(input.world, geometricNormal), sunContactVisibility(input.world, geometricNormal)) : 1.0;
+        float sunVariance = min(0.2, 0.46 * sunDirection.w);
+        float3 sunResponse = surfaceReflectance(normal, coatNormal, uvTangent, d.optics.y, view,
+            sunDirection.xyz, sunDirection.xyz, baseLinear, metallic, saturate(roughAlpha + sunVariance),
+            coat, saturate(coatAlpha + sunVariance), d.mapping.z);
+        sunResponse += thinScatter(d, dot(normal, sunDirection.xyz), baseLinear);
+        irradiance += sunResponse * sunColorIntensity.rgb * sunColorIntensity.a * shadowFactor;
+    }
+    uint2 range = 0;
+    if (lightGrid.w != 0) {
+        uint2 tile = min(uint2(input.position.xy) / lightGrid.z, lightGrid.xy - 1);
+        range = tileRanges[tile.y * lightGrid.x + tile.x];
+    }
+    [loop] for (uint i = 0; i < range.y; ++i) {
+        uint lightIndex = tileLights[range.x + i];
+        LightParameters light = sceneLights[lightIndex];
+        float3 offset = light.positionRadius.xyz - input.world;
+        float squared = dot(offset, offset);
+        float radius = light.positionRadius.w;
+        if (squared >= radius * radius) continue;
+        float distanceMetres = sqrt(max(1e-5, squared));
+        float3 towards = offset / distanceMetres;
+        float weight = saturate(1.0 - squared / (radius * radius));
+        weight *= weight;
+        if (light.shape.y > 0.5)
+            weight *= smoothstep(light.directionCone.w, light.shape.x, dot(-towards, light.directionCone.xyz));
+        float sourceSquared = light.shape.w * light.shape.w +
+            (dot(light.emitter.xyz, light.emitter.xyz) + dot(light.emitterCross.xyz, light.emitterCross.xyz)) / 3.0;
+        weight *= light.shape.z > 0.5 ? 1.0 / max(0.08, squared + sourceSquared) : 0.11;
+        if (weight <= 0.00001) continue;
+        if ((d.modes.w & 2) != 0)
+            weight *= localContactVisibility(input.world, geometricNormal, towards, distanceMetres, light.emitter.w);
+        // The highlight follows the emitter shape. Its remaining radius rounds the edge of the source.
+        float3 highlight = towards;
+        float emitterDistance = distanceMetres;
+        [branch] if (dot(light.emitter.xyz, light.emitter.xyz) >= 1e-6) {
+            float3 mirror = reflect(-view, normal);
+            float3 emitter = lightEmitterVector(light, offset, mirror);
+            float3 towardMirror = mirror * max(0.0, dot(emitter, mirror)) - emitter;
+            float3 rounded = emitter + towardMirror * min(1.0, light.shape.w / max(length(towardMirror), 0.001));
+            highlight = normalizeOr(rounded, towards);
+            emitterDistance = length(emitter);
+        }
+        float sourceAngle = light.shape.w / (emitterDistance + light.shape.w);
+        float sourceVariance = min(0.28, 0.46 * sourceAngle);
+        float3 response = surfaceReflectance(normal, coatNormal, uvTangent, d.optics.y, view, towards, highlight,
+            baseLinear, metallic, saturate(roughAlpha + sourceVariance), coat,
+            saturate(coatAlpha + sourceVariance), d.mapping.z);
+        response += thinScatter(d, dot(normal, towards), baseLinear);
+        irradiance += response * light.colorIntensity.rgb * light.colorIntensity.a * weight;
+    }
+    float3 emitted = d.emission.rgb;
+    if (d.images.w != noImage) {
+        Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(d.images.w)];
+        emitted *= sampleMap(image, input, d, geometricNormal, uv).rgb;
+    }
+    irradiance = (irradiance + emitted) * roomGlow;
+    float finalAlpha = 1.0;
+    if (d.modes.x >= 2) {
+        finalAlpha = saturate(base.a);
+        float grazing = 1.0 - saturate(abs(dot(geometricNormal, view)));
+        if (glass) {
+            float dielectric = pow((1.0 - d.glass.x) / (1.0 + d.glass.x), 2.0);
+            float normalReflectance = max(dielectric, d.glass.y);
+            float reflection = normalReflectance + (1.0 - normalReflectance) * pow(grazing, 5.0);
+            float absorbed = (1.0 - reflection) * finalAlpha;
+            finalAlpha = reflection + absorbed;
+            // Return straight alpha for the color pipeline and keep reflected
+            // light from being attenuated a second time by the pane coverage.
+            irradiance = (reflected * reflection + irradiance * absorbed) / max(finalAlpha, 0.00001);
+        } else
+            finalAlpha = lerp(finalAlpha, 1.0, pow(grazing, 2.8) * d.glass.z);
+    }
+    reflectionSurface = CaptureReflection ? packReflectionSurface(receiverNormal, receiverRoughness,
+        receiverResponse * (indirect * roomGlow)) : uint2(0, 0);
+    return float4(applyFog(max(irradiance, 0), input.world, length(delta)), finalAlpha);
+}
+
+[earlydepthstencil]
+float4 scenePs(SceneVertex input, bool frontFace : SV_IsFrontFace) : SV_Target {
+    uint2 unused;
+    return shadeScene<false, false>(input, frontFace, unused);
+}
+
+float4 sceneMaskPs(SceneVertex input, bool frontFace : SV_IsFrontFace) : SV_Target {
+    uint2 unused;
+    return shadeScene<true, false>(input, frontFace, unused);
+}
+
+struct ReflectiveSceneOutput {
+    float4 color : SV_Target0;
+    uint2 surface : SV_Target1;
+};
+
+[earlydepthstencil]
+ReflectiveSceneOutput reflectionSurfacePs(SceneVertex input, bool frontFace : SV_IsFrontFace) {
+    ReflectiveSceneOutput result;
+    result.color = shadeScene<false, true>(input, frontFace, result.surface);
+    return result;
+}
+
+ReflectiveSceneOutput reflectionSurfaceMaskPs(SceneVertex input, bool frontFace : SV_IsFrontFace) {
+    ReflectiveSceneOutput result;
+    result.color = shadeScene<true, true>(input, frontFace, result.surface);
+    return result;
+}
+

@@ -1,0 +1,464 @@
+#include "../internal.hpp"
+#include <cstring>
+#include <utility>
+
+namespace rf::gfx {
+
+using namespace vl;
+
+Mat4 Renderer::Impl::model(const Transform &t) const {
+    if (t.yaw == 0 && t.pitch == 0 && t.roll == 0) return compose(t.position, Quat{}, t.scale);
+    auto axis = [](V3 v, float a) {
+        return Quat{v.x * std::sin(a * .5f), v.y * std::sin(a * .5f), v.z * std::sin(a * .5f),
+                    std::cos(a * .5f)};
+    };
+    auto mul = [](Quat a, Quat b) {
+        return Quat{
+            a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+    };
+    return compose(t.position,
+                   mul(axis({0, 0, 1}, t.roll), mul(axis({1, 0, 0}, t.pitch), axis({0, 1, 0}, t.yaw))),
+                   t.scale);
+}
+unsigned Renderer::Impl::lodLevel(const GpuMesh &m, const GpuInstance &instance) const {
+    if (m.lods.empty())
+        return 0;
+    const float focal = height / (2 * std::tan(camera.fovDegrees * pi / 360));
+    const auto center = transformPoint(instance.model, m.center);
+    float scale = 0;
+    for (int c = 0; c < 3; c++)
+        scale = std::max(scale, length(V3{instance.model.m[c * 4], instance.model.m[c * 4 + 1], instance.model.m[c * 4 + 2]}));
+    const float distanceToSurface = std::max(camera.nearPlane, distance(center, camera.position) - m.radius * scale);
+    unsigned selected = 0;
+    for (size_t i = 0; i < m.lods.size(); i++)
+        if (m.lods[i].lodError * scale * focal / distanceToSurface <= m.lodPixelError)
+            selected = unsigned(i + 1);
+    return selected;
+}
+void Renderer::Impl::mesh(const GpuMesh &m, std::span<const GpuInstance> batch, bool patches) {
+    if (batch.empty())
+        return;
+    if(!patches&&!m.lods.empty()){
+        std::array<std::vector<GpuInstance>,4> groups;
+        for(auto &instance:batch){
+            const unsigned selected=lodLevel(m,instance);
+            groups[selected].push_back(instance);
+            if(countDraws&&selected){stats.lodInstances++;stats.lodTrianglesSaved+=(m.count-m.lods[selected-1].count)/3;}
+        }
+        drawInstances(m, groups[0], false);
+        for (size_t i = 0; i < m.lods.size(); ++i)
+            drawInstances(m.lods[i], groups[i + 1], false);
+        return;
+    }
+    drawInstances(m, batch, patches);
+}
+void Renderer::Impl::uploadPreparedInstances() {
+    preparedInstances.clear();
+    if (!caps.instanceStreaming || prepared.size()<64 || gpuDrivenActive()) return;
+    preparedInstanceSlots.resize(prepared.size());
+    preparedInstances.reserve(prepared.size());
+    for (size_t i=0;i<prepared.size();++i) if (prepared[i].source) {
+        preparedInstanceSlots[i]=unsigned(preparedInstances.size());
+        preparedInstances.push_back(prepared[i].instance);
+    }
+    if (preparedInstances.empty()) return;
+    instanceCapacity=std::max({std::size_t{8192},instanceCapacity,preparedInstances.size()*2+4096});
+    gl.BindBuffer(GL_ARRAY_BUFFER,instanceBuffer);
+    gl.BufferData(GL_ARRAY_BUFFER,instanceCapacity*sizeof(GpuInstance),nullptr,GL_STREAM_DRAW);
+    const auto bytes=preparedInstances.size()*sizeof(GpuInstance);
+    gl.BufferSubData(GL_ARRAY_BUFFER,0,bytes,preparedInstances.data());
+    instanceOffset=preparedInstances.size();
+    preparedInstanceSerial=++instanceSerial;
+    ++stats.instanceBufferAllocations;
+    ++stats.instanceUploads;
+    stats.instanceUploadBytes+=bytes;
+}
+void Renderer::Impl::drawInstances(const GpuMesh &m, std::span<const GpuInstance> batch, bool patches,
+                                   std::optional<unsigned> preloaded) {
+    if (batch.empty())
+        return;
+    constexpr GLenum unsignedInt = 0x1405, patchMode = 0x000E, patchVertices = 0x8E72;
+    const GLenum mode = patches ? patchMode : GL_TRIANGLES;
+    if (patches)
+        gl.PatchParameteri(patchVertices, 4);
+    gl.BindVertexArray(m.vao);
+    gl.BindBuffer(GL_ARRAY_BUFFER, instanceBuffer);
+    if (caps.instanceStreaming) {
+        if (!preloaded) {
+            // Each draw owns a distinct slice until storage is orphaned at wrap or next frame.
+            if (batch.size() > instanceCapacity - instanceOffset) {
+                instanceCapacity = std::max({std::size_t{8192}, instanceCapacity, batch.size()});
+                gl.BufferData(GL_ARRAY_BUFFER, instanceCapacity * sizeof(GpuInstance), nullptr, GL_STREAM_DRAW);
+                instanceOffset = 0;
+                ++instanceSerial;
+                ++stats.instanceBufferAllocations;
+            }
+            constexpr GLenum write = 0x0002, unsynchronized = 0x0020;
+            const auto offset = instanceOffset * sizeof(GpuInstance);
+            if (auto *mapped = gl.MapBufferRange(GL_ARRAY_BUFFER, offset, batch.size_bytes(), write | unsynchronized)) {
+                std::memcpy(mapped, batch.data(), batch.size_bytes());
+                if (!gl.UnmapBuffer(GL_ARRAY_BUFFER))
+                    throw std::runtime_error("Instance upload storage became invalid");
+            } else {
+                gl.BufferSubData(GL_ARRAY_BUFFER, offset, batch.size_bytes(), batch.data());
+            }
+            preloaded=static_cast<GLuint>(instanceOffset);
+            instanceOffset+=batch.size();
+            ++stats.instanceUploads;
+            stats.instanceUploadBytes+=batch.size_bytes();
+        }
+        const auto base=*preloaded;
+        if (m.ibo)
+            gl.DrawElementsInstancedBaseInstance(mode, m.count, unsignedInt, nullptr, batch.size(), base);
+        else
+            gl.DrawArraysInstancedBaseInstance(mode, 0, m.count, batch.size(), base);
+    } else {
+        gl.BufferData(GL_ARRAY_BUFFER, batch.size_bytes(), batch.data(), GL_STREAM_DRAW);
+        ++stats.instanceBufferAllocations;
+        ++stats.instanceUploads;
+        stats.instanceUploadBytes+=batch.size_bytes();
+        if (m.ibo)
+            gl.DrawElementsInstanced(mode, m.count, unsignedInt, nullptr, batch.size());
+        else
+            gl.DrawArraysInstanced(mode, 0, m.count, batch.size());
+    }
+    if (countDraws) {
+        ++stats.drawCalls;
+        stats.triangles += patches
+            ? m.count / 4 * stats.terrainSubdivisions * stats.terrainSubdivisions * 2
+            : m.count / 3 * batch.size();
+    }
+}
+void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
+    // Keep constructed storage across frames instead of initializing every instance twice.
+    opaqueOrder.clear();
+    cameraOpaqueOrder.clear();
+    transparentOrder.clear();
+    const auto started = std::chrono::steady_clock::now();
+    prepared.resize(commands.size());
+    const CullingFrustum cameraFrustum(vp);
+    const float rangeSquared=settings().viewDistance*settings().viewDistance;
+    const bool shadowSun=shadowFbo && environment.sunIntensity>0.f;
+    const bool shadowLocal=shadowFbo && std::any_of(lights.begin(),lights.end(),[](const Light& light) {
+        return light.castShadow && light.shadowStrength>0.f && light.intensity>0.f;
+    });
+    const auto probePositions=probeCapturePositions();
+    const auto mirrorFrustum=mirror && !mirror->reuse?
+        std::optional<CullingFrustum>(std::in_place,mirror->viewProjection):std::nullopt;
+    const auto reflectionCandidate=[&](const Draw& draw,const DrawBounds& bounds) {
+        if (!draw.captureInReflections || draw.material.planarReflection) return false;
+        if (mirrorFrustum && bounds.distanceSquared(mirror->camera.position)<=rangeSquared &&
+            mirrorFrustum->intersects(bounds)) return true;
+        return draw.captureInProbes && std::any_of(probePositions.begin(),probePositions.end(),[&](const auto& position) {
+            return position && bounds.distanceSquared(*position)<=rangeSquared;
+        });
+    };
+    auto bits = [](float f) {
+        unsigned u;
+        std::memcpy(&u, &f, 4);
+        return u;
+    };
+    auto key = [&](const Draw &c) {
+        auto &a = c.material;
+        return BatchKey{a.virtualTexture.value!=0,
+                        a.virtualTexture.value,
+                        a.albedoTexture.value,
+                        a.normalTexture.value,
+                        a.ormTexture.value,
+                        a.emissiveTexture.value,
+                        bits(a.roughness),
+                        bits(a.metallic),
+                        bits(a.emissive.r),
+                        bits(a.emissive.g),
+                        bits(a.emissive.b),
+                        unsigned(a.receiveShadow),
+                        unsigned(a.alphaMode),
+                        bits(a.alphaCutoff),
+                        bits(a.normalScale),
+                        unsigned(a.doubleSided),
+                        unsigned(a.temporalReactive),
+                        unsigned(a.projection),
+                        bits(a.textureScale),
+                        bits(a.macroVariation),
+                        bits(a.clearcoat),
+                        bits(a.clearcoatRoughness),
+                        bits(a.windStrength),unsigned(a.windWeightFromAlpha),
+                        bits(a.occlusionStrength),unsigned(a.surface),a.surfaceSeed,unsigned(a.surfaceWorld),bits(a.wetness),bits(a.dust),bits(a.sheen),bits(a.anisotropy),unsigned(a.surfaceUV),
+                        bits(a.detail.cellsPerMetre),bits(a.detail.color),bits(a.detail.relief),bits(a.detail.roughness),
+                        bits(a.wetnessVariation),bits(a.grazingOpacity),bits(a.glassIOR),bits(a.glassReflectance),bits(a.glassThickness),
+                        unsigned(a.waterMotion),bits(a.waveStrength),bits(a.indirectSpecular),bits(a.diffuseWrap),
+                        bits(a.subsurface),bits(a.subsurfaceRadius),bits(a.subsurfaceColor.r),bits(a.subsurfaceColor.g),bits(a.subsurfaceColor.b),
+                        bits(a.interiorDepthMetres),unsigned(a.planarReflection),bits(a.depthBias),
+                        unsigned(a.probeReflectionsOnly),bits(a.parallaxDepthMetres),bits(a.thinTransmission),
+                        unsigned(a.receivesTireDecals),c.mesh.value};
+    };
+    const auto &meshLookup = std::as_const(meshes);
+    const auto &motionLookup = std::as_const(previousModels);
+    auto prepare = [&](size_t lo, size_t hi) {
+      for (size_t index = lo; index < hi; ++index) {
+        const auto &c = commands[index];
+        prepared[index].source = nullptr;
+        auto mesh = meshLookup.find(c.mesh.value);
+        if (mesh == meshLookup.end())
+            continue;
+        Mat4 x = c.modelMatrix ? *c.modelMatrix : model(c.transform);
+        const auto &geometry=mesh->second;
+        const auto extent=geometry.halfExtent;
+        const unsigned mark=c.surfaceDamage.marks.value;
+        const DamageRange damage=mark?surfaceDamageRanges[mark-1]:DamageRange{};
+        // The vertex shader applies wind in world X/Z, after the affine model transform.
+        const float windWeight=c.material.windWeightFromAlpha?1.f:geometry.maxAbsV;
+        const float sway=std::abs(c.material.windStrength)*windWeight*windWeight;
+        const auto support=[&](int row) {
+            return std::abs(x.m[row])*(extent.x+damage.padding)+std::abs(x.m[row+4])*(extent.y+damage.padding)+
+                   std::abs(x.m[row+8])*(extent.z+damage.padding)+c.tireContact.compression+.003f;
+        };
+        const float waves=c.material.waveStrength*(c.material.waterMotion==WaterMotion::Swell?.127f:
+            c.material.waterMotion==WaterMotion::Ripple?.0037f:0.f);
+        const DrawBounds bounds{transformPoint(x,geometry.center),{support(0)+sway,support(1)+waves,support(2)+sway}};
+        const float distanceSquared=bounds.distanceSquared(camera.position);
+        const bool inCamera=c.drawInCamera && distanceSquared<=rangeSquared && cameraFrustum.intersects(bounds);
+        if (!inCamera) {
+            const bool solid=c.material.alphaMode==AlphaMode::Opaque || c.material.alphaMode==AlphaMode::Mask;
+            const bool shadow=distanceSquared<=rangeSquared && c.material.castShadow &&
+                ((shadowSun && !c.shadowLightId) || (shadowLocal && c.material.castLocalShadow));
+            if (!solid || (!shadow && !reflectionCandidate(c,bounds))) continue;
+        }
+        const auto old=compactScene || !c.objectId || c.staticTransform?motionLookup.end():motionLookup.find(c.objectId);
+        const bool hasHistory=historyValid && old!=motionLookup.end();
+        GpuInstance instance{x,hasHistory?old->second.model:x,c.material.albedo,c.tireContact,
+                             hasHistory?old->second.tireCompression:c.tireContact.compression};
+        if (mark) {
+            // Negative values mark a buffer range. Positive values are tire radii.
+            instance.normal[3]=-float(damage.first+1u);
+            instance.normal[7]=c.surfaceDamage.brittle?1.f:0.f;
+            instance.normal[11]=0.f;
+        }
+        prepared[index] =
+            {&c, &mesh->second,
+             instance,
+             key(c),bounds,distanceSquared,dot(bounds.center-camera.position,camera.direction),damage.stamp,inCamera};
+      }
+    };
+    stats.preparationWorkers = jobs.parallelFor(commands.size(), 2048, prepare);
+    for (size_t index = 0; index < prepared.size(); ++index) {
+        if (!prepared[index].source) continue;
+        const auto &c = *prepared[index].source;
+        const bool blend = c.material.alphaMode == AlphaMode::Blend || c.material.alphaMode == AlphaMode::Additive;
+        (blend ? transparentOrder : opaqueOrder).push_back(index);
+    }
+    std::stable_sort(opaqueOrder.begin(),opaqueOrder.end(),[&](size_t a,size_t b) {
+        const auto& left=prepared[a].key;
+        const auto& right=prepared[b].key;
+        const int compare=std::memcmp(left.data(),right.data(),(left.size()-1u)*sizeof(left[0]));
+        return compare?compare<0:left.back()<right.back();
+    });
+    std::stable_sort(transparentOrder.begin(), transparentOrder.end(), [&](size_t a, size_t b) {
+        return prepared[a].sortDepth > prepared[b].sortDepth;
+    });
+    for (auto index:opaqueOrder) if (prepared[index].cameraVisible) cameraOpaqueOrder.push_back(index);
+    stats.sceneDraws=unsigned(cameraOpaqueOrder.size()+transparentOrder.size());
+    stats.culledDraws=unsigned(commands.size())-stats.sceneDraws;
+    if (gpuDrivenActive())
+        prepareGpuDriven();
+    else {
+        gpuBatches.clear();
+        meshletBatches.clear();
+        cpuOpaqueOrder.clear();
+        cameraCpuOpaqueOrder.clear();
+    }
+    stats.preparationMilliseconds = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - started).count();
+}
+void Renderer::Impl::setDepthBias(float bias) {
+    if (bias>0.f) {
+        gl.Enable(0x8037); // GL_POLYGON_OFFSET_FILL
+        gl.PolygonOffset(0.f,-bias);
+    } else gl.Disable(0x8037);
+}
+void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, bool transparent,
+                                  bool depthOnly,std::span<const std::size_t> subset) {
+    common(p, matrix);
+    if (transparent) {
+        integer(p,"deferIndirect",0);
+        integer(p,"hybridReflection",0);
+        integer(p,"restir",0);
+        integer(p,"rtShadows",0);
+        if (p!=reactiveProgram) bindLayerFog(p);
+    }
+    const bool cameraPass=!shadow && !probeCapture;
+    const CullingFrustum passFrustum(matrix);
+    const PreparedDraw *first = nullptr;
+    const PreparedDraw *boundMaterial = nullptr;
+    instanceScratch.clear();
+    // After the depth prepass, opaque surfaces only shade the visible fragment; masked ones still resolve alpha.
+    const bool lateDepth = depthPrepassed && p == sceneProgram && !transparent;
+    const bool useVirtual=!vt.sources.empty() && !transparent && !shadow && !depthOnly &&
+        !customMaterialShader && p==sceneProgram && textureEdgeLimit(settings().textureQuality)>64;
+    unsigned active=p;
+    // Alternate programs for virtual and bindless materials initialise their shared uniforms once per pass.
+    std::array<bool, 2> alternateReady{};
+    // Eligible opaque batches are culled and compacted by a compute shader; the rest keep the CPU path.
+    const bool gpuPass = !transparent && gpuDrivenActive() && (!gpuBatches.empty() || !meshletBatches.empty());
+    const auto planes=gpuPass?frustumPlanes(matrix):FrustumPlanes{};
+    const bool bindlessPass = p == sceneProgram && bindlessActive() && !shadow && !depthOnly;
+    const bool refractionPass = transparent && p == surfaceProgram() && refractionActive();
+    float depthBias=0.f;
+    const auto sameDepthState=[](const Material& a,const Material& b) {
+        return a.alphaMode==AlphaMode::Opaque && b.alphaMode==AlphaMode::Opaque &&
+            a.windStrength==b.windStrength && a.windWeightFromAlpha==b.windWeightFromAlpha &&
+            a.waterMotion==b.waterMotion && a.waveStrength==b.waveStrength &&
+            a.depthBias==b.depthBias;
+    };
+    auto flush = [&](int command = -1, const MeshletBatch *meshlet = nullptr) {
+        if (!first)
+            return;
+        if (refractionPass && refractsGlass(first->source->material)) {
+            // Each glass batch sees the scene as drawn so far, including panes behind it.
+            snapshotRefraction();
+            gl.UseProgram(active);
+            boundMaterial=nullptr;
+            if (countDraws)
+                ++stats.refractedGlassBatches;
+        }
+        if (lateDepth) {
+            bool opaque = first->source->material.alphaMode == AlphaMode::Opaque;
+            gl.DepthFunc(opaque ? 0x0202 : 0x0201);
+            gl.DepthMask(!opaque);
+        }
+        const auto& surface=first->source->material;
+        if (!shadow && surface.depthBias!=depthBias) {
+            depthBias=surface.depthBias;
+            setDepthBias(depthBias);
+        }
+        unsigned shader=useVirtual && surface.virtualTexture.value?unsigned(virtualSceneProgram):p;
+        if (shader==p && bindlessPass && bindlessEligible(surface)) {
+            shader=bindlessSceneProgram;
+            if (countDraws) ++stats.bindlessBatches;
+        }
+        if (shader!=active) {
+            active=shader;
+            boundMaterial=nullptr;
+            const int slot=shader==virtualSceneProgram?0:shader==bindlessSceneProgram?1:-1;
+            if (slot>=0 && !alternateReady[slot]) {
+                common(shader,matrix);
+                alternateReady[slot]=true;
+            } else gl.UseProgram(shader);
+        }
+        if (!boundMaterial || (!std::equal(first->key.begin(),first->key.end()-1,boundMaterial->key.begin()) &&
+            !((depthOnly || shadow) && sameDepthState(surface,boundMaterial->source->material)))) {
+            material(shader,surface);
+            boundMaterial=first;
+        }
+        if (transparent && p == surfaceProgram())
+            gl.BlendFunc(GL_SRC_ALPHA, first->source->material.alphaMode == AlphaMode::Additive
+                                           ? GL_ONE
+                                           : GL_ONE_MINUS_SRC_ALPHA);
+        if (meshlet) {
+            drawMeshlets(*meshlet, planes, shadow, active);
+            return;
+        }
+        if (command >= 0) {
+            gl.BindVertexArray(first->mesh->vao);
+            gl.DrawElementsIndirect(GL_TRIANGLES, 0x1405,
+                                    reinterpret_cast<const void *>(std::uintptr_t(command) * 5 * sizeof(unsigned)));
+            if (countDraws)
+                ++stats.drawCalls;
+            ++stats.indirectDraws;
+            return;
+        }
+        if (instanceScratch.size()==1 && first->mesh->lods.empty() && !preparedInstances.empty() &&
+            preparedInstanceSerial==instanceSerial)
+            drawInstances(*first->mesh,instanceScratch,false,preparedInstanceSlots[std::size_t(first-prepared.data())]);
+        else
+            mesh(*first->mesh,instanceScratch);
+        instanceScratch.clear();
+    };
+    const auto& opaque=gpuPass?(cameraPass?cameraCpuOpaqueOrder:cpuOpaqueOrder):
+        (cameraPass?cameraOpaqueOrder:opaqueOrder);
+    const auto order=subset.empty()?std::span<const std::size_t>(transparent?transparentOrder:opaque):subset;
+    const float rangeSquared=settings().viewDistance*settings().viewDistance;
+    for (auto index : order) {
+        const auto &draw = prepared[index];
+        if (probeCapture && (!draw.source->captureInReflections || draw.source->material.planarReflection ||
+            (!planarCapture && !draw.source->captureInProbes)))
+            continue;
+        if (shadow) {
+            const auto& caster=*draw.source;
+            if (!caster.material.castShadow ||
+                (localShadowDrawLight && !caster.material.castLocalShadow) ||
+                (caster.shadowLightId && caster.shadowLightId!=localShadowDrawLight))
+                continue;
+        }
+        if (depthOnly && draw.source->material.alphaMode != AlphaMode::Opaque)
+            continue;
+        if (!cameraPass && ((probeCapture?draw.bounds.distanceSquared(camera.position):draw.distanceSquared)>rangeSquared ||
+            !passFrustum.intersects(draw.bounds)))
+            continue;
+        if (p==oitSceneProgram)
+            ++stats.orderIndependentDraws;
+        // Opaque depth draws can merge when their geometry and displacement match.
+        bool same=false;
+        if (first && first->mesh==draw.mesh) {
+            const auto& a=first->source->material;
+            const auto& b=draw.source->material;
+            same=(first->key==draw.key && !(refractionPass && refractsGlass(a))) ||
+                ((depthOnly || shadow) && sameDepthState(a,b));
+        }
+        if (first && !same) {
+            flush();
+            first = nullptr;
+        }
+        if (!first)
+            first = &draw;
+        instanceScratch.push_back(draw.instance);
+    }
+    flush();
+    if (gpuPass) {
+        const auto eligible=[&](unsigned flags,bool cameraVisible,const DrawBounds& bounds) {
+            if (depthOnly && !(flags&8u)) return false;
+            if (cameraPass) return cameraVisible;
+            if (probeCapture && (!(flags&4u) || (!planarCapture && !(flags&128u)))) return false;
+            if (shadow && (!(flags&1u) || (localShadowDrawLight && !(flags&2u)))) return false;
+            // Unions can round inwards by a few ulps. Leave a small margin around each group;
+            // the GPU still applies the exact per-instance and per-cluster bounds.
+            constexpr V3 margin{.004f,.004f,.004f};
+            const DrawBounds padded{bounds.center,bounds.halfExtent+margin};
+            return padded.distanceSquared(camera.position)<=rangeSquared && passFrustum.intersects(padded);
+        };
+        indirectPassOrder.clear();
+        meshletPassOrder.clear();
+        for (size_t b=0;b<gpuBatches.size();++b) {
+            const auto& batch=gpuBatches[b];
+            if (eligible(batch.flags,batch.cameraVisible,batch.bounds)) indirectPassOrder.push_back(b);
+        }
+        for (size_t b=0;b<meshletBatches.size();++b) {
+            const auto& batch=meshletBatches[b];
+            if (eligible(batch.flags,batch.cameraVisible,batch.bounds) &&
+                (!shadow || !batch.shadowLight || batch.shadowLight==localShadowDrawLight))
+                meshletPassOrder.push_back(b);
+        }
+        if (!indirectPassOrder.empty() || !meshletPassOrder.empty()) {
+            // CPU fallback draws can orphan the shared buffer. Reserve its GPU slice afterwards.
+            cullOnGpu(planes,shadow,depthOnly,active,!indirectPassOrder.empty());
+            for (const auto b:indirectPassOrder) {
+                first=gpuBatches[b].sample;
+                flush(int(b));
+            }
+            for (const auto b:meshletPassOrder) {
+                const auto& batch=meshletBatches[b];
+                first=batch.sample;
+                flush(-1,&batch);
+            }
+        }
+        first = nullptr;
+    }
+    if (depthBias>0.f) setDepthBias(0.f);
+    if (lateDepth) {
+        gl.DepthFunc(0x0201);
+        gl.DepthMask(1);
+    }
+}
+
+} // namespace rf::gfx
