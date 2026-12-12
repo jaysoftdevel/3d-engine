@@ -20,7 +20,7 @@ enum class Upscaler { Off, Spatial, Temporal };
 enum class Denoiser { Basic, ATrous };
 
 inline constexpr float minimumViewDistance=32.f;
-inline constexpr float maximumViewDistance=1600.f;
+inline constexpr float maximumViewDistance=3200.f;
 
 struct GraphicsSettings {
     AntiAliasing antiAliasing = AntiAliasing::FXAA;

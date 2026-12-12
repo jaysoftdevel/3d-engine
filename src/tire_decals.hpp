@@ -16,10 +16,12 @@ using TireDecalRecord = std::array<std::array<float,4>,3>;
 inline void binTireDecals(V3 eye,std::span<const TireDecal> marks,std::vector<TireDecalRecord>& out) {
     constexpr int side=32;
     constexpr float tileSize=4.f;
+    constexpr int subtiles=4;
     constexpr unsigned tileLimit=64;
     struct Tile {
         std::array<unsigned,tileLimit> indices;
         unsigned count{};
+        unsigned coverage{};
     };
     out.clear();
     if (marks.empty() || !std::isfinite(eye.x) || !std::isfinite(eye.z) ||
@@ -30,6 +32,10 @@ inline void binTireDecals(V3 eye,std::span<const TireDecal> marks,std::vector<Ti
     const float right=left+side*tileSize,bottom=top+side*tileSize;
     const auto cell=[](float p,float start) {
         return static_cast<int>(std::clamp(std::floor((p-start)/tileSize),0.f,static_cast<float>(side-1)));
+    };
+    const auto subtile=[](float p,float start) {
+        constexpr float cellSize=tileSize/float(subtiles);
+        return static_cast<int>(std::clamp(std::floor((p-start)/cellSize),0.f,float(subtiles-1)));
     };
     for (unsigned i=0;i<marks.size();++i) {
         const auto& m=marks[i];
@@ -45,14 +51,22 @@ inline void binTireDecals(V3 eye,std::span<const TireDecal> marks,std::vector<Ti
         if (x1<left || x0>=right || z1<top || z0>=bottom) continue;
         for (int z=cell(z0,top);z<=cell(z1,top);++z) for (int x=cell(x0,left);x<=cell(x1,left);++x) {
             auto& bin=bins[std::size_t(z*side+x)];
-            if (bin.count<tileLimit) bin.indices[bin.count++]=i;
+            if (bin.count==tileLimit) continue;
+            bin.indices[bin.count++]=i;
+            // Mark the surface cells covered by the same padded bounds as the tile.
+            // The shader can reject pixels outside the tread before reading any segments.
+            const float tileX=left+float(x)*tileSize,tileZ=top+float(z)*tileSize;
+            const int first=subtile(x0,tileX),last=subtile(x1,tileX);
+            const unsigned columns=((1u<<(last-first+1))-1u)<<first;
+            for (int row=subtile(z0,tileZ);row<=subtile(z1,tileZ);++row)
+                bin.coverage|=columns<<(subtiles*row);
         }
     }
     out.resize(1u+bins.size());
     out.front()[0]={left,top,float(side),tileSize};
     for (std::size_t n=0;n<bins.size();++n) {
         const auto& bin=bins[n];
-        out[1u+n][0]={static_cast<float>(out.size()),static_cast<float>(bin.count),0.f,0.f};
+        out[1u+n][0]={static_cast<float>(out.size()),static_cast<float>(bin.count),float(bin.coverage),0.f};
         for (unsigned i=0;i<bin.count;++i) {
             const auto& m=marks[bin.indices[i]];
             out.push_back({{{m.from.x,m.from.y,m.from.z,m.fromOpacity},

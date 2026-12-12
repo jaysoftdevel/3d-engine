@@ -196,10 +196,14 @@ float treadDecal(SceneVertex input, float3 normal, float enabled) {
         (1.0 - smoothstep(42.0, 60.0, length(position - eyeTime.xz)));
     if (fade <= 0.0) return 0.0;
     float4 grid = marks[0].centerRadius;
-    int2 cell = int2(floor((position - grid.xy) / grid.w));
+    float2 gridPosition = (position - grid.xy) / grid.w;
+    int2 cell = int2(floor(gridPosition));
     int side = int(grid.z);
     if (any(cell < 0) || any(cell >= side)) return 0.0;
     float4 tile = marks[1 + cell.y * side + cell.x].centerRadius;
+    [branch] if (tile.y <= 0.0) return 0.0;
+    uint2 subtile = uint2(frac(gridPosition) * 4.0);
+    if ((uint(tile.z) & (1u << (subtile.y * 4u + subtile.x))) == 0) return 0.0;
     float result = 0.0;
     [loop] for (uint i = 0; i < uint(tile.y); ++i) {
         Mark decal = marks[uint(tile.x) + i];

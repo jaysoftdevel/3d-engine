@@ -443,10 +443,14 @@ float treadDecal(vec3 n) {
   (1.-smoothstep(42.,60.,length(P.xz-eye.xz)));
  if(fade<=0.)return 0.;
  vec4 grid=texelFetch(panelMarks,tireDecalOffset);
- ivec2 ij=ivec2(floor((P.xz-grid.xy)/grid.w));
+ vec2 gridPosition=(P.xz-grid.xy)/grid.w;
+ ivec2 ij=ivec2(floor(gridPosition));
  int side=int(grid.z);
  if(any(lessThan(ij,ivec2(0)))||any(greaterThanEqual(ij,ivec2(side))))return 0.;
  vec4 tile=texelFetch(panelMarks,tireDecalOffset+3*(1+ij.y*side+ij.x));
+ if(tile.y<=0.)return 0.;
+ ivec2 subtile=ivec2(fract(gridPosition)*4.);
+ if((int(tile.z)&(1<<(subtile.y*4+subtile.x)))==0)return 0.;
  float result=0.;
  for(int i=0;i<int(tile.y);++i){
   int index=tireDecalOffset+3*(int(tile.x)+i);
