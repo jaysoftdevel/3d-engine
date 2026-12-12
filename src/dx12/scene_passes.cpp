@@ -24,6 +24,8 @@ void renderBatches(SceneState& state,std::span<const Batch> batches,ScenePass pa
         auto* pso=pass==ScenePass::Shadow?state.shadowPipeline(batch.pipeline):
             pass==ScenePass::Depth?state.cameraDepthPipeline(batch.pipeline):
             pass==ScenePass::MotionDepth?state.motionPipeline(batch.pipeline):
+            pass==ScenePass::OpaqueWithMotion || pass==ScenePass::ReflectiveOpaqueWithMotion?
+                state.opaqueMotionPipeline(batch.pipeline,pass==ScenePass::ReflectiveOpaqueWithMotion):
             pass==ScenePass::ReflectiveOpaque || pass==ScenePass::ReflectiveOpaqueWithDepth?
                 state.reflectionPipeline(batch.pipeline,pass==ScenePass::ReflectiveOpaqueWithDepth):
             state.pipeline(batch.pipeline,pass==ScenePass::ColorWithDepth);
@@ -47,7 +49,7 @@ void renderBatches(SceneState& state,std::span<const Batch> batches,ScenePass pa
     }
 }
 
-void bindQueue(SceneState& state,const Frame& frame,const RenderQueue& queue,Statistics* stats) {
+D3D12_GPU_VIRTUAL_ADDRESS bindQueue(SceneState& state,const Frame& frame,const RenderQueue& queue,Statistics* stats) {
     auto& gpu=state.gpu;
     const std::array<std::span<const std::byte>,8> data{std::as_bytes(std::span(&frame,1)),
         std::as_bytes(std::span(queue.instances)),std::as_bytes(std::span(queue.lights)),
@@ -87,6 +89,7 @@ void bindQueue(SceneState& state,const Frame& frame,const RenderQueue& queue,Sta
         ++stats->instanceUploads;
         stats->instanceUploadBytes=queue.instances.size()*sizeof(Instance);
     }
+    return buffer.gpu;
 }
 
 void drawFullscreenTarget(Device& gpu,const ColorTarget& target,ID3D12PipelineState* pipeline) {
@@ -143,25 +146,34 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
         fog.ensure(gpu,frame.froxelGrid[0],frame.froxelGrid[1],frame.froxelGrid[2]);
         frame.froxelGrid[3]=fog.srv.index;
     }
-    // Contact shadows sample opaque depth while shading, and temporal AA produces motion vectors
-    // with depth. Reflections, fog sprites and the lens pass can reuse depth from the opaque draw.
-    const bool depthPrepass=(frame.sceneFeatures[1]!=0 && !queue.opaque.empty()) || temporal;
+    // Contact shadows need opaque depth while shading. In other scenes, write temporal motion
+    // alongside the opaque color and reflection surface so geometry only needs one submission.
+    const bool depthPrepass=frame.sceneFeatures[1]!=0 && !queue.opaque.empty();
+    const bool fusedMotion=temporal && !depthPrepass;
     const bool depthBeforeTranslucency=reflections || (frame.froxelGrid[0]!=0 && queue.lightSpriteStart!=0);
     const bool lateDepth=!depthPrepass && !depthBeforeTranslucency && frame.postLens[2]>0.f;
     if (depthPrepass) frame.sceneFeatures[0]=targets.depthSrv.index;
-    bindQueue(state,frame,queue,stats);
+    const auto frameConstants=bindQueue(state,frame,queue,stats);
     auto* commands=gpu.commands();
     if (stats) gpu.timestamp(TimingPoint::Shadows);
-    if (frame.resources[1]!=noIndex) {
-        auto& sun=state.sun;
+    const auto renderSun=[&](SunTarget& sun,std::span<const Batch> batches) {
         constexpr auto sunRead=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         gpu.transition(sun.depth.Get(),sunRead,D3D12_RESOURCE_STATE_DEPTH_WRITE);
         const auto view=sun.view();
         commands->OMSetRenderTargets(0,nullptr,FALSE,&view);
         commands->ClearDepthStencilView(view,D3D12_CLEAR_FLAG_DEPTH,1.f,0,0,nullptr);
         viewport(commands,0,0,static_cast<int>(sun.edge),static_cast<int>(sun.edge));
-        renderBatches(state,queue.shadows,ScenePass::Shadow,stats);
+        renderBatches(state,batches,ScenePass::Shadow,stats);
         gpu.transition(sun.depth.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,sunRead);
+    };
+    if (frame.resources[1]!=noIndex) renderSun(state.sun,queue.shadows);
+    if (frame.shadowResources[0]!=noIndex) {
+        // Both depth draws share shaders, instance data and the same cutout behaviour.
+        auto distant=frame;
+        distant.sunViewProjection=frame.sunFarViewProjection;
+        bindFrameConstants(gpu,distant);
+        renderSun(state.sunFar,queue.farShadows);
+        commands->SetGraphicsRootConstantBufferView(0,frameConstants);
     }
     if (stats) gpu.timestamp(TimingPoint::Volumetrics);
     if (frame.froxelGrid[0]!=0) {
@@ -200,20 +212,30 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
         if (stats) stats->opaqueDepthPrepass=true;
     }
     const auto opaqueDepth=depthPrepass?depthRead:depth;
+    const std::array<float,4> empty{};
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE,3> views{color};
+    unsigned viewCount=1;
     if (reflections) {
         auto& surface=state.reflectionSurface;
         gpu.transition(surface.color.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
         const auto view=surface.view();
-        constexpr float empty[]={0.f,0.f,0.f,0.f};
-        commands->ClearRenderTargetView(view,empty,0,nullptr);
-        const std::array views{color,view};
-        commands->OMSetRenderTargets(static_cast<unsigned>(views.size()),views.data(),FALSE,&opaqueDepth);
-    } else commands->OMSetRenderTargets(1,&color,FALSE,&opaqueDepth);
+        commands->ClearRenderTargetView(view,empty.data(),0,nullptr);
+        views[viewCount++]=view;
+    }
+    if (fusedMotion) {
+        const auto& motion=state.temporal.motion;
+        gpu.transition(motion.color.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const auto view=motion.view();
+        commands->ClearRenderTargetView(view,empty.data(),0,nullptr);
+        views[viewCount++]=view;
+    }
+    commands->OMSetRenderTargets(viewCount,views.data(),FALSE,&opaqueDepth);
     if (frame.effects[1]<=0.f) {
         const std::array background{frame.skyAmbient[0],frame.skyAmbient[1],frame.skyAmbient[2],1.f};
         commands->ClearRenderTargetView(color,background.data(),0,nullptr);
     }
-    const auto opaquePass=reflections?(depthPrepass?ScenePass::ReflectiveOpaqueWithDepth:ScenePass::ReflectiveOpaque):
+    const auto opaquePass=fusedMotion?(reflections?ScenePass::ReflectiveOpaqueWithMotion:ScenePass::OpaqueWithMotion):
+        reflections?(depthPrepass?ScenePass::ReflectiveOpaqueWithDepth:ScenePass::ReflectiveOpaque):
         depthPrepass?ScenePass::ColorWithDepth:ScenePass::Color;
     renderBatches(state,queue.opaque,opaquePass,stats);
     if (!depthPrepass && depthBeforeTranslucency) {
@@ -223,10 +245,16 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     }
     if (depthBeforeTranslucency)
         commands->OMSetRenderTargets(1,&color,FALSE,&depthRead);
+    else if (fusedMotion) commands->OMSetRenderTargets(1,&color,FALSE,&opaqueDepth);
     if (reflections) {
         gpu.transition(state.reflectionSurface.color.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
+    if (fusedMotion) {
+        gpu.transition(state.temporal.motion.color.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+    if (stats) stats->sceneColorAttachments=viewCount;
     if (frame.effects[1]>0.f) {
         // Reversed depth leaves uncovered pixels at zero. The sky pass tests that exact value.
         commands->SetPipelineState(state.sky.Get());
@@ -251,7 +279,6 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
             stats->drawCalls+=2;
             stats->postPasses+=2;
             stats->screenReflectionPasses=2;
-            stats->sceneColorAttachments=2;
         }
     }
     if (stats) gpu.timestamp(TimingPoint::Transparency);

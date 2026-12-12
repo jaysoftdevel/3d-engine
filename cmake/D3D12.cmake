@@ -99,7 +99,8 @@ foreach(_entry sceneVs shadowVs solidShadowVs fullscreenVs particleVs motionVs)
     jsd_dxil(scene.hlsl ${_entry} vs_6_6)
 endforeach()
 foreach(_entry scenePs sceneMaskPs shadowPs cameraDepthPs skyPs bloomPrefilterPs bloomPs resolvePs particlePs motionPs motionMaskPs temporalPs
-        reflectionSurfacePs reflectionSurfaceMaskPs screenReflectionPs compositeReflectionPs)
+        reflectionSurfacePs reflectionSurfaceMaskPs screenReflectionPs compositeReflectionPs
+        temporalScenePs temporalSceneMaskPs temporalReflectionSurfacePs temporalReflectionSurfaceMaskPs)
     jsd_dxil(scene.hlsl ${_entry} ps_6_6)
 endforeach()
 jsd_dxil(scene.hlsl integrateFogCs cs_6_6)

@@ -1,27 +1,42 @@
-float sunVisibility(float3 world, float3 normal) {
-    if (resources.y == noImage) return 1.0;
-    float grazing = 1.0 - saturate(dot(normal, sunDirection.xyz));
-    float3 receiver = world + normal * (shadow.w * 0.38 * grazing);
-    float4 q = mul(sunViewProjection, float4(receiver, 1));
+float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 projection,
+                       float4 filter, uint descriptor, out float weight) {
+    weight = 0.0;
+    if (descriptor == noImage) return 1.0;
+    float3 receiver = world + normal * (filter.w * 0.38 * grazing);
+    float4 q = mul(projection, float4(receiver, 1));
     float3 clipSpace = q.xyz / max(0.001, q.w);
     float2 uv = clipSpace.xy * float2(0.5, -0.5) + 0.5;
     float edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
-    if (edge < 0.0 || clipSpace.z <= 0.0 || clipSpace.z >= 1.0) return 1.0;
-    Texture2D<float> depth = ResourceDescriptorHeap[resources.y];
-    float z = clipSpace.z - max(0.00004, shadow.z * (0.65 + grazing * 1.35));
+    if (edge < 2.0 * filter.x || clipSpace.z <= 0.0 || clipSpace.z >= 1.0) return 1.0;
+    weight = smoothstep(2.0 * filter.x, 0.065, edge) *
+        smoothstep(0.0, 0.045, min(clipSpace.z, 1.0 - clipSpace.z));
+    Texture2D<float> depth = ResourceDescriptorHeap[descriptor];
+    float z = clipSpace.z - max(0.00004, filter.z * (0.65 + grazing * 1.35));
     // The old nine overlapping bilinear samples cover four texels on each axis.
     // Pair their exact weights into four hardware comparison taps.
-    float2 texels = uv / shadow.x - 0.5;
+    float2 texels = uv / filter.x - 0.5;
     float2 part = frac(texels);
     float2 weight0 = 2.0 - part, weight1 = 1.0 + part;
     float2 base = floor(texels) + 0.5;
-    float2 uv0 = (base - 1.0 + rcp(weight0)) * shadow.x;
-    float2 uv1 = (base + 1.0 + part / weight1) * shadow.x;
+    float2 uv0 = (base - 1.0 + rcp(weight0)) * filter.x;
+    float2 uv1 = (base + 1.0 + part / weight1) * filter.x;
     float lit = depth.SampleCmpLevelZero(shadowSampler, uv0, z) * (weight0.x * weight0.y) +
         depth.SampleCmpLevelZero(shadowSampler, float2(uv1.x, uv0.y), z) * (weight1.x * weight0.y) +
         depth.SampleCmpLevelZero(shadowSampler, float2(uv0.x, uv1.y), z) * (weight0.x * weight1.y) +
         depth.SampleCmpLevelZero(shadowSampler, uv1, z) * (weight1.x * weight1.y);
-    return lerp(1.0, lit / 9.0, shadow.y * smoothstep(0.0, 0.06, edge));
+    return lerp(1.0, lit / 9.0, filter.y);
+}
+
+float sunVisibility(float3 world, float3 normal) {
+    if (resources.y == noImage && shadowResources.x == noImage) return 1.0;
+    float grazing = 1.0 - saturate(dot(normal, sunDirection.xyz));
+    float nearWeight, farWeight;
+    float nearby = sampleSunShadow(world, normal, grazing, sunViewProjection, shadow, resources.y, nearWeight);
+    // Sample both maps only where the near projection blends into the far one.
+    [branch] if (nearWeight >= 1.0) return nearby;
+    float distant = sampleSunShadow(world, normal, grazing, sunFarViewProjection, sunFarShadow,
+        shadowResources.x, farWeight);
+    return lerp(lerp(1.0, distant, farWeight), nearby, nearWeight);
 }
 
 // Short, view-space rays against this frame's immutable reversed depth.
@@ -134,18 +149,46 @@ float3 environmentReflection(ReflectionRay ray, float rough) {
     return color;
 }
 
+static const float minimumAirDensityLog = -12.0;
+static const float maximumAirDensityLog = 1.3;
+
+float relativeAirDensity(float logDensity) {
+    return exp(clamp(logDensity, minimumAirDensityLog, maximumAirDensityLog));
+}
+
+float meanAirDensity(float startLog, float endLog, float startDensity, float endDensity) {
+    float lower = min(startLog, endLog);
+    float upper = max(startLog, endLog);
+    float span = upper - lower;
+    if (span == 0.0) return startDensity;
+
+    // Integrate the exponential between the caps and the constant density outside them.
+    float below = max(0.0, min(upper, minimumAirDensityLog) - lower);
+    float above = max(0.0, upper - max(lower, maximumAirDensityLog));
+    float inside = max(0.0, span - below - above);
+    // The local trapezoid avoids subtracting two nearly equal exponentials.
+    float exponentialIntegral = inside < 0.02 ? 0.5 * (startDensity + endDensity) * inside :
+        abs(endDensity - startDensity);
+    float integral = exponentialIntegral +
+        below * exp(minimumAirDensityLog) + above * exp(maximumAirDensityLog);
+    return integral / span;
+}
+
+float heightFogTransmission(float startHeight, float endHeight, float distanceMetres) {
+    float inverseHeightScale = rcp(max(1.0, aerial.z));
+    float startLog = (aerial.y - startHeight) * inverseHeightScale;
+    float endLog = (aerial.y - endHeight) * inverseHeightScale;
+    float density = meanAirDensity(startLog, endLog, relativeAirDensity(startLog), relativeAirDensity(endLog));
+    return exp(-distanceMetres * aerial.x * density);
+}
+
 float analyticAirTransmission(float3 position, float distanceMetres) {
     [branch] if (aerial.x <= 0.0) {
         float visibility = 1.0 - 0.55 * saturate(atmosphere.y);
         float distantHaze = smoothstep(0.35, visibility, distanceMetres * aerialColor.w);
         return 1.0 - saturate(groundFog.w) * distantHaze;
     }
-    float heightScale = max(1.0, aerial.z);
-    float eyeHeight = clamp((eyeTime.y - aerial.y) / heightScale, -1.3, 6.0);
-    float heightDelta = clamp((position.y - eyeTime.y) / heightScale, -5.0, 5.0);
-    float meanDensity = abs(heightDelta) < 0.001 ? 1.0 - heightDelta * 0.5 :
-        (1.0 - exp(-heightDelta)) / heightDelta;
-    return exp(-distanceMetres * aerial.x * exp(-eyeHeight) * meanDensity);
+    return heightFogTransmission(eyeTime.y, position.y, distanceMetres);
 }
 
 float3 aerialFogColor() {
@@ -159,7 +202,7 @@ float3 aerialFogColor() {
 
 float4 sampleIntegratedFog(float3 position, float distanceMetres) {
     float4 clipPosition = mul(viewProjection, float4(position, 1));
-    float2 uv = clipPosition.xy * float2(0.5, -0.5) / max(0.0001, clipPosition.w) + 0.5;
+    float2 uv = clipPosition.xy * float2(0.5, -0.5) / max(0.0001, clipPosition.w) + 0.5 - temporalOptions.xy;
     float scaledDistance = min(distanceMetres, froxelOptions.x) / froxelOptions.y;
     float slice = saturate(log2(1.0 + scaledDistance) / log2(1.0 + froxelOptions.x / froxelOptions.y));
     float z = (slice * (froxelGrid.z - 1) + 0.5) / froxelGrid.z;
@@ -170,6 +213,8 @@ float4 sampleIntegratedFog(float3 position, float distanceMetres) {
 float beyondFroxelTransmission(float3 position, float distanceMetres) {
     if (distanceMetres <= froxelOptions.x) return 1.0;
     float3 end = lerp(eyeTime.xyz, position, froxelOptions.x / distanceMetres);
+    if (aerial.x > 0.0)
+        return heightFogTransmission(end.y, position.y, distanceMetres - froxelOptions.x);
     return saturate(analyticAirTransmission(position, distanceMetres) /
         max(0.0001, analyticAirTransmission(end, froxelOptions.x)));
 }

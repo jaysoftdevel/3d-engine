@@ -168,7 +168,6 @@ void Renderer::light(const Light& light) {
     i.rendered=false;
 }
 void Renderer::reflectionProbe(const ReflectionProbe&) {}
-void Renderer::setReflectionGeometry(std::span<const ReflectionBox>) {}
 void Renderer::fogVolume(const FogVolume& fog) {
     if (fog.density<=0.f || !finite(fog.position) || !finite(fog.halfExtent) ||
         !finite(fog.velocity) || !std::isfinite(fog.density+fog.noiseScale+fog.anisotropy+

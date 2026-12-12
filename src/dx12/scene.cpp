@@ -134,7 +134,8 @@ void accumulateBatch(std::vector<Batch>& batches,const Mesh* mesh,unsigned first
 
 void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,const Camera& camera,
     const GraphicsSettings& settings,const CullingFrustum* cameraFrustum,
-    const CullingFrustum* shadowFrustum,unsigned renderHeight,Statistics* stats,const TemporalState* temporalState=nullptr) {
+    const CullingFrustum* shadowFrustum,unsigned renderHeight,Statistics* stats,const TemporalState* temporalState=nullptr,
+    const CullingFrustum* farShadowFrustum=nullptr,float minFarCaster=0.f) {
     auto& queue=scratch.queue;
     queue.reset();
     bool decals=false;
@@ -159,7 +160,8 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
         const auto& material=draw.material;
         const bool cameraPass=!cameraFrustum || draw.drawInCamera;
         const bool blended=transparent(material.alphaMode);
-        const bool shadowPass=shadowFrustum && material.castShadow && draw.shadowLightId==0 && !blended;
+        const bool shadowPass=(shadowFrustum || farShadowFrustum) && material.castShadow &&
+            draw.shadowLightId==0 && !blended;
         if (!cameraPass && !shadowPass) {
             if (stats) ++stats->culledDraws;
             continue;
@@ -172,9 +174,13 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
         const float drawRange=draw.viewDistanceOverride>0.f?std::min(cameraRange,draw.viewDistanceOverride):cameraRange;
         const bool inCamera=!cameraFrustum || (cameraPass &&
             bounds.distanceSquared(camera.position)<=drawRange*drawRange && cameraFrustum->intersects(bounds));
-        const bool casts=shadowPass && shadowFrustum->intersects(bounds);
+        const bool casts=shadowPass && shadowFrustum && shadowFrustum->intersects(bounds);
+        // Keep tall, thin casters, but skip tiny trim that cannot cover a texel in the distant map.
+        const auto half=bounds.halfExtent;
+        const bool castsFar=shadowPass && farShadowFrustum &&
+            std::max({half.x,half.y,half.z})>=minFarCaster && farShadowFrustum->intersects(bounds);
         if (stats && !inCamera) ++stats->culledDraws;
-        if (!inCamera && !casts) continue;
+        if (!inCamera && !casts && !castsFar) continue;
         auto* selected=&mesh;
         const float viewDepth=dot(bounds.center-camera.position,camera.direction);
         const float nearDepth=std::max(camera.nearPlane,viewDepth-dot(bounds.halfExtent,cameraAxis));
@@ -188,7 +194,7 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
             }
         }
         candidates.push_back({&draw,selected,model,viewDepth,nearDepth,style(material,settings.wireframe),inCamera,casts,
-            blended});
+            castsFar,blended});
     }
     std::ranges::sort(candidates,[](const Candidate& a,const Candidate& b) {
         if (a.inCamera!=b.inCamera) return a.inCamera;
@@ -215,9 +221,10 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
         const auto slot=static_cast<unsigned>(queue.instances.size());
         queue.instances.push_back(packInstance(impl,candidate,damage,settings,temporalState,decals));
         const auto alpha=draw.material.alphaMode;
-        if (candidate.castsShadow) {
+        if (candidate.castsShadow || candidate.castsFarShadow) {
             const unsigned pipeline=(draw.material.doubleSided?1u:0u)+(alpha==AlphaMode::Mask?2u:0u);
-            accumulateBatch(queue.shadows,candidate.mesh,slot,pipeline,0.f);
+            if (candidate.castsShadow) accumulateBatch(queue.shadows,candidate.mesh,slot,pipeline,0.f);
+            if (candidate.castsFarShadow) accumulateBatch(queue.farShadows,candidate.mesh,slot,pipeline,0.f);
         }
         if (candidate.inCamera) {
             auto& target=candidate.blended?queue.transparent:queue.opaque;
@@ -296,6 +303,14 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
         frame.sceneFeatures[1]=static_cast<unsigned>(settings.shadows);
     if (!preview && !settings.wireframe)
         frame.reflectionOptions[0]=static_cast<unsigned>(settings.reflections);
+    if (frame.reflectionOptions[0]>=static_cast<unsigned>(Quality::Medium) && env.useReflectionGeometry) {
+        const auto& local=impl.localReflections;
+        if (const auto texture=impl.textures.find(local.image.value);texture!=impl.textures.end()) {
+            frame.localReflectionResources={texture->second.srv.index,local.columns,local.rows,0u};
+            frame.localReflectionGrid={local.originX,local.originZ,local.spacing,local.heightBase};
+            frame.localReflectionHeight[0]=local.heightRange;
+        }
+    }
     const auto& rain=camera.windshield;
     frame.windshieldOptions={preview?0.f:rain.coverage,rain.flowPhase,rain.crosswind,rain.airSpeed};
     frame.windshieldUpper=rain.upper;
@@ -377,22 +392,39 @@ void Renderer::Impl::drawScene() {
         temporal.previousViewProjection=unjittered;
         temporal.previousCamera=camera;
     }
-    const auto shadowEdge=std::array{0u,512u,1024u,2048u,3072u}[static_cast<unsigned>(settings.shadows)];
-    Mat4 sunMatrix{};
-    std::optional<CullingFrustum> sunFrustum;
+    const auto quality=static_cast<unsigned>(settings.shadows);
+    auto shadowEdge=std::array{0u,512u,1024u,2048u,3072u}[quality];
+    const float shadowRange=std::clamp(environment.shadowDistance>0.f?environment.shadowDistance:
+        settings.viewDistance*.55f,28.f,220.f);
+    const bool splitSun=settings.shadows>=Quality::High && shadowRange>=(state.sunFar.depth?88.f:96.f);
+    if (!splitSun) state.sunFar.release(gpu);
+    std::optional<CullingFrustum> sunFrustum,sunFarFrustum;
+    stats.shadowResolution=0;
+    stats.shadowCascades=0;
     if (shadowEdge && (frame.sunColorIntensity[3]>.005f) && length(environment.sunDirection)>.001f) {
+        if (splitSun) {
+            // The two depth targets together use fewer texels than the old single High/Ultra map.
+            const bool ultra=settings.shadows==Quality::Ultra;
+            const unsigned farEdge=ultra?1536u:1024u;
+            shadowEdge=ultra?2048u:1536u;
+            state.sunFar.ensure(gpu,farEdge);
+            const auto matrix=shadowMatrix(camera,environment,shadowRange,farEdge,frame.sunFarShadow);
+            sunFarFrustum.emplace(matrix);
+            frame.sunFarViewProjection=depthConversion(false)*matrix;
+            frame.shadowResources[0]=state.sunFar.srv.index;
+        }
         state.sun.ensure(gpu,shadowEdge);
-        sunMatrix=shadowMatrix(camera,environment,settings,shadowEdge,frame.shadow);
+        // A fixed near texel pitch keeps small road shadows stable as the sun changes far reach.
+        const float reach=splitSun?(settings.shadows==Quality::Ultra?64.f:48.f):shadowRange;
+        const auto sunMatrix=shadowMatrix(camera,environment,reach,shadowEdge,frame.shadow);
         sunFrustum.emplace(sunMatrix);
         frame.sunViewProjection=depthConversion(false)*sunMatrix;
         frame.resources[1]=state.sun.srv.index;
-        stats.shadowResolution=shadowEdge;
-        stats.shadowCascades=1;
     }
     const CullingFrustum cameraFrustum(cameraVisibilityMatrix(camera.position,camera.direction,camera.fovDegrees,
         float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane));
     prepare(state.scratch,*this,draws,camera,settings,&cameraFrustum,sunFrustum?&*sunFrustum:nullptr,height,&stats,
-        temporalActive?&temporal:nullptr);
+        temporalActive?&temporal:nullptr,sunFarFrustum?&*sunFarFrustum:nullptr,frame.sunFarShadow[3]*.28f);
     if (temporalActive) {
         temporal.models.clear();
         for (const auto& candidate:state.scratch.candidates)
@@ -401,10 +433,15 @@ void Renderer::Impl::drawScene() {
                 temporal.models.try_emplace(candidate.draw->objectId,candidate.model);
     }
     auto& queue=state.scratch.queue;
-    if (queue.shadows.empty()) {
-        frame.resources[1]=noIndex;
-        stats.shadowResolution=0;
-        stats.shadowCascades=0;
+    if (queue.shadows.empty()) frame.resources[1]=noIndex;
+    else {
+        ++stats.shadowCascades;
+        stats.shadowResolution=shadowEdge;
+    }
+    if (queue.farShadows.empty()) frame.shadowResources[0]=noIndex;
+    else {
+        ++stats.shadowCascades;
+        stats.shadowResolution=std::max(stats.shadowResolution,state.sunFar.edge);
     }
     tileLights(state.scratch,frame,lights,view,cameraProjection,camera.nearPlane,farPlane,state.scene,&stats);
     addSprites(state.scratch,sprites,camera,cameraFrustum,stats);

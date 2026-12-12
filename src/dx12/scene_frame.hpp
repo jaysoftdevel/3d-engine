@@ -43,8 +43,14 @@ struct Frame {
     Uint4 reflectionOptions; // ray quality, trace width, trace height, reserved
     Float4 postLens; // focus depth, circle scale in pixels, maximum blur radius, near / far
     Float4 postLensRange; // near depth and reserved values
+    Mat4 sunFarViewProjection;
+    Float4 sunFarShadow;
+    Uint4 shadowResources{noIndex,0u,0u,0u}; // far sun depth SRV
+    Uint4 localReflectionResources{noIndex,0u,0u,0u}; // atlas SRV and grid dimensions
+    Float4 localReflectionGrid; // world XZ origin, spacing and minimum probe height
+    Float4 localReflectionHeight; // encoded height range
 };
-static_assert(sizeof(Instance)==416 && sizeof(Frame)==800);
+static_assert(sizeof(Instance)==416 && sizeof(Frame)==944);
 static_assert(sizeof(SceneLight)==96);
 
 inline Float4 vector4(V3 v,float w=0.f) { return {v.x,v.y,v.z,w}; }

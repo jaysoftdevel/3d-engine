@@ -45,6 +45,7 @@ ComPtr<ID3D12RootSignature> createRoot(Device& gpu,std::uint64_t& key) {
     samplers[6].MaxAnisotropy=4;
     samplers[7].MaxAnisotropy=8;
     samplers[2].ComparisonFunc=D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    samplers[2].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
     samplers[3].AddressU=D3D12_TEXTURE_ADDRESS_MODE_WRAP;
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
     desc.Version=D3D_ROOT_SIGNATURE_VERSION_1_1;
@@ -66,7 +67,7 @@ ComPtr<ID3D12RootSignature> createRoot(Device& gpu,std::uint64_t& key) {
 
 enum class Depth { Off,Read,Write,Shadow,Sky };
 using Blend=AlphaMode;
-enum class Attachment { Color, ReflectionSurface, PreserveAlpha };
+enum class Attachment { Color, ReflectionSurface, Motion, ReflectionSurfaceMotion, PreserveAlpha };
 ComPtr<ID3D12PipelineState> makePipeline(SceneState& state,std::string_view name,D3D12_SHADER_BYTECODE vertex,
     D3D12_SHADER_BYTECODE pixel,DXGI_FORMAT format,Depth depth,Blend blend=Blend::Opaque,
     bool layout=false,bool twoSided=false,bool wireframe=false,Attachment attachment=Attachment::Color) {
@@ -115,15 +116,23 @@ ComPtr<ID3D12PipelineState> makePipeline(SceneState& state,std::string_view name
     output.DestBlendAlpha=D3D12_BLEND_ZERO;
     output.LogicOp=D3D12_LOGIC_OP_NOOP;
     output.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
-    if (attachment==Attachment::ReflectionSurface) {
-        desc.NumRenderTargets=2;
-        desc.RTVFormats[1]=reflectionSurfaceFormat;
+    if (attachment==Attachment::ReflectionSurface || attachment==Attachment::ReflectionSurfaceMotion)
+        desc.RTVFormats[desc.NumRenderTargets++]=reflectionSurfaceFormat;
+    if (attachment==Attachment::Motion || attachment==Attachment::ReflectionSurfaceMotion)
+        desc.RTVFormats[desc.NumRenderTargets++]=hdrFormat;
+    if (desc.NumRenderTargets>1) {
         desc.BlendState.IndependentBlendEnable=TRUE;
-        desc.BlendState.RenderTarget[1]=output;
+        for (unsigned index=1;index<desc.NumRenderTargets;++index)
+            desc.BlendState.RenderTarget[index]=output;
     }
     if (attachment==Attachment::PreserveAlpha)
         output.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
     return state.cache.create(name,desc,state.rootKey);
+}
+
+bool needsMotionPipelines(const GraphicsSettings& settings) {
+    return settings.renderScale<1.f && settings.upscaler==Upscaler::Temporal &&
+        settings.antiAliasing==AntiAliasing::TAA;
 }
 }
 
@@ -131,10 +140,13 @@ SceneState::SceneState(Device& device,const GraphicsSettings& settings,const Ren
     ShaderCacheStatistics& stats):gpu(device),cache(device,options,stats),root(createRoot(gpu,rootKey)) {
     const bool warmShadows=options.warmup==ShaderWarmup::All || settings.shadows!=Quality::Off;
     const bool warmReflections=options.warmup==ShaderWarmup::All || settings.reflections!=Quality::Off;
+    const bool warmOpaqueMotion=options.warmup==ShaderWarmup::All || needsMotionPipelines(settings);
     const unsigned meshCount=settings.wireframe?16u:8u;
     const unsigned planned=8u+meshCount*5u/2u+static_cast<unsigned>(particlePipelines.size())+
         (warmShadows?static_cast<unsigned>(shadowPipelines.size()):0u)+
-        (warmReflections?static_cast<unsigned>(reflectionSurfacePipelines.size()):0u);
+        (warmReflections?static_cast<unsigned>(reflectionSurfacePipelines.size()):0u)+
+        (warmOpaqueMotion?meshCount/2u:0u)+
+        (warmOpaqueMotion && warmReflections?static_cast<unsigned>(reflectiveMotionPipelines.size()):0u);
     const auto progress=[&] {
         if (options.progress) options.progress({"Preparing Direct3D 12 pipelines",stats.loaded+stats.compiled,
             stats.loaded,stats.compiled,stats.enabled,planned});
@@ -176,6 +188,10 @@ SceneState::SceneState(Device& device,const GraphicsSettings& settings,const Ren
             progress();
             pipeline(index,true);
             progress();
+            if (warmOpaqueMotion) {
+                opaqueMotionPipeline(index,false);
+                progress();
+            }
         }
     }
     if (warmShadows) for (unsigned index=0;index<shadowPipelines.size();++index) {
@@ -186,6 +202,11 @@ SceneState::SceneState(Device& device,const GraphicsSettings& settings,const Ren
         reflectionPipeline(index,index<4u);
         progress();
     }
+    if (warmOpaqueMotion && warmReflections)
+        for (unsigned index=0;index<reflectiveMotionPipelines.size();++index) {
+            opaqueMotionPipeline(index,true);
+            progress();
+        }
     for (unsigned index=0;index<particlePipelines.size();++index) {
         particlePipeline(index);
         progress();
@@ -198,6 +219,13 @@ void SceneState::prepareConfiguredPipelines(const GraphicsSettings& settings) {
         for (unsigned index=0;index<shadowPipelines.size();++index) shadowPipeline(index);
     if (settings.reflections!=Quality::Off)
         for (unsigned index=0;index<reflectionSurfacePipelines.size();++index) reflectionPipeline(index,index<4u);
+    if (needsMotionPipelines(settings)) {
+        const bool reflective=settings.reflections!=Quality::Off && !settings.wireframe;
+        for (unsigned index=0;index<4;++index) {
+            opaqueMotionPipeline(index+(settings.wireframe?8u:0u),false);
+            if (reflective) opaqueMotionPipeline(index,true);
+        }
+    }
     if (!settings.wireframe) return;
     for (unsigned index=8;index<meshPipelines.size();++index) {
         pipeline(index);
@@ -216,7 +244,8 @@ SceneState::~SceneState() {
         if (temporal.motion.color) gpu.retire(std::move(temporal.motion.color),temporal.motion.srv);
         for (auto& history:temporal.history)
             if (history.color) gpu.retire(std::move(history.color),history.srv);
-        if (sun.depth) gpu.retire(std::move(sun.depth),sun.srv);
+        sun.release(gpu);
+        sunFar.release(gpu);
         if (bloomPrefilterTarget.color) gpu.retire(std::move(bloomPrefilterTarget.color),bloomPrefilterTarget.srv);
         if (bloomTarget.color) gpu.retire(std::move(bloomTarget.color),bloomTarget.srv);
         reflectionSurface.release(gpu);
@@ -266,6 +295,21 @@ ID3D12PipelineState* SceneState::motionPipeline(unsigned index) {
         const auto pixel=(index&2u)!=0?bytecode(motionMaskPs):bytecode(motionPs);
         handle=makePipeline(*this,"camera-motion-"+std::to_string(index),bytecode(motionVs),pixel,hdrFormat,Depth::Write,
             Blend::Opaque,true,(index&1u)!=0,index>=8u);
+    }
+    return handle.Get();
+}
+
+ID3D12PipelineState* SceneState::opaqueMotionPipeline(unsigned index,bool reflective) {
+    auto& handle=reflective?reflectiveMotionPipelines[index&3u]:
+        opaqueMotionPipelines[(index&3u)+(index>=8u?4u:0u)];
+    if (!handle) {
+        const bool cutout=(index&2u)!=0;
+        const auto pixel=reflective
+            ?(cutout?bytecode(temporalReflectionSurfaceMaskPs):bytecode(temporalReflectionSurfacePs))
+            :(cutout?bytecode(temporalSceneMaskPs):bytecode(temporalScenePs));
+        handle=makePipeline(*this,(reflective?"reflective-opaque-motion-":"opaque-motion-")+std::to_string(index),
+            bytecode(motionVs),pixel,hdrFormat,Depth::Write,Blend::Opaque,true,(index&1u)!=0,index>=8u,
+            reflective?Attachment::ReflectionSurfaceMotion:Attachment::Motion);
     }
     return handle.Get();
 }

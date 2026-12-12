@@ -5,7 +5,8 @@ uint2 fogTileRange(float2 pixel) {
 }
 
 float scatterPhase(float lightViewCosine, float g) {
-    return (1.0 - g * g) / pow(max(0.015, 1.0 + g * g - 2.0 * g * lightViewCosine), 1.5);
+    float inverseRoot = rsqrt(max(0.015, 1.0 + g * g - 2.0 * g * lightViewCosine));
+    return (1.0 - g * g) * inverseRoot * inverseRoot * inverseRoot;
 }
 
 float3 fogLocalLights(uint2 range, float3 world, float3 ray, float directional) {
@@ -18,35 +19,46 @@ float3 fogLocalLights(uint2 range, float3 world, float3 ray, float directional) 
         float radiusSquared = light.positionRadius.w * light.positionRadius.w;
         if (squared >= radiusSquared || power <= 0.001) continue;
         float3 direction = delta * rsqrt(max(squared, 0.001));
+        float coneWeight = 1.0;
+        if (light.shape.y > 0.5) {
+            float alignment = dot(-direction, light.directionCone.xyz);
+            if (alignment <= light.directionCone.w) continue;
+            coneWeight = smoothstep(light.directionCone.w, light.shape.x, alignment);
+        }
         float radial = saturate(1.0 - (squared * squared) / (radiusSquared * radiusSquared));
-        float attenuation = (radial * radial) /
+        float attenuation = (coneWeight * radial * radial) /
             (light.shape.z > 0.5 ? max(squared, max(0.075, light.shape.w * light.shape.w)) : 1.0 + squared);
-        if (light.shape.y > 0.5)
-            attenuation *= smoothstep(light.directionCone.w, light.shape.x, dot(-direction, light.directionCone.xyz));
         float phase = scatterPhase(dot(ray, direction), directional);
         result += light.colorIntensity.rgb * min(18.0, attenuation * power) * phase;
     }
     return result;
 }
 
-float fogSunVisibility(float3 world) {
-    if (resources.y == noImage) return 1.0;
-    float4 projected = mul(sunViewProjection, float4(world, 1));
+float sampleFogSunShadow(float3 world, float4x4 projection, float4 filter, uint descriptor, out float weight) {
+    weight = 0.0;
+    if (descriptor == noImage) return 1.0;
+    float4 projected = mul(projection, float4(world, 1));
     float3 reconstructed = projected.xyz / max(0.001, projected.w);
     float2 uv = reconstructed.xy * float2(0.5, -0.5) + 0.5;
     float edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
-    if (edge < shadow.x || reconstructed.z <= 0.0 || reconstructed.z >= 1.0) return 1.0;
-    Texture2D<float> depth = ResourceDescriptorHeap[resources.y];
-    float2 texels = uv / shadow.x - 0.5;
-    int2 cell = int2(floor(texels));
-    float2 fraction = frac(texels);
-    float z = reconstructed.z - max(0.00005, shadow.z);
-    float a = depth.Load(int3(cell, 0)) >= z;
-    float b = depth.Load(int3(cell + int2(1, 0), 0)) >= z;
-    float c = depth.Load(int3(cell + int2(0, 1), 0)) >= z;
-    float d = depth.Load(int3(cell + int2(1, 1), 0)) >= z;
-    float visibility = lerp(lerp(a, b, fraction.x), lerp(c, d, fraction.x), fraction.y);
-    return lerp(1.0, visibility, shadow.y * smoothstep(0.0, 0.06, edge));
+    if (edge < filter.x || reconstructed.z <= 0.0 || reconstructed.z >= 1.0) return 1.0;
+    weight = smoothstep(filter.x, 0.06, edge) *
+        smoothstep(0.0, 0.045, min(reconstructed.z, 1.0 - reconstructed.z));
+    Texture2D<float> depth = ResourceDescriptorHeap[descriptor];
+    float z = reconstructed.z - max(0.00005, filter.z);
+    return lerp(1.0, depth.SampleCmpLevelZero(shadowSampler, uv, z), filter.y);
+}
+
+float fogSunVisibility(float3 world) {
+    // Keep nearby occluders in fog and smoke with the same cascade choice as solid geometry.
+    // Hardware bilinear comparison replaces four manual depth loads per cascade.
+    float nearWeight;
+    float nearby = sampleFogSunShadow(world, sunViewProjection, shadow, resources.y, nearWeight);
+    [branch] if (nearWeight >= 1.0 || shadowResources.x == noImage)
+        return lerp(1.0, nearby, nearWeight);
+    float farWeight;
+    float distant = sampleFogSunShadow(world, sunFarViewProjection, sunFarShadow, shadowResources.x, farWeight);
+    return lerp(lerp(1.0, distant, farWeight), nearby, nearWeight);
 }
 
 [numthreads(8, 8, 1)]
@@ -54,12 +66,19 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= froxelGrid.xy)) return;
     RWTexture3D<float4> output = ResourceDescriptorHeap[firstInstance];
     float2 uv = (float2(id.xy) + 0.5) / froxelGrid.xy;
-    float4 reconstructed = mul(inverseViewProjection, float4(uv * float2(2, -2) + float2(-1, 1), 1, 1));
+    // The light tiles and fog texture are indexed in unjittered screen space.
+    float2 jitteredUv = uv + temporalOptions.xy;
+    float4 reconstructed = mul(inverseViewProjection, float4(jitteredUv * float2(2, -2) + float2(-1, 1), 0.03, 1));
     float3 ray = normalizeOr(reconstructed.xyz / max(reconstructed.w, 0.0001) - eyeTime.xyz, float3(0, 0, 1));
     float logarithmicStep = log2(1.0 + froxelOptions.x / froxelOptions.y) / (froxelGrid.z - 1);
     float3 scatter = 0.0;
     float transmission = 1.0;
     float previous = 0.0;
+    float inverseHeightScale = rcp(max(1.0, aerial.z));
+    float eyeDensityLog = (aerial.y - eyeTime.y) * inverseHeightScale;
+    float rayDensityLogSlope = -ray.y * inverseHeightScale;
+    float previousDensityLog = eyeDensityLog;
+    float previousAirDensity = relativeAirDensity(previousDensityLog);
     output[uint3(id.xy, 0)] = float4(0, 0, 0, 1);
     uint2 lights = fogTileRange(uv * sourceSize.xy);
 
@@ -78,11 +97,18 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
     }
 
     [loop] for (uint slice = 1; slice < froxelGrid.z; ++slice) {
+        if (transmission <= 0.002) {
+            float4 result = float4(min(scatter, 60000.0), transmission);
+            [loop] for (uint remaining = slice; remaining < froxelGrid.z; ++remaining)
+                output[uint3(id.xy, remaining)] = result;
+            break;
+        }
         float distanceMetres = froxelOptions.y * (exp2(logarithmicStep * slice) - 1.0);
         float lengthMetres = distanceMetres - previous;
         float3 world = eyeTime.xyz + ray * (0.5 * (previous + distanceMetres));
-        float relativeHeight = (aerial.y - world.y) / max(1.0, aerial.z);
-        float extinction = aerial.x * exp(clamp(relativeHeight, -12.0, 1.3));
+        float densityLog = eyeDensityLog + rayDensityLogSlope * distanceMetres;
+        float airDensity = relativeAirDensity(densityLog);
+        float extinction = aerial.x * meanAirDensity(previousDensityLog, densityLog, previousAirDensity, airDensity);
         float3 fogColor = skyTint * extinction;
         float3 scatteredColor = aerialColor.rgb * extinction;
         float3 glow = 0.0;
@@ -104,7 +130,7 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
             glow += fog.emission.rgb * density;
             weightedPhase += fog.albedo.w * density;
         }
-        if (extinction > 0.000001 && transmission > 0.002) {
+        if (extinction > 0.000001) {
             float cellTransmission = exp(-extinction * lengthMetres);
             float g = clamp(weightedPhase / extinction, -0.6, 0.6);
             float3 incident = sunScatter * fogSunVisibility(world) + 0.18 * fogLocalLights(lights, world, ray, g);
@@ -114,5 +140,7 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
         }
         output[uint3(id.xy, slice)] = float4(min(scatter, 60000.0), transmission);
         previous = distanceMetres;
+        previousDensityLog = densityLog;
+        previousAirDensity = airDensity;
     }
 }

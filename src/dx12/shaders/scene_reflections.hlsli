@@ -37,6 +37,9 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
     const float firstStep = max(0.065, receiverDepth * 0.003);
     float travel = 0.0;
     float priorGap = -0.01;
+    float priorDepth = 0.0;
+    float4 bestHit = 0.0;
+    uint brackets = 0;
     [loop] for (uint i = 0; i < stepCount; ++i) {
         float stepLength = firstStep + min(3.2, float(i * i) * 0.0076);
         float previousTravel = travel;
@@ -48,19 +51,26 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
         float sampleDepth = depth.Load(int3(reflectionTexel(uv), 0));
         if (sampleDepth <= 0.0) {
             priorGap = -0.01;
+            priorDepth = 0.0;
             continue;
         }
-        float gap = clip.w - reflectionDepthMetres(sampleDepth);
+        float surfaceDepth = reflectionDepthMetres(sampleDepth);
+        float gap = clip.w - surfaceDepth;
         float thickness = 0.058 + 0.0065 * travel + receiverDepth * 0.002;
         if (i > 0 && gap > 0.0 && gap < thickness + stepLength && priorGap <= 0.0) {
             float nearStep = previousTravel;
             float farStep = travel;
+            float frontDepth = priorDepth;
             [unroll] for (uint refine = 0; refine < 4; ++refine) {
                 float middle = (nearStep + farStep) * 0.5;
                 float4 midpoint = origin + slope * middle;
-                float middleDepth = depth.Load(int3(reflectionTexel(projectReflection(midpoint)), 0));
-                if (middleDepth > 0.0 && midpoint.w > reflectionDepthMetres(middleDepth)) farStep = middle;
-                else nearStep = middle;
+                float deviceDepth = depth.Load(int3(reflectionTexel(projectReflection(midpoint)), 0));
+                float middleDepth = deviceDepth > 0.0 ? reflectionDepthMetres(deviceDepth) : 0.0;
+                if (middleDepth > 0.0 && midpoint.w > middleDepth) farStep = middle;
+                else {
+                    nearStep = middle;
+                    frontDepth = middleDepth;
+                }
             }
             float4 candidate = origin + slope * farStep;
             float2 hitUv = projectReflection(candidate);
@@ -68,19 +78,27 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
             float hitDepth = depth.Load(int3(hitTexel, 0));
             uint packedNormal = material.Load(int3(hitTexel, 0)).x;
             if (hitDepth > 0.0 && packedNormal != 0u) {
-                float hitError = abs(candidate.w - reflectionDepthMetres(hitDepth));
+                float hitMetres = reflectionDepthMetres(hitDepth);
+                float hitError = abs(candidate.w - hitMetres);
+                // A depth jump can appear to cross the ray even though the geometry never did.
+                // Let the baked city and sky retain most of the reflection at these silhouettes.
+                float continuity = frontDepth > 0.0 ?
+                    1.0 - smoothstep(thickness * 1.5, thickness * 4.0, abs(hitMetres - frontDepth)) : 0.0;
                 float3 hitNormal = reflectionNormal(packedNormal);
                 float confidence = smoothstep(0.003, 0.080, reflectionBorder(hitUv)) *
                     (1.0 - smoothstep(thickness * 0.5, thickness * 1.45, hitError)) *
                     smoothstep(0.035, 0.31, dot(hitNormal, -ray)) *
                     smoothstep(0.18, 0.52, farStep) *
-                    (1.0 - smoothstep(maxTravel * 0.75, maxTravel, farStep));
-                if (confidence > 0.008) return float4(hitUv, farStep, confidence);
+                    (1.0 - smoothstep(maxTravel * 0.75, maxTravel, farStep)) * lerp(0.20, 1.0, continuity);
+                if (confidence > bestHit.w) bestHit = float4(hitUv, farStep, confidence);
+                if (confidence >= 0.55) return bestHit;
             }
+            if (++brackets >= 3) break;
         }
         priorGap = gap;
+        priorDepth = surfaceDepth;
     }
-    return 0.0;
+    return bestHit;
 }
 
 float3 sampleReflectedRadiance(Texture2D<float4> scene, Texture2D<float> depth, float2 uv,
@@ -89,19 +107,106 @@ float3 sampleReflectedRadiance(Texture2D<float4> scene, Texture2D<float> depth, 
     float3 color = min(scene.Load(int3(hit, 0)).rgb, 48.0);
     float hitDepth = reflectionDepthMetres(depth.Load(int3(hit, 0)));
     float pixelRadius = clamp(travel * roughness * roughness * (sourceSize.y * 0.077) / max(1.0, hitDepth), 0.0, 8.0);
-    if (pixelRadius < 1.0) return color;
-    float2 size = pixelRadius * sourceSize.zw;
-    float divisor = 1.0;
+    bool glossy = pixelRadius < 1.0;
+    float2 pixel = uv * sourceSize.xy - 0.5;
+    int2 base = int2(floor(pixel));
+    float2 fraction = frac(pixel);
+    float3 sum = glossy ? 0.0 : color;
+    float divisor = glossy ? 0.0 : 1.0;
     [unroll] for (uint i = 0; i < 4; ++i) {
-        float2 signAxis = float2((i & 1u) != 0u ? 1.0 : -1.0, (i & 2u) != 0u ? 1.0 : -1.0);
-        int2 texel = reflectionTexel(uv + signAxis * size);
+        int2 corner = int2(i & 1u, i >> 1u);
+        float2 bilinear = lerp(1.0 - fraction, fraction, float2(corner));
+        int2 texel = glossy ? clamp(base + corner, 0, int2(sourceSize.xy) - 1) :
+            reflectionTexel(uv + (float2(corner) * 2.0 - 1.0) * pixelRadius * sourceSize.zw);
         float neighbor = depth.Load(int3(texel, 0));
         float distanceGap = abs(reflectionDepthMetres(neighbor) - hitDepth);
         float weight = neighbor > 0.0 ? 1.0 - smoothstep(0.08, max(0.20, hitDepth * 0.03), distanceGap) : 0.0;
-        color += min(scene.Load(int3(texel, 0)).rgb, 48.0) * weight;
+        weight *= glossy ? bilinear.x * bilinear.y : 1.0;
+        sum += min(scene.Load(int3(texel, 0)).rgb, 48.0) * weight;
         divisor += weight;
     }
-    return color / divisor;
+    // Both footprints agree at one pixel so a change in radius cannot flash the hit.
+    float filter = glossy ? 1.0 - smoothstep(0.65, 1.0, pixelRadius) : smoothstep(1.0, 2.0, pixelRadius);
+    return lerp(color, sum / max(0.25, divisor), filter);
+}
+
+// Two prefiltered lobes and their window-emission channels are packed into a tile.
+// Constants match reflection_bake in reflection_atlas.hpp. Each lobe has its own wrapped gutter.
+static const int2 probeTileSize = int2(34, 73);
+static const int2 probeAngularSize = int2(32, 16);
+static const int probeLayerHeight = 18;
+
+float4 sampleCityProbe(Texture2D<float4> atlas, int2 cell, float2 inverseAtlas,
+                       float3 position, float3 direction, float filter, float night) {
+    int2 entry = cell * probeTileSize;
+    float4 metadata = atlas.Load(int3(entry + int2(0, probeTileSize.y - 1), 0));
+    if (metadata.a < 0.5) return 0.0;
+    float heightLow = atlas.Load(int3(entry + int2(1, probeTileSize.y - 1), 0)).r;
+    float codedHeight = (round(metadata.b * 255.0) * 256.0 + round(heightLow * 255.0)) / 65535.0;
+    float height = localReflectionGrid.w + codedHeight * localReflectionHeight.x;
+    float2 center = localReflectionGrid.xy + (float2(cell) + metadata.rg) * localReflectionGrid.z;
+    float3 relative = position - float3(center.x, height, center.y);
+    float horizontal = localReflectionGrid.z * 1.39;
+    float vertical = max(37.0, localReflectionGrid.z * 0.83);
+    float3 extent = float3(horizontal, vertical, horizontal);
+    if (any(abs(relative) >= extent)) return 0.0;
+
+    // Redirect the ray from the receiver to its exit from the probe volume,
+    // then look up that point from the static bake position.
+    float3 raySign = step(0.0, direction) * 2.0 - 1.0;
+    float3 exit = (extent * raySign - relative) * raySign / max(abs(direction), 0.00001);
+    direction = normalizeOr(relative + direction * min(exit.x, min(exit.y, exit.z)), direction);
+    float2 angular = float2(frac(atan2(direction.z, direction.x) / (2.0 * pi) + 0.5),
+        0.5 - asin(clamp(direction.y, -1.0, 1.0)) / pi);
+    float2 uv = (float2(entry) + 1.0 + angular * float2(probeAngularSize)) * inverseAtlas;
+    float2 layer = float2(0.0, float(probeLayerHeight) * inverseAtlas.y);
+    float4 surface;
+    [branch] if (filter <= 0.001) surface = atlas.SampleLevel(clampSampler, uv, 0.0);
+    else if (filter >= 0.999) surface = atlas.SampleLevel(clampSampler, uv + layer, 0.0);
+    else surface = lerp(atlas.SampleLevel(clampSampler, uv, 0.0),
+        atlas.SampleLevel(clampSampler, uv + layer, 0.0), filter);
+    if (surface.a <= 0.001) return 0.0;
+
+    float3 lighting = skyAmbient.rgb * (0.17 + skyAmbient.a * 0.68) +
+        sunColorIntensity.rgb * min(sunColorIntensity.a * 0.23, 0.63);
+    surface.rgb *= lighting;
+    [branch] if (night > 0.01) {
+        float2 glowUv = uv + layer * 2.0;
+        float glow;
+        [branch] if (filter <= 0.001) glow = atlas.SampleLevel(clampSampler, glowUv, 0.0).r;
+        else if (filter >= 0.999) glow = atlas.SampleLevel(clampSampler, glowUv + layer, 0.0).r;
+        else glow = lerp(atlas.SampleLevel(clampSampler, glowUv, 0.0).r,
+            atlas.SampleLevel(clampSampler, glowUv + layer, 0.0).r, filter);
+        surface.rgb += glow * night * float3(0.64, 0.38, 0.19);
+    }
+    float horizontalCoverage = 1.0 - smoothstep(horizontal * 0.85, horizontal, max(abs(relative.x), abs(relative.z)));
+    float verticalCoverage = 1.0 - smoothstep(vertical * 0.63, vertical, abs(relative.y));
+    return surface * (horizontalCoverage * verticalCoverage);
+}
+
+float4 cityReflection(float3 position, float3 direction, float roughness) {
+    int2 size = int2(localReflectionResources.yz);
+    float2 grid = (position.xz - localReflectionGrid.xy) / localReflectionGrid.z - 0.5;
+    if (any(grid < -1.0) || any(grid >= float2(size))) return 0.0;
+    Texture2D<float4> atlas = ResourceDescriptorHeap[localReflectionResources.x];
+    float2 inverseAtlas = rcp(float2(size * probeTileSize));
+    int2 first = int2(floor(grid));
+    float2 blend = frac(grid);
+    float filter = smoothstep(0.12, 0.46, roughness);
+    float night = 1.0 - smoothstep(-0.15, 0.10, sunDirection.y);
+    // Interpolate across the two triangles of a grid cell. This uses at most three
+    // projections per receiver and agrees along cell edges.
+    bool upper = blend.x + blend.y > 1.0;
+    const int2 cells[3] = {first + (upper ? int2(1, 1) : int2(0, 0)), first + int2(1, 0), first + int2(0, 1)};
+    float3 weights = upper ? float3(blend.x + blend.y - 1.0, 1.0 - blend.y, 1.0 - blend.x) :
+        float3(1.0 - blend.x - blend.y, blend.x, blend.y);
+    float4 total = 0.0;
+    [unroll] for (int i = 0; i < 3; ++i) {
+        int2 cell = cells[i];
+        [branch] if (weights[i] > 0.0 && all(cell >= 0) && all(cell < size))
+            total += weights[i] * sampleCityProbe(atlas, cell, inverseAtlas, position, direction, filter, night);
+    }
+    return total;
 }
 
 float4 screenReflectionPs(ScreenVertex input) : SV_Target {
@@ -115,8 +220,7 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     float roughness = float(packed.x >> 24) / 255.0;
     float receiverDepth = reflectionDepthMetres(sampleDepth);
     float fade = (1.0 - smoothstep(0.43, 0.64, roughness)) *
-        (1.0 - smoothstep(84.0, 140.0, receiverDepth)) *
-        smoothstep(0.004, 0.047, reflectionBorder(input.uv));
+        (1.0 - smoothstep(84.0, 140.0, receiverDepth));
     if (fade <= 0.0) return 0.0;
     float2 pixelUv = (float2(receiver) + 0.5) * sourceSize.zw;
     float4 pointWorld = mul(inverseViewProjection, float4(pixelUv * float2(2, -2) + float2(-1, 1), sampleDepth, 1.0));
@@ -125,18 +229,32 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     float3 incoming = normalizeOr(world - eyeTime.xyz, -normal);
     float3 ray = reflect(incoming, normal);
     if (dot(incoming, normal) > -0.025) return 0.0;
-    float4 hit = traceScreenReflection(depth, material, world, normal, ray, receiverDepth, roughness);
-    if (hit.w <= 0.0) return 0.0;
+    float border = smoothstep(0.004, 0.047, reflectionBorder(input.uv));
+    float4 hit = 0.0;
+    if (border > 0.0)
+        hit = traceScreenReflection(depth, material, world, normal, ray, receiverDepth, roughness);
+    float screenWeight = hit.w * border;
+    float4 baked = 0.0;
+    [branch] if (localReflectionResources.x != noImage && screenWeight < 0.995)
+        baked = cityReflection(world, ray, roughness);
+    // A trace miss still represents a valid receiver. Preserve its depth so it can
+    // take part in the reconstruction without borrowing a nearby hit's radiance.
+    if (screenWeight <= 0.0 && baked.a <= 0.0) return float4(0.0, 0.0, 0.0, receiverDepth);
     Texture2D<float4> scene = ResourceDescriptorHeap[resources.z];
-    float3 reflected = sampleReflectedRadiance(scene, depth, hit.xy, hit.z, roughness);
     float3 environment = environmentReflection(reflectionRay(ray), roughness);
-    // Replace part of the existing environment lobe. Misses leave the opaque
-    // HDR lighting unchanged, while rough and border samples merge gently.
     float3 response = reflectionResponse(packed.y);
-    float confidence = hit.w * fade * 0.82 * airTransmission(world, length(world - eyeTime.xyz));
-    float3 delta = (reflected - environment) * response;
-    delta = max(delta, -scene.Load(int3(receiver, 0)).rgb * 0.62);
-    return float4(delta * confidence, confidence);
+    float3 lowerLimit = -scene.Load(int3(receiver, 0)).rgb * 0.62;
+    float3 delta = 0.0;
+    [branch] if (screenWeight > 0.0) {
+        float3 reflected = sampleReflectedRadiance(scene, depth, hit.xy, hit.z, roughness);
+        delta = max((reflected - environment) * response, lowerLimit) * screenWeight * 0.82;
+    }
+    // Both sources replace a share of the existing environment lobe. Probe sky directions
+    // have zero coverage and leave the global sky unchanged.
+    delta += max((baked.rgb - baked.a * environment) * response, lowerLimit * baked.a) *
+        (1.0 - screenWeight) * 0.76;
+    float transmission = fade * airTransmission(world, length(world - eyeTime.xyz));
+    return float4(delta * transmission, receiverDepth);
 }
 
 float4 compositeReflectionPs(ScreenVertex input) : SV_Target {
@@ -151,35 +269,50 @@ float4 compositeReflectionPs(ScreenVertex input) : SV_Target {
     int2 base = int2(floor(tracePixel));
     int2 first = clamp(base, 0, size - 1);
     int2 last = clamp(base + 1, 0, size - 1);
-    float3 radiance[4] = {
-        trace.Load(int3(first, 0)).rgb,
-        trace.Load(int3(last.x, first.y, 0)).rgb,
-        trace.Load(int3(first.x, last.y, 0)).rgb,
-        trace.Load(int3(last, 0)).rgb
+    float4 taps[4] = {
+        trace.Load(int3(first, 0)),
+        trace.Load(int3(last.x, first.y, 0)),
+        trace.Load(int3(first.x, last.y, 0)),
+        trace.Load(int3(last, 0))
     };
     // Four misses make no additive contribution. Keep every tap in the weights for mixed hits.
-    [branch] if (!any(radiance[0]) && !any(radiance[1]) && !any(radiance[2]) && !any(radiance[3])) discard;
-    float receiverDepth = reflectionDepthMetres(depth.Load(int3(center, 0)));
+    [branch] if (!any(taps[0].rgb) && !any(taps[1].rgb) && !any(taps[2].rgb) && !any(taps[3].rgb)) discard;
+    float centerDepth = depth.Load(int3(center, 0));
+    if (centerDepth <= 0.0) discard;
+    float receiverDepth = reflectionDepthMetres(centerDepth);
     float3 normal = reflectionNormal(receiver.x);
     float roughness = float(receiver.x >> 24) / 255.0;
+    // Project the receiver plane through the camera. A steep depth gradient along a
+    // road or fender is valid; a neighbor off the plane is a disocclusion.
+    float4 plane = mul(float4(normal, -dot(normal, eyeTime.xyz)), inverseViewProjection);
+    float2 centerNdc = (float2(center) + 0.5) * sourceSize.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float planeFacing = dot(plane.xy, centerNdc) + plane.w;
+    float2 gradient = plane.xy * sourceSize.zw * float2(2.0, -2.0);
+    float maxSlopeDepth = 0.22 + receiverDepth * 0.18;
+    float depthWidth = 0.062 + receiverDepth * 0.014;
     float2 blend = frac(tracePixel);
     float3 total = 0.0;
     float weights = 0.0;
     [unroll] for (int y = 0; y < 2; ++y) {
         [unroll] for (int x = 0; x < 2; ++x) {
+            float4 tap = taps[y * 2 + x];
+            if (tap.a <= 0.0) continue;
             int2 position = clamp(base + int2(x, y), 0, size - 1);
             float2 uv = (float2(position) + 0.5) / float2(size);
             int2 reference = reflectionTexel(uv);
             uint2 packed = material.Load(int3(reference, 0));
             if (packed.y == 0u) continue;
-            float referenceDepth = reflectionDepthMetres(depth.Load(int3(reference, 0)));
-            float depthWidth = max(0.095, receiverDepth * 0.028);
+            float shift = dot(gradient, float2(reference - center));
+            float referenceFacing = planeFacing + shift;
+            float intersection = referenceFacing / max(0.0025, referenceFacing * referenceFacing);
+            float correction = clamp(receiverDepth * shift * intersection, -maxSlopeDepth, maxSlopeDepth);
+            float depthGap = abs(tap.a - receiverDepth + correction);
             float normalWeight = smoothstep(0.82, 0.99, dot(normal, reflectionNormal(packed.x)));
-            float depthWeight = 1.0 - smoothstep(depthWidth * 0.3, depthWidth, abs(referenceDepth - receiverDepth));
+            float depthWeight = 1.0 - smoothstep(depthWidth * 0.3, depthWidth, depthGap);
             float roughWeight = 1.0 - smoothstep(0.045, 0.18, abs(roughness - float(packed.x >> 24) / 255.0));
             float weight = (x ? blend.x : 1.0 - blend.x) * (y ? blend.y : 1.0 - blend.y) *
                 normalWeight * depthWeight * roughWeight;
-            total += radiance[y * 2 + x] * weight;
+            total += tap.rgb * weight;
             weights += weight;
         }
     }

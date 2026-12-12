@@ -1,4 +1,5 @@
 #include "resource_state.hpp"
+#include "reflection_atlas.hpp"
 
 #include <algorithm>
 #include <array>
@@ -104,6 +105,29 @@ void Renderer::destroyEnvironment(EnvironmentId id) {
         destroyTexture(it->second);
         impl->environments.erase(it);
     }
+}
+
+void Renderer::setReflectionGeometry(std::span<const ReflectionBox> geometry) {
+    auto atlas=dx12::bakeReflectionAtlas(geometry);
+    dx12::BakedReflections next;
+    if (!atlas.pixels.empty()) {
+        constexpr auto rgba=DXGI_FORMAT_R8G8B8A8_UNORM;
+        // Per-probe angular filtering is already baked. Whole-atlas mips would mix neighboring probes.
+        std::vector<Mip> levels;
+        levels.push_back({atlas.width,atlas.height,std::move(atlas.pixels)});
+        TextureMipSource source{std::move(levels),rgba,rgba,rgba,int(std::max(atlas.width,atlas.height)),
+            0,0,0,0.f,false};
+        Texture texture;
+        finishImmediate(impl->gpu,texture,source,0);
+        const TextureId image{impl->nextTexture++};
+        impl->textures.emplace(image.value,std::move(texture));
+        next={image,atlas.originX,atlas.originZ,atlas.spacing,atlas.heightBase,atlas.heightRange,
+            atlas.columns,atlas.rows};
+    }
+    if (impl->localReflections.image.value) destroyTexture(impl->localReflections.image);
+    const bool changed=impl->localReflections.image.value || next.image.value;
+    impl->localReflections=next;
+    if (changed) resetHistory(false);
 }
 
 } // namespace rf::gfx

@@ -80,6 +80,12 @@ cbuffer Frame : register(b0) {
     uint4 reflectionOptions;   // ray quality, trace width, trace height, reserved
     float4 postLens;           // focus depth, circle scale in pixels, maximum blur radius, near / far
     float4 postLensRange;      // near depth and reserved values
+    column_major float4x4 sunFarViewProjection;
+    float4 sunFarShadow;
+    uint4 shadowResources;     // far sun depth SRV
+    uint4 localReflectionResources; // atlas SRV and grid dimensions
+    float4 localReflectionGrid;    // world XZ origin, spacing and minimum probe height
+    float4 localReflectionHeight;  // encoded height range
 };
 cbuffer DrawIndex : register(b1) { uint firstInstance; }; // Bloom blur uses this DWORD for its prefilter SRV.
 

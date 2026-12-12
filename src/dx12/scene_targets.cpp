@@ -96,6 +96,12 @@ void SunTarget::ensure(Device& gpu,unsigned size) {
     shaderView(gpu,depth.Get(),srv,DXGI_FORMAT_R32_FLOAT);
 }
 
+void SunTarget::release(Device& gpu) {
+    if (depth) gpu.retire(std::move(depth),srv);
+    edge=0;
+    srv={};
+}
+
 void FroxelTarget::ensure(Device& gpu,unsigned w,unsigned h,unsigned depth) {
     if (volume && width==w && height==h && slices==depth) return;
     const auto device=gpu.device();

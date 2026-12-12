@@ -30,6 +30,11 @@ struct Texture {
     bool normalXY{};
     Descriptor uiSrv() const { return rawSrv?rawSrv:srv; }
 };
+struct BakedReflections {
+    TextureId image{};
+    float originX{},originZ{},spacing{},heightBase{},heightRange{};
+    unsigned columns{},rows{};
+};
 struct UiVertex { float x,y; Color color; };
 struct UiImage { TextureId texture; float x,y,width,height; ImageRegion region; Color tint; std::size_t vertexOffset; };
 struct SceneState;
@@ -65,6 +70,7 @@ struct Renderer::Impl {
     std::unordered_map<unsigned,dx12::Mesh> meshes;
     std::unordered_map<unsigned,dx12::Texture> textures;
     std::unordered_map<unsigned,TextureId> environments;
+    dx12::BakedReflections localReflections;
     std::array<MeshId,3> primitives{};
     TextureId white{},flatNormal{};
     unsigned nextMesh=1,nextTexture=1,nextEnvironment=1;

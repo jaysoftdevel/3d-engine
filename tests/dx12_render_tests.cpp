@@ -104,7 +104,7 @@ int main() {
         sunlight.fogDensity=0.f;
         sunlight.shadowDistance=28.f;
 
-        const auto renderReceiver=[&](bool withCaster) {
+        const auto renderReceiver=[&](bool withCaster,unsigned cascades=1u) {
             renderer.begin({{0,0,-4},{0,0,1},60.f,.08f,std::nullopt},sunlight);
             rf::gfx::Material receiver;
             receiver.castShadow=false;
@@ -128,7 +128,7 @@ int main() {
             const auto stats=renderer.statistics();
             require(stats.sceneDraws==2 && stats.culledDraws==2,
                 "Only camera-visible draws should enter the color pass");
-            require(stats.shadowCascades==(withCaster?1u:0u),
+            require(stats.shadowCascades==(withCaster?cascades:0u),
                 "Only frames with shadow casters should execute the shadow pass");
             renderer.waitForGpu();
             const auto image=renderer.captureRgba();
@@ -144,6 +144,43 @@ int main() {
         require(lit>shaded+16,"An off-camera opaque caster must still shadow a visible receiver");
         require(renderer.shaderCacheStatistics().compiled==shadowPipelines,
                 "First shadow draw must reuse the pipelines prepared with the settings");
+
+        auto splitSettings=settings;
+        splitSettings.shadows=rf::gfx::Quality::High;
+        renderer.setSettings(splitSettings);
+        sunlight.shadowDistance=150.f;
+        const int splitLit=renderReceiver(false,2);
+        const int splitShaded=renderReceiver(true,2);
+        require(splitLit>splitShaded+16,
+                "The near cascade should retain contact between a lit receiver and its caster");
+        const auto distantReceiver=[&](bool withCaster) {
+            rf::gfx::Camera distantCamera{{0,0,-4},{0,0,1},60.f,.08f};
+            distantCamera.farPlane=220.f;
+            renderer.begin(distantCamera,sunlight);
+            rf::gfx::Material receiver;
+            receiver.castShadow=false;
+            renderer.submit({box,{{0,0,165},{16,16,12}},receiver});
+            rf::gfx::Draw caster{box,{{0,0,145},{16,16,12}},{}};
+            caster.drawInCamera=false;
+            caster.material.castShadow=withCaster;
+            renderer.submit(caster);
+            renderer.render();
+            const auto stats=renderer.statistics();
+            require(stats.shadowCascades==(withCaster?1u:0u) &&
+                    stats.shadowResolution==(withCaster?1024u:0u),
+                    "A distant caster should only activate the lower-resolution far cascade");
+            renderer.waitForGpu();
+            const auto image=renderer.captureRgba();
+            renderer.end();
+            platform.present();
+            return int(image.rgba[center]);
+        };
+        const int farLit=distantReceiver(false);
+        const int farShaded=distantReceiver(true);
+        require(farLit>farShaded+16,
+                "Distant receivers should remain shadowed when the near cascade is empty");
+        sunlight.shadowDistance=28.f;
+        renderer.setSettings(settings);
 
         // The small block does not enter the sun atlas. Any extra shading on
         // its left is from the camera-depth contact pass.
@@ -241,7 +278,8 @@ int main() {
         rf::gfx::Environment darkness;
         darkness.sunIntensity=darkness.ambientIntensity=darkness.fogDensity=0.f;
         darkness.skyColor=darkness.groundColor={0,0,0,1};
-        const auto movingLamp=[&](float x) {
+        darkness.contactShadows=false;
+        const auto movingLamp=[&](float x,unsigned attachments,bool contactDepth) {
             renderer.begin({{0,0,-5},{0,0,1},60.f,.08f,std::nullopt},darkness);
             rf::gfx::Material emitter;
             emitter.albedo={0,0,0,1};
@@ -250,7 +288,8 @@ int main() {
             renderer.render();
             const auto stats=renderer.statistics();
             require(stats.temporalUpscaling && stats.temporalHistoryValid && !stats.spatialUpscaling &&
-                stats.opaqueDepthPrepass && stats.renderWidth==160 && stats.outputWidth==320,
+                stats.opaqueDepthPrepass==contactDepth && stats.sceneColorAttachments==attachments &&
+                stats.renderWidth==160 && stats.outputWidth==320,
                 "Half-scale Direct3D renders motion and resolves temporal HDR at display size");
             const auto image=renderer.captureRgba();
             renderer.end();
@@ -268,13 +307,20 @@ int main() {
             }
             return count?sum/count:-1;
         };
-        const int before=brightX(movingLamp(-1.35f));
-        const auto nextFrame=movingLamp(1.35f);
+        const int before=brightX(movingLamp(-1.35f,2u,false));
+        const auto nextFrame=movingLamp(1.35f,2u,false);
         const int after=brightX(nextFrame);
         require(before>=0 && after>=0 && std::abs(after-before)>40,
             "The half-resolution emitter moves between reconstructed frames");
         const auto disoccluded=(std::size_t(nextFrame.height/2)*nextFrame.width+before)*4u;
         require(nextFrame.rgba[disoccluded]<12, "Temporal history rejects disoccluded Direct3D pixels");
+        temporalSettings.reflections=rf::gfx::Quality::High;
+        renderer.setSettings(temporalSettings);
+        movingLamp(0.f,3u,false);
+        temporalSettings.shadows=rf::gfx::Quality::High;
+        darkness.contactShadows=true;
+        renderer.setSettings(temporalSettings);
+        movingLamp(0.f,2u,true);
 
         rf::gfx::Environment skyline;
         skyline.atmosphere.enabled=true;

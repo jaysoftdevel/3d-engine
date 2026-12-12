@@ -100,9 +100,8 @@ void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights
     }
 }
 
-Mat4 shadowMatrix(const Camera& camera,const Environment& env,const GraphicsSettings& settings,unsigned edge,
+Mat4 shadowMatrix(const Camera& camera,const Environment& env,float range,unsigned edge,
     Float4& filter) {
-    const float range=std::clamp(env.shadowDistance>0.f?env.shadowDistance:settings.viewDistance*.55f,28.f,220.f);
     const auto sun=normalized(env.sunDirection);
     auto center=camera.position+camera.direction*(range*.25f);
     const auto axes=lookAt(sun,{});

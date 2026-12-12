@@ -26,6 +26,7 @@ struct SunTarget {
     Descriptor srv;
     D3D12_CPU_DESCRIPTOR_HANDLE view() const { return dsv->GetCPUDescriptorHandleForHeapStart(); }
     void ensure(Device& gpu,unsigned size);
+    void release(Device& gpu);
 };
 
 struct ColorTarget {
@@ -52,17 +53,20 @@ struct Candidate {
     Mat4 model;
     float viewDepth,nearDepth;
     unsigned pipeline;
-    bool inCamera,castsShadow,blended;
+    bool inCamera,castsShadow,castsFarShadow,blended;
 };
 struct Batch { const Mesh* mesh; unsigned first,count,pipeline; float nearDepth; };
-enum class ScenePass { Color, Shadow, Depth, MotionDepth, ColorWithDepth, ReflectiveOpaque, ReflectiveOpaqueWithDepth };
+enum class ScenePass {
+    Color, Shadow, Depth, MotionDepth, ColorWithDepth, ReflectiveOpaque, ReflectiveOpaqueWithDepth,
+    OpaqueWithMotion, ReflectiveOpaqueWithMotion
+};
 struct RenderQueue {
     std::vector<Instance> instances;
     std::vector<SceneLight> lights;
     std::vector<std::array<unsigned,2>> tileRanges;
     std::vector<unsigned> tileLights;
     std::vector<Mark> damage;
-    std::vector<Batch> opaque,transparent,shadows;
+    std::vector<Batch> opaque,transparent,shadows,farShadows;
     std::vector<Sprite> sprites;
     std::vector<FogRegion> fogRegions;
     unsigned lightSpriteStart{};
@@ -75,6 +79,7 @@ struct RenderQueue {
         opaque.clear();
         transparent.clear();
         shadows.clear();
+        farShadows.clear();
         sprites.clear();
         fogRegions.clear();
         lightSpriteStart=0;
@@ -110,7 +115,7 @@ struct SceneState {
     PipelineCache cache;
     std::uint64_t rootKey{};
     SceneTargets scene,preview;
-    SunTarget sun;
+    SunTarget sun,sunFar;
     ColorTarget bloomPrefilterTarget,bloomTarget;
     ColorTarget reflectionSurface,reflectionTrace;
     FroxelTarget froxels;
@@ -126,7 +131,10 @@ struct SceneState {
     ComPtr<ID3D12PipelineState> temporalResolve;
     ComPtr<ID3D12PipelineState> traceReflection,compositeReflection;
     std::array<ComPtr<ID3D12PipelineState>,8> motionPipelines;
+    std::array<ComPtr<ID3D12PipelineState>,8> opaqueMotionPipelines;
+    std::array<ComPtr<ID3D12PipelineState>,4> reflectiveMotionPipelines;
     ID3D12PipelineState* motionPipeline(unsigned index);
+    ID3D12PipelineState* opaqueMotionPipeline(unsigned index,bool reflective);
     SceneState(Device&,const GraphicsSettings&,const RendererStartup&,ShaderCacheStatistics&);
     ~SceneState();
     void prepareConfiguredPipelines(const GraphicsSettings& settings);
@@ -147,7 +155,7 @@ void addSprites(FrameScratch& scratch,std::span<const ParticleSprite> sprites,co
 void prepareFroxelFog(Frame& frame,FrameScratch& scratch,std::span<const FogVolume> regions,
     const CullingFrustum& frustum,const GraphicsSettings& settings,const SceneTargets& targets,
     float farPlane);
-Mat4 shadowMatrix(const Camera& camera,const Environment& env,const GraphicsSettings& settings,unsigned edge,
+Mat4 shadowMatrix(const Camera& camera,const Environment& env,float range,unsigned edge,
     Float4& filter);
 void renderScene(SceneState& state,SceneTargets& targets,const Frame& frame,const RenderQueue& queue,
     D3D12_CPU_DESCRIPTOR_HANDLE destination,int x,int y,int width,int height,bool shadeSkyCoarsely,Statistics* stats);

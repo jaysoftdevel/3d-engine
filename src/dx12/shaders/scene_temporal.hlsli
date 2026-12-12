@@ -33,13 +33,83 @@ float4 motionMaskPs(TemporalVertex input, bool frontFace : SV_IsFrontFace) : SV_
     return projectedMotion(input);
 }
 
-float3 hdrEncode(float3 c) {
-    c = max(0.0, c);
-    return c / (1.0 + dot(c, float3(0.2126, 0.7152, 0.0722)));
+struct TemporalColorOutput {
+    float4 color : SV_Target0;
+    float4 motion : SV_Target1;
+};
+
+struct TemporalReflectionOutput {
+    float4 color : SV_Target0;
+    uint2 surface : SV_Target1;
+    float4 motion : SV_Target2;
+};
+
+template<bool Cutout>
+TemporalColorOutput shadeTemporalColor(TemporalVertex input, bool frontFace) {
+    TemporalColorOutput result;
+    uint2 unused;
+    result.color = shadeScene<Cutout, false>(input.surface, frontFace, unused);
+    result.motion = projectedMotion(input);
+    return result;
 }
 
-float3 hdrDecode(float3 c) {
-    return c / max(0.001, 1.0 - dot(c, float3(0.2126, 0.7152, 0.0722)));
+template<bool Cutout>
+TemporalReflectionOutput shadeTemporalReflection(TemporalVertex input, bool frontFace) {
+    TemporalReflectionOutput result;
+    result.color = shadeScene<Cutout, true>(input.surface, frontFace, result.surface);
+    result.motion = projectedMotion(input);
+    return result;
+}
+
+[earlydepthstencil]
+TemporalColorOutput temporalScenePs(TemporalVertex input, bool frontFace : SV_IsFrontFace) {
+    return shadeTemporalColor<false>(input, frontFace);
+}
+
+TemporalColorOutput temporalSceneMaskPs(TemporalVertex input, bool frontFace : SV_IsFrontFace) {
+    return shadeTemporalColor<true>(input, frontFace);
+}
+
+[earlydepthstencil]
+TemporalReflectionOutput temporalReflectionSurfacePs(TemporalVertex input, bool frontFace : SV_IsFrontFace) {
+    return shadeTemporalReflection<false>(input, frontFace);
+}
+
+TemporalReflectionOutput temporalReflectionSurfaceMaskPs(TemporalVertex input, bool frontFace : SV_IsFrontFace) {
+    return shadeTemporalReflection<true>(input, frontFace);
+}
+
+float3 temporalColor(float3 rgb) {
+    rgb = max(0.0, rgb);
+    rgb /= 1.0 + dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    // Keep brightness and chroma separate when bounding the history.
+    return float3(dot(rgb, float3(0.25, 0.5, 0.25)), (rgb.r - rgb.b) * 0.5,
+        rgb.g * 0.5 - (rgb.r + rgb.b) * 0.25);
+}
+
+float3 temporalRadiance(float3 color) {
+    float3 rgb = max(0.0, color.x + float3(color.y - color.z, color.z, -color.y - color.z));
+    return rgb / max(0.001, 1.0 - dot(rgb, float3(0.2126, 0.7152, 0.0722)));
+}
+
+void accumulateTemporalBounds(Texture2D<float4> image, int2 pixel, int2 size, float3 center,
+                              inout float3 low, inout float3 high, inout float3 sum, inout float3 squared) {
+    float4 tap = image.Load(int3(clamp(pixel, 0, size - 1), 0));
+    // The alpha flag marks transparent content that shouldn't prolong older lighting.
+    float3 value = tap.a >= 0.995 ? temporalColor(tap.rgb) : center;
+    low = min(low, value);
+    high = max(high, value);
+    sum += value;
+    squared += value * value;
+}
+
+float3 clipTemporalHistory(float3 history, float3 current, float3 low, float3 high) {
+    float3 offset = history - current;
+    float3 room = lerp(current - low, high - current, step(0.0, offset));
+    float3 fraction = saturate(room / max(abs(offset), 0.00001));
+    // Ignore axes with no movement so a constant channel can't block the other two.
+    fraction = lerp(fraction, 1.0, 1.0 - step(0.00001, abs(offset)));
+    return current + offset * min(fraction.x, min(fraction.y, fraction.z));
 }
 
 float4 temporalPs(ScreenVertex input) : SV_Target {
@@ -84,21 +154,31 @@ float4 temporalPs(ScreenVertex input) : SV_Target {
     }
     if (confidence < 0.05) return result;
 
-    float3 center = hdrEncode(current.rgb), lo = center, hi = center;
-    float3 mean = 0.0, meanSquared = 0.0;
-    [unroll] for (int y = -1; y <= 1; ++y) {
-        [unroll] for (int x = -1; x <= 1; ++x) {
-            float3 tap = hdrEncode(image.SampleLevel(clampSampler, uv + float2(x, y) * sourceSize.zw, 0).rgb);
-            lo = min(lo, tap);
-            hi = max(hi, tap);
-            mean += tap / 9.0;
-            meanSquared += tap * tap / 9.0;
+    float3 center = temporalColor(current.rgb), low = center, high = center;
+    float3 sum = 0.0, squared = 0.0;
+    const int2 cardinal[5] = {int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+    [unroll] for (int i = 0; i < 5; ++i)
+        accumulateTemporalBounds(image, pixel + cardinal[i], size, center, low, high, sum, squared);
+    float count = 5.0;
+    // Inspect the corners only near contrast edges, where diagonal fences, markings and
+    // highlights can fall between the cardinal samples.
+    [branch] if (high.x - low.x > 0.045 || any(high.yz - low.yz > 0.055)) {
+        [unroll] for (int y = -1; y <= 1; y += 2) {
+            [unroll] for (int x = -1; x <= 1; x += 2)
+                accumulateTemporalBounds(image, pixel + int2(x, y), size, center, low, high, sum, squared);
         }
+        count = 9.0;
     }
-    float3 extent = 1.65 * sqrt(max(0.0, meanSquared - mean * mean)) + 0.005;
-    float3 history = clamp(hdrEncode(saved / confidence), max(lo, mean - extent), min(hi, mean + extent));
+    float3 mean = sum / count;
+    float3 extent = 1.65 * sqrt(max(0.0, squared / count - mean * mean)) + 0.004;
+    low = min(center, max(low, mean - extent));
+    high = max(center, min(high, mean + extent));
+    float3 oldColor = temporalColor(saved / confidence);
+    float3 history = clipTemporalHistory(oldColor, center, low, high);
     float velocity = length((input.uv - motion.xy) * displaySize.xy);
-    float weight = temporalOptions.z * sqrt(confidence) / (1.0 + 0.047 * velocity);
-    result.rgb = hdrDecode(lerp(center, history, weight));
+    float correction = abs(oldColor.x - history.x) / max(0.045, max(center.x, history.x));
+    float agreement = 1.0 - smoothstep(0.14, 0.62, correction);
+    float weight = temporalOptions.z * sqrt(confidence) * agreement / (1.0 + 0.047 * velocity);
+    result.rgb = temporalRadiance(lerp(center, history, weight));
     return result;
 }

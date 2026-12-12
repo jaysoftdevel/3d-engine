@@ -54,8 +54,15 @@ float4 skyPs(ScreenVertex input) : SV_Target {
     float4 world = mul(inverseViewProjection, float4(input.uv * float2(2, -2) + float2(-1, 1), 0.03, 1));
     float3 ray = normalizeOr(world.xyz / max(0.0001, world.w) - eyeTime.xyz, float3(0, 1, 0));
     float vertical = saturate(ray.y);
+    float sunlight = max(0.0, dot(ray, sunDirection.xyz));
+    float twilight = atmosphere.x * smoothstep(-0.25, -0.045, sunDirection.y)
+        * (1.0 - smoothstep(0.035, 0.27, sunDirection.y));
     float3 zenith = skyAmbient.rgb * float3(0.64, 0.83, 1.19);
-    float3 horizon = lerp(skyAmbient.rgb * 1.45, aerialColor.rgb * 0.71, atmosphere.y);
+    // Let the horizon share the atmospheric illumination used by the streets below it.
+    float horizonHaze = max(0.34 * twilight, 0.79 * saturate(atmosphere.y));
+    float3 horizon = lerp(skyAmbient.rgb * 1.45, aerialFogColor(), horizonHaze);
+    horizon += aerialColor.rgb * twilight * smoothstep(0.48, 0.96, sunlight) *
+        (0.31 * (1.0 - 0.74 * saturate(atmosphere.y)));
     float3 color = lerp(horizon, zenith, pow(vertical, 0.52));
     color = lerp(groundFog.rgb, color, smoothstep(-0.15, 0.02, ray.y));
     if (resources.x != noImage && panorama.y > 0) {
@@ -66,14 +73,25 @@ float4 skyPs(ScreenVertex input) : SV_Target {
         dy.x -= round(dy.x);
         color = lerp(color, min(image.SampleGrad(panoramaSampler, uv, dx, dy).rgb, 48.0), panorama.y);
     }
-    float sunlight = max(0.0, dot(ray, sunDirection.xyz));
-    color += sunColorIntensity.rgb * sunColorIntensity.a * (0.29 * pow(sunlight, 16.0) + 8.0 * pow(sunlight, 2048.0));
+    // Integrate the small solar disc across a pixel and reduce its peak when clouds broaden it.
+    float discRadius = max(0.00025, sunDirection.w);
+    float discRadiusSquared = discRadius * discRadius;
+    float solarChordSquared = 2.0 * (1.0 - saturate(sunlight));
+    float pixelWidth = max(1e-7, 0.62 * fwidth(solarChordSquared));
+    float discCoverage = 1.0 - smoothstep(discRadiusSquared - pixelWidth,
+        discRadiusSquared + pixelWidth, solarChordSquared);
+    const float clearDiscRadiusSquared = 0.00465 * 0.00465;
+    float disc = 8.0 * discCoverage * min(1.0, clearDiscRadiusSquared / max(discRadiusSquared, pixelWidth));
+    float halo = 0.29 * pow(sunlight, lerp(22.0, 7.0, saturate(atmosphere.y)));
+    color += sunColorIntensity.rgb * sunColorIntensity.a * (halo + disc);
     float cloudOpacity = 0;
     if (atmosphere.z > 0 && ray.y > 0.01) {
         float3 p = float3(ray.xz / (0.28 + ray.y), 0) * 3.9 + float3(eyeTime.w * 0.014, 0, 0);
         float clouds = valueNoise(p) * 0.59 + valueNoise(p * 2.07) * 0.26 + valueNoise(p * 4.13) * 0.15;
         float coverage = smoothstep(0.91 - atmosphere.z * 0.56, 1.01 - atmosphere.z * 0.45, clouds);
-        float3 tint = lerp(horizon * (0.71 - atmosphere.y * 0.23), sunColorIntensity.rgb * 0.51, 0.29 * sunlight);
+        float receivingSun = saturate(sunColorIntensity.a / 2.87);
+        float3 tint = lerp(horizon * (0.71 - atmosphere.y * 0.23), sunColorIntensity.rgb * 0.51,
+            0.29 * sunlight * receivingSun);
         cloudOpacity = coverage * smoothstep(0.02, 0.17, ray.y);
         color = lerp(color, tint, cloudOpacity * (1.0 - panorama.y * 0.61));
     }
