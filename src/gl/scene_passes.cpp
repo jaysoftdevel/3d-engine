@@ -207,6 +207,10 @@ void Renderer::Impl::drawOpaqueScene(float farDistance) {
     scalar(skyProgram,"starIntensity",environment.stars.enabled?std::clamp(environment.stars.intensity,0.f,20.f)*visibility:0.f);
     integer(skyProgram,"starSeed",int(environment.stars.seed&0x7fffffffu));
     integer(skyProgram,"airlessSky",environment.stars.enabled&&!environment.atmosphere.enabled);
+    const V3 moon=normalized(environment.moon.direction);
+    vector(skyProgram,"moonDirection",moon);
+    scalar(skyProgram,"moonAngularRadius",std::clamp(environment.moon.angularRadius,.00025f,.2f));
+    scalar(skyProgram,"moonIntensity",moon.y>0.f?std::clamp(environment.moon.intensity,0.f,20.f):0.f);
     bindSky(skyProgram);
     integer(skyProgram, "cloudSteps", effectSamples(std::array{0,8,12,20,32}[int(environment.atmosphere.clouds)],8));
     vector(skyProgram, "eye", camera.position);

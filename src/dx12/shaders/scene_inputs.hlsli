@@ -86,6 +86,9 @@ cbuffer Frame : register(b0) {
     uint4 localReflectionResources; // atlas SRV and grid dimensions
     float4 localReflectionGrid;    // world XZ origin, spacing and minimum probe height
     float4 localReflectionHeight;  // encoded height range
+    float4 moonDirectionRadius;
+    float4 celestialOptions;      // moon intensity, authored solar disc, star seed
+    float4 starBasisX, starBasisY, starBasisZ;
 };
 cbuffer DrawIndex : register(b1) { uint firstInstance; }; // Bloom blur uses this DWORD for its prefilter SRV.
 

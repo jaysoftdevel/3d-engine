@@ -116,6 +116,8 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     auto frame=input;
     frame.displaySize={float(width),float(height),1.f/float(width),1.f/float(height)};
     const bool temporal=frame.temporalResources[0]!=noIndex;
+    const auto resolveWidth=temporal?state.temporal.history.front().width:targets.width;
+    const auto resolveHeight=temporal?state.temporal.history.front().height:targets.height;
     // Keep the material attachment and ray budget bounded even at extreme supersampling scales.
     const bool reflections=frame.reflectionOptions[0]!=0 && !queue.opaque.empty() &&
         std::size_t(targets.width)*targets.height<=detail::reflectionSurfacePixels;
@@ -136,8 +138,8 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     }
     if (frame.bloomOptions[1]>.001f) {
         const auto w=(static_cast<unsigned>(width)+1u)/2u,h=(static_cast<unsigned>(height)+1u)/2u;
-        state.bloomPrefilterTarget.ensure(gpu,temporal?w:std::min(w,(targets.width+1u)/2u),
-            temporal?h:std::min(h,(targets.height+1u)/2u));
+        state.bloomPrefilterTarget.ensure(gpu,std::min(w,(resolveWidth+1u)/2u),
+            std::min(h,(resolveHeight+1u)/2u));
         state.bloomTarget.ensure(gpu,w,h);
         frame.resources[3]=state.bloomTarget.srv.index;
     }
@@ -310,15 +312,21 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     if (temporal) {
         state.temporal.slot=1u-state.temporal.slot;
         const auto& history=state.temporal.history[state.temporal.slot];
+        const Float4 historySize{float(resolveWidth),float(resolveHeight),1.f/float(resolveWidth),1.f/float(resolveHeight)};
+        if (historySize!=frame.displaySize) {
+            auto resolveFrame=frame;
+            resolveFrame.displaySize=historySize;
+            bindFrameConstants(gpu,resolveFrame);
+        }
         drawFullscreenTarget(gpu,history,state.temporalResolve.Get());
         frame.resources[2]=history.srv.index;
-        frame.sourceSize=frame.displaySize;
+        frame.sourceSize=historySize;
         frame.upVector[3]=1.f;
         bindFrameConstants(gpu,frame);
         state.temporal.valid=true;
         if (stats) {
             stats->temporalHistoryValid=true;
-            stats->temporalUpscaling=true;
+            stats->temporalUpscaling=resolveWidth>targets.width || resolveHeight>targets.height;
             ++stats->drawCalls;
             ++stats->postPasses;
         }

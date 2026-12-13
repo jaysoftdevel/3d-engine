@@ -255,6 +255,13 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
     const float starVisibility=1.f-twilight*twilight*(3.f-2.f*twilight);
     frame.atmosphere={env.atmosphere.enabled?1.f:0.f,env.storm,env.atmosphere.clouds!=Quality::Off?
         env.atmosphere.cloudCoverage:0.f,env.stars.enabled?std::clamp(env.stars.intensity,0.f,20.f)*starVisibility:0.f};
+    const V3 moon=normalized(env.moon.direction);
+    frame.moonDirectionRadius=vector4(moon,std::clamp(env.moon.angularRadius,.00025f,.2f));
+    frame.celestialOptions={moon.y>0.f?std::clamp(env.moon.intensity,0.f,20.f):0.f,
+        env.explicitSunDisc?1.f:0.f,float(env.stars.seed&0xffffffu),0.f};
+    frame.starBasisX=vector4(matrixRow(env.stars.orientation,0));
+    frame.starBasisY=vector4(matrixRow(env.stars.orientation,1));
+    frame.starBasisZ=vector4(matrixRow(env.stars.orientation,2));
     frame.resources={noIndex,noIndex,targets.srv.index,noIndex};
     const auto panorama=impl.environments.find(env.image.value);
     if (panorama!=impl.environments.end()) {
@@ -317,8 +324,7 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
     frame.windshieldLower=rain.lower;
     frame.windshieldWiper={rain.wiperPhase,0.f,0.f,0.f};
     frame.displayModes={static_cast<unsigned>(settings.toneMapper),settings.antiAliasing==AntiAliasing::FXAA?1u:0u,
-        settings.upscaler==Upscaler::Spatial && settings.renderScale<1.f?1u:0u,
-        settings.sharpening>.001f?1u:0u};
+        0u,settings.sharpening>.001f?1u:0u};
     return frame;
 }
 }
@@ -335,11 +341,17 @@ void Renderer::Impl::drawScene() {
         settings.reflections!=Quality::Off && !settings.wireframe);
     auto& temporal=state.temporal;
     const auto displayWidth=static_cast<unsigned>(outputWidth),displayHeight=static_cast<unsigned>(outputHeight);
-    const bool temporalActive=settings.upscaler==Upscaler::Temporal &&
-        settings.antiAliasing==AntiAliasing::TAA && (width<displayWidth || height<displayHeight);
-    const bool dimensionsChanged=state.scene.width!=width || state.scene.height!=height ||
-        temporal.history.front().width!=displayWidth || temporal.history.front().height!=displayHeight;
-    if (!temporalActive || dimensionsChanged ||
+    const bool belowNative=width<displayWidth || height<displayHeight;
+    const bool temporalActive=settings.antiAliasing==AntiAliasing::TAA;
+    const bool temporalUpscaling=belowNative && settings.upscaler==Upscaler::Temporal;
+    // At native size the motion resolve is TAA. If the player chose spatial
+    // scaling, filter the smaller scene first and keep the scaler separate.
+    const bool internalHistory=belowNative && !temporalUpscaling;
+    const unsigned historyWidth=internalHistory?width:displayWidth;
+    const unsigned historyHeight=internalHistory?height:displayHeight;
+    const bool historyResized=temporal.history.front().width!=historyWidth ||
+        temporal.history.front().height!=historyHeight;
+    if (!temporalActive || historyResized ||
         distance(camera.position,temporal.previousCamera.position)>10.f ||
         dot(normalized(camera.direction),normalized(temporal.previousCamera.direction))<.5f ||
         std::abs(camera.fovDegrees-temporal.previousCamera.fovDegrees)>18.f)
@@ -350,9 +362,10 @@ void Renderer::Impl::drawScene() {
     const auto cameraProjection=perspective(camera.fovDegrees*pi/180.f,float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane);
     const float presentationScale=std::max(float(width)/float(outputWidth),float(height)/float(outputHeight));
     auto frame=makeFrame(*this,camera,environment,settings,cameraProjection*view,view,state.scene,false,presentationScale);
+    frame.displayModes[2]=belowNative && settings.upscaler==Upscaler::Spatial?1u:0u;
     if (temporalActive) {
         temporal.motion.ensure(gpu,width,height);
-        for (auto& history:temporal.history) history.ensure(gpu,displayWidth,displayHeight);
+        for (auto& history:temporal.history) history.ensure(gpu,historyWidth,historyHeight);
         const auto unjittered=frame.viewProjection;
         if (!temporal.valid) {
             temporal.models.clear();

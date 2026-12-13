@@ -279,7 +279,8 @@ int main() {
         darkness.sunIntensity=darkness.ambientIntensity=darkness.fogDensity=0.f;
         darkness.skyColor=darkness.groundColor={0,0,0,1};
         darkness.contactShadows=false;
-        const auto movingLamp=[&](float x,unsigned attachments,bool contactDepth) {
+        const auto movingLamp=[&](float x,unsigned attachments,bool contactDepth,
+                                  unsigned renderWidth=160u,bool upscaled=true,bool spatial=false) {
             renderer.begin({{0,0,-5},{0,0,1},60.f,.08f,std::nullopt},darkness);
             rf::gfx::Material emitter;
             emitter.albedo={0,0,0,1};
@@ -287,10 +288,10 @@ int main() {
             renderer.submit({box,{{x,0,0}},emitter,77});
             renderer.render();
             const auto stats=renderer.statistics();
-            require(stats.temporalUpscaling && stats.temporalHistoryValid && !stats.spatialUpscaling &&
+            require(stats.temporalUpscaling==upscaled && stats.temporalHistoryValid && stats.spatialUpscaling==spatial &&
                 stats.opaqueDepthPrepass==contactDepth && stats.sceneColorAttachments==attachments &&
-                stats.renderWidth==160 && stats.outputWidth==320,
-                "Half-scale Direct3D renders motion and resolves temporal HDR at display size");
+                stats.renderWidth==renderWidth && stats.outputWidth==320,
+                "Direct3D temporal HDR resolves with the selected scene scale and upscaler");
             const auto image=renderer.captureRgba();
             renderer.end();
             platform.present();
@@ -321,6 +322,29 @@ int main() {
         darkness.contactShadows=true;
         renderer.setSettings(temporalSettings);
         movingLamp(0.f,2u,true);
+        temporalSettings.renderScale=.75f;
+        renderer.setSettings(temporalSettings);
+        require(renderer.statistics().temporalHistoryValid,
+            "Changing only the internal scale retains display-sized temporal history");
+        movingLamp(0.f,2u,true,240);
+        darkness.contactShadows=false;
+        temporalSettings.reflections=temporalSettings.shadows=rf::gfx::Quality::Off;
+        temporalSettings.antiAliasing=rf::gfx::AntiAliasing::TAA;
+        temporalSettings.upscaler=rf::gfx::Upscaler::Off;
+        temporalSettings.renderScale=1.f;
+        renderer.setSettings(temporalSettings);
+        const int nativeBefore=brightX(movingLamp(-1.35f,2u,false,320,false));
+        const auto nativeFrame=movingLamp(1.35f,2u,false,320,false);
+        require(nativeBefore>=0,"The native-resolution test needs a visible emitter");
+        const auto nativeDisoccluded=(std::size_t(nativeFrame.height/2)*nativeFrame.width+nativeBefore)*4u;
+        require(nativeFrame.rgba[nativeDisoccluded]<12,"Native-resolution temporal history rejects disocclusions");
+        temporalSettings.renderScale=1.5f;
+        renderer.setSettings(temporalSettings);
+        movingLamp(0.f,2u,false,480,false);
+        temporalSettings.renderScale=.5f;
+        temporalSettings.upscaler=rf::gfx::Upscaler::Spatial;
+        renderer.setSettings(temporalSettings);
+        movingLamp(0.f,2u,false,160,false,true);
 
         rf::gfx::Environment skyline;
         skyline.atmosphere.enabled=true;

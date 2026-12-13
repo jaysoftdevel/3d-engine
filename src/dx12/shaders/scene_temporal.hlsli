@@ -117,6 +117,7 @@ float4 temporalPs(ScreenVertex input) : SV_Target {
     Texture2D<float4> motionImage = ResourceDescriptorHeap[temporalResources.x];
     float2 uv = input.uv + temporalOptions.xy;
     float4 current = image.SampleLevel(clampSampler, uv, 0);
+    if (upVector.w > 1.1) current.rgb = resolveHdr(image, uv, displaySize.zw);
     int2 size = int2(sourceSize.xy);
     int2 pixel = clamp(int2(floor(uv * sourceSize.xy)), 0, size - 1);
     float4 motion = motionImage.Load(int3(pixel, 0));

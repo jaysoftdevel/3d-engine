@@ -33,7 +33,7 @@ Renderer::Impl::Impl(Platform& p,GraphicsSettings s,RendererStartup options):pla
     caps.maxTextureSize=D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     caps.maxAnisotropy=float(D3D12_MAX_MAXANISOTROPY);
     caps.anisotropicFiltering=true;
-    caps.temporalAA=false;
+    caps.temporalAA=true;
     caps.bindlessTextures=true;
     caps.instanceStreaming=true;
     caps.nativeDirect3D12=true;
@@ -70,7 +70,11 @@ SettingsReport Renderer::setSettings(GraphicsSettings s) {
     const auto resolved=resolveSettings(s,impl->caps);
     if (resolved.effective!=impl->report.effective) {
         impl->sceneState->prepareConfiguredPipelines(resolved.effective);
-        resetHistory(false);
+        // A timing-driven change in the internal render size keeps valid
+        // display-sized history. drawScene checks whether history itself resized.
+        auto previous=impl->report.effective;
+        previous.renderScale=resolved.effective.renderScale;
+        if (previous!=resolved.effective) resetHistory(false);
     }
     impl->report=resolved;
     return impl->report;

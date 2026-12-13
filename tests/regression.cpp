@@ -227,7 +227,17 @@ int main(int argc, char **argv) {
         native.temporalAA=false;
         test(resolveSettings(s,native).effective.antiAliasing==AntiAliasing::TAA,
             "subnative Direct3D uses temporal anti-aliasing with the temporal upscaler");
+        native.temporalAA=true;
+        for (const float scale:{1.f,1.5f}) {
+            auto fullSize=s;
+            fullSize.renderScale=scale;
+            fullSize.upscaler=Upscaler::Off;
+            fullSize.antiAliasing=AntiAliasing::TAA;
+            test(resolveSettings(fullSize,native).effective.antiAliasing==AntiAliasing::TAA,
+                "Direct3D temporal anti-aliasing does not depend on resizing the scene");
+        }
         native.nativeDirect3D12=false;
+        native.temporalAA=false;
         test(resolveSettings(s,native).effective.upscaler==Upscaler::Spatial,
             "an unsupported temporal upscaler falls back to spatial reconstruction");
         {
