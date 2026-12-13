@@ -49,8 +49,11 @@ struct Frame {
     Uint4 localReflectionResources{noIndex,0u,0u,0u}; // atlas SRV and grid dimensions
     Float4 localReflectionGrid; // world XZ origin, spacing and minimum probe height
     Float4 localReflectionHeight; // encoded height range
+    Float4 moonDirectionRadius;
+    Float4 celestialOptions; // moon intensity, authored solar disc, star seed, reserved
+    Float4 starBasisX,starBasisY,starBasisZ;
 };
-static_assert(sizeof(Instance)==416 && sizeof(Frame)==944);
+static_assert(sizeof(Instance)==416 && sizeof(Frame)==1024);
 static_assert(sizeof(SceneLight)==96);
 
 inline Float4 vector4(V3 v,float w=0.f) { return {v.x,v.y,v.z,w}; }

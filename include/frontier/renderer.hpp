@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.108";
+inline constexpr const char *Version = "0.5.109";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -232,6 +232,11 @@ struct Starfield {
     unsigned seed=73021;
     Mat4 orientation=Mat4::identity();
 };
+struct MoonDisc {
+    V3 direction{};
+    float angularRadius=.0052f;
+    float intensity{};
+};
 // Extinction at a reference elevation with exponential decay above it.
 struct AerialPerspective {
     float extinctionPerMetre = 0, referenceHeightMetres = 0, scaleHeightMetres = 48;
@@ -271,6 +276,9 @@ struct Environment {
     std::optional<float> reflectionPlaneHeight;
     SpeedEffects speedEffects{};
     bool contactShadows = true;
+    // Sky-only bodies. The moon's lit phase is determined by the sun direction.
+    MoonDisc moon;
+    bool explicitSunDisc=false;
 };
 // A static, yaw-oriented proxy for off-screen reflection rays. Colors are linear.
 struct ReflectionBox {

@@ -175,6 +175,9 @@ void Renderer::Impl::bindSky(unsigned p) {
     vector(p,"skyColor",{environment.skyColor.r,environment.skyColor.g,environment.skyColor.b});
     vector(p,"sun",normalized(environment.sunDirection));
     vector(p,"sunColor",{environment.sunColor.r,environment.sunColor.g,environment.sunColor.b});
+    integer(p,"explicitSunDisc",environment.explicitSunDisc);
+    scalar(p,"solarIntensity",environment.sunIlluminanceLux.value_or(95000.f*environment.sunIntensity)/95000.f);
+    scalar(p,"solarAngularRadius",std::max(.00025f,environment.sunAngularRadius));
     scalar(p,"coverage",environment.atmosphere.cloudCoverage);
     scalar(p,"turbidity",environment.atmosphere.turbidity);
 }

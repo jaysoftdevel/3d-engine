@@ -2,9 +2,9 @@
 namespace rf::gfx::shader {
 inline constexpr char skyDome[]=R"GLSL(
 uniform vec3 skyColor,sun,sunColor;
-uniform float turbidity,coverage,environmentRotation,skyImageWeight;
+uniform float turbidity,coverage,environmentRotation,skyImageWeight,solarIntensity,solarAngularRadius;
 uniform sampler2D skyEquirect;
-uniform int atmosphereEnabled;
+uniform int atmosphereEnabled,explicitSunDisc;
 
 vec3 atmosphericSky(vec3 d){
  float altitude=max(d.y,0.),haze=pow(1.-altitude,3.6),daylight=smoothstep(-.17,.15,sun.y);
@@ -23,17 +23,33 @@ vec3 atmosphericSky(vec3 d){
  float angle=dot(d,sun);
  float glare=pow(max(angle,0.),14.)*.13*turbidity;
  float sunDisc=smoothstep(cos(.0082),cos(.0044),angle)*6.;
- vec3 result=mix(mix(night,day,daylight),twilight,afterglow)+
-     sunColor*(glare+sunDisc)*daylight*(1.-overcast*.92);
+ vec3 result=mix(mix(night,day,daylight),twilight,afterglow);
+ if(explicitSunDisc==0)result+=sunColor*(glare+sunDisc)*daylight*(1.-overcast*.92);
  return mix(result,vec3(.18,.17,.15)*daylight+night*(1.-daylight),1.-smoothstep(-.15,0.,d.y));
+}
+vec3 solarDiscColor(vec3 ray){
+ if(solarIntensity<=0.)return vec3(0);
+ vec3 chord=ray-sun;
+ float squareRadius=solarAngularRadius*solarAngularRadius,distanceSquared=dot(chord,chord);
+ float pixelWidth=max(1e-7,.62*fwidth(distanceSquared));
+ float opacity=1.-smoothstep(squareRadius-pixelWidth,squareRadius+pixelWidth,distanceSquared);
+ float peak=8.*min(1.,(.00465*.00465)/max(squareRadius,pixelWidth));
+ float halo=.29*pow(max(0.,dot(ray,sun)),mix(22.,7.,smoothstep(.27,.96,coverage)));
+ return sunColor*solarIntensity*(opacity*peak+halo)*smoothstep(-.018,.008,ray.y);
 }
 vec3 skyDomeColor(vec3 direction,vec3 flatSky){
  vec3 color=atmosphereEnabled!=0?atmosphericSky(direction):flatSky;
- if(skyImageWeight<=0.)return color;
- float c=cos(-environmentRotation),s=sin(-environmentRotation);
- vec3 d=vec3(c*direction.x+s*direction.z,direction.y,-s*direction.x+c*direction.z);
- vec2 uv=vec2(atan(d.z,d.x)/6.283185+.5,acos(clamp(d.y,-1.,1.))/3.14159265);
- return mix(color,textureLod(skyEquirect,uv,0.).rgb,skyImageWeight);
+ if(skyImageWeight>0.){
+  float c=cos(-environmentRotation),s=sin(-environmentRotation);
+  vec3 d=vec3(c*direction.x+s*direction.z,direction.y,-s*direction.x+c*direction.z);
+  vec2 uv=vec2(atan(d.z,d.x)/6.283185+.5,acos(clamp(d.y,-1.,1.))/3.14159265);
+  vec3 image=textureLod(skyEquirect,uv,0.).rgb;
+  // Keep the photograph's broad color without a second sharp solar highlight.
+  if(explicitSunDisc!=0)image/=1.+max(0.,dot(image,vec3(.2126,.7152,.0722))-.92);
+  color=mix(color,image,skyImageWeight);
+ }
+ if(explicitSunDisc!=0)color+=solarDiscColor(direction);
+ return color;
 }
 )GLSL";
 }

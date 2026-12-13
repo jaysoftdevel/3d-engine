@@ -131,8 +131,7 @@ ComPtr<ID3D12PipelineState> makePipeline(SceneState& state,std::string_view name
 }
 
 bool needsMotionPipelines(const GraphicsSettings& settings) {
-    return settings.renderScale<1.f && settings.upscaler==Upscaler::Temporal &&
-        settings.antiAliasing==AntiAliasing::TAA;
+    return settings.antiAliasing==AntiAliasing::TAA;
 }
 }
 

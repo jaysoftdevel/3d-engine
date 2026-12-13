@@ -10,6 +10,8 @@ in vec2 texcoord;
 uniform sampler3D noiseVolume;
 uniform mat4 invProjection,invView,previousVP,starOrientation;
 uniform float starIntensity;uniform int starSeed,airlessSky;
+uniform vec3 moonDirection;
+uniform float moonAngularRadius,moonIntensity;
 uniform vec3 eye,wind;
 uniform float farDistance,skyTime,cloudDensity,cloudBase,cloudThickness;
 uniform int cloudSteps;
@@ -68,11 +70,34 @@ vec3 stars(vec3 direction){
   vec3 tint=mix(vec3(.70,.82,1.),vec3(1.,.87,.67),random.y);
   result+=tint*energy*(2.+7.*pow(random.z,8.));
  }
- return result*starIntensity*smoothstep(-.022,.008,ray.y);
+ float heightFade=explicitSunDisc!=0?smoothstep(.04,.31,direction.y):smoothstep(-.022,.008,ray.y);
+ return result*starIntensity*heightFade;
+}
+vec3 lunarDisc(vec3 background,vec3 direction){
+ if(moonIntensity<=0.)return background;
+ vec3 offset=direction-moonDirection;
+ float radiusSquared=moonAngularRadius*moonAngularRadius;
+ float distanceSquared=dot(offset,offset),edge=max(1e-7,.55*fwidth(distanceSquared));
+ float opacity=1.-smoothstep(radiusSquared-edge,radiusSquared+edge,distanceSquared);
+ float heightFade=smoothstep(-.008,.06,direction.y);
+ float halo=.025*exp(-distanceSquared/(radiusSquared*13.));
+ vec3 tint=mix(vec3(1.,.79,.61),vec3(.88,.92,1.),smoothstep(.07,.53,moonDirection.y));
+ if(opacity<=0.)return background+tint*(halo*moonIntensity*heightFade);
+ vec3 east=normalize(cross(abs(moonDirection.y)<.98?vec3(0,1,0):vec3(0,0,1),moonDirection));
+ vec3 north=cross(moonDirection,east);
+ vec2 p=vec2(dot(offset,east),dot(offset,north))/moonAngularRadius;
+ float limb=sqrt(max(0.,1.-dot(p,p)));
+ vec3 normal=normalize(east*p.x+north*p.y-moonDirection*limb);
+ float light=.018+.982*sqrt(max(0.,dot(normal,sun)));
+ vec2 maria=p-vec2(-.28,.25),seas=p-vec2(.34,-.14),crater=p-vec2(-.38,-.47);
+ float albedo=.96-.29*exp(-8.*dot(maria,maria))-.22*exp(-14.*dot(seas,seas))+.12*exp(-65.*dot(crater,crater));
+ return mix(background,tint*(moonIntensity*light*albedo),opacity*heightFade*smoothstep(0.,.20,moonIntensity))+
+    tint*(halo*moonIntensity*heightFade);
 }
 void main(){vec4 p=invProjection*vec4(texcoord*2.-1.,1,1);vec3 d=normalize(mat3(invView)*(p.xyz/p.w));vec4 old=previousVP*vec4(d,0);vec2 previousUV=abs(old.w)>.0001?old.xy/old.w*.5+.5:texcoord;vec3 background=skyDomeColor(d,skyColor*.4);
 background+=stars(d);
-if(airlessSky!=0){float disc=smoothstep(cos(.0050),cos(.0043),dot(d,sun));background+=sunColor*disc*12.;}
+background=lunarDisc(background,d);
+if(airlessSky!=0 && explicitSunDisc==0){float disc=smoothstep(cos(.0050),cos(.0043),dot(d,sun));background+=sunColor*disc*12.;}
 if(atmosphereEnabled!=0)background=cloudLayer(background,d);
 color=vec4(clamp(background,vec3(0),vec3(60000)),1);normal=vec4(.5,1,.5,1);surface=vec4(1,0,1,0);motion=vec4(texcoord-previousUV,farDistance,farDistance);}
 )GLSL";
