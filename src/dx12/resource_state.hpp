@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer_internal.hpp"
+#include "../mip_reveal.hpp"
 
 #include <unordered_set>
 
@@ -18,6 +19,7 @@ struct TextureMipSource {
     std::uint64_t requestedFrame{};
     float distance{};
     bool staged;
+    detail::MipReveal mipReveal{};
 };
 struct MeshBounds {
     V3 center;
@@ -79,7 +81,9 @@ bool blockCompressed(const TextureMipSource& source);
 void uploadMip(Device& gpu,const TextureMipSource& source,int level,int top,ID3D12Resource& resource);
 void copyMipTail(Device& gpu,const Texture& old,ID3D12Resource& result,int oldTop,int newTop,int levels);
 void retireTexture(Device& gpu,Texture& texture);
-void publishTexture(Device& gpu,Texture& dst,ComPtr<ID3D12Resource> resource,const TextureMipSource& source,int top);
+void updateTextureViews(Device& gpu,Texture& texture,const TextureMipSource& source,float minLod);
+void publishTexture(Device& gpu,Texture& dst,ComPtr<ID3D12Resource> resource,const TextureMipSource& source,int top,
+                    float minLod=0.f);
 void finishImmediate(Device& gpu,Texture& result,TextureMipSource& source,int top);
 int coarseTop(const TextureMipSource& source,int cap);
 

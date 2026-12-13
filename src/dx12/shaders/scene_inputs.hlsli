@@ -78,8 +78,9 @@ cbuffer Frame : register(b0) {
     uint4 froxelGrid;           // XY columns, depth slices, integration SRV
     float4 froxelOptions;       // range, logarithmic near scale, region count, unused
     uint4 reflectionOptions;   // ray quality, trace width, trace height, reserved
-    float4 postLens;           // focus depth, circle scale in pixels, maximum blur radius, near / far
-    float4 postLensRange;      // near depth and reserved values
+    float4 postLens;           // focus depth, circle scale, maximum blur radius, near / far
+    float4 postLensRange;      // near depth, tap limit, physical lens flag, reserved
+    float4 postMotion;        // shutter fraction, radius in 1080p pixels, tap limit, reserved
     column_major float4x4 sunFarViewProjection;
     float4 sunFarShadow;
     uint4 shadowResources;     // far sun depth SRV

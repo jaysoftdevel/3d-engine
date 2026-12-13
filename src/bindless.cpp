@@ -17,7 +17,7 @@ void Renderer::Impl::initializeBindless() {
                    "layout(bindless_sampler) uniform sampler2D albedoMap,normalMap,ormMap,emissiveMap;"
                    "uniform sampler2D brdfMap;");
     source.insert(source.find('\n') + 1, "#extension GL_ARB_bindless_texture : require\n");
-    schedule(bindlessSceneProgram, false, shader::meshVertex, std::move(source));
+    schedule(bindlessSceneProgram,settings().bindlessTextures && !minimalFrame(),shader::meshVertex,std::move(source));
 }
 void Renderer::Impl::releaseBindlessTable() {
     for (std::size_t n = 0; n < bindlessFallback.size(); ++n)

@@ -16,6 +16,7 @@ constexpr std::size_t meshBudget=3u*1024u*1024u;
 constexpr std::size_t meshLimit=96u*1024u*1024u;
 constexpr std::size_t mipBudget=512u*1024u;
 constexpr unsigned retainFrames=160;
+constexpr unsigned textureMinLod=0x813A;
 
 template<typename T>
 void compactMeshStorage(std::vector<T>& data) {
@@ -121,11 +122,19 @@ TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain levels,bool sr
     case TextureBlocks::None:
         break;
     }
-    for (unsigned c=0;c<4;++c) texture.average[c]=float(levels.back()[c])/255.f;
+    if (levels.empty() && !texture.compression)
+        levels=detail::decompressPreparedBc7Mips(w,h,prepared);
+    const auto packedAverage=levels.empty()?detail::decompressPreparedBc7(1,1,prepared.back()):std::vector<unsigned char>{};
+    const auto& coarsePixel=levels.empty()?packedAverage:levels.back();
+    for (unsigned c=0;c<4;++c) texture.average[c]=float(coarsePixel[c])/255.f;
     texture.averageReady=true;
     const TextureId id{i.nextTexture++};
-    if (i.observer) i.observer->textureCreated(id,w,h,levels.front(),srgb);
-    for (std::size_t level=0;level<levels.size();++level) {
+    if (i.observer) {
+        if (levels.empty()) i.observer->textureCreated(id,w,h,detail::decompressPreparedBc7(w,h,prepared.front()),srgb);
+        else i.observer->textureCreated(id,w,h,levels.front(),srgb);
+    }
+    const auto count=levels.empty()?prepared.size():levels.size();
+    for (std::size_t level=0;level<count;++level) {
         auto data=texture.compression?
             (prepared.empty()?compressTextureBlocks(format,w,h,levels[level]):std::move(prepared[level])):std::move(levels[level]);
         texture.mips.push_back({w,h,std::move(data)});
@@ -224,11 +233,17 @@ void Renderer::Impl::refreshStreamTexture(GpuTexture& t) {
         t.residentBytes=0;
         t.residentMip=static_cast<int>(t.mips.size());
         t.pendingMip=-1;t.uploadedRows=0;
+        t.mipReveal={};
         gl.BindTexture(GL_TEXTURE_2D,t.object);
         gl.TexParameteri(GL_TEXTURE_2D,0x813D,t.residentMip-1);
     }
+    const int previousMip=t.residentMip;
     for (int level=t.residentMip-1;level>=coarse;--level) uploadMip(t,level);
     gl.BindTexture(GL_TEXTURE_2D,t.object);
+    if (t.residentMip<previousMip) {
+        t.mipReveal={};
+        gl.TexParameterf(GL_TEXTURE_2D,textureMinLod,0.f);
+    }
     gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,0x2703);
     gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
     if (caps.anisotropicFiltering)
@@ -304,6 +319,12 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         }
         stats.streamedMeshBytes=streamedMeshBytes;
     }
+    if (!preloadMeshes) for (auto& [id,t]:textures) {
+        (void)id;
+        if (!t.mipReveal.advance(environment.deltaSeconds)) continue;
+        gl.BindTexture(GL_TEXTURE_2D,t.object);
+        gl.TexParameterf(GL_TEXTURE_2D,textureMinLod,t.mipReveal.minLod());
+    }
     std::erase_if(textureRequests,[&](unsigned id){return !textures.contains(id);});
     std::sort(textureRequests.begin(),textureRequests.end(),[&](unsigned a,unsigned b) {
         const auto& x=textures.at(a);
@@ -313,10 +334,16 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
     for (const auto id:textureRequests) {
         auto& t=textures.at(id);
         const int desired=std::max(t.requestedMip,textureMip(t,caps.maxTextureSize));
+        const int previousMip=t.residentMip;
         for (int level=t.residentMip-1;level>=desired;--level) {
             const auto budget=mipBudget-std::min(mipBudget,stats.mipUploadBytes);
             if (t.pendingMip<0 && t.mips[level].bytes.size()<=budget) uploadMip(t,level);
             else if (!uploadMipPart(t,level,budget)) break;
+        }
+        if (t.residentMip<previousMip) {
+            t.mipReveal.promote(previousMip-t.residentMip);
+            gl.BindTexture(GL_TEXTURE_2D,t.object);
+            gl.TexParameterf(GL_TEXTURE_2D,textureMinLod,t.mipReveal.minLod());
         }
     }
     if (frameIndex%32u==0) for (auto& [id,t]:textures) {

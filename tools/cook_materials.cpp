@@ -2,10 +2,13 @@
 #include "jsd/filesystem.hpp"
 
 #include <iostream>
+#include <string_view>
 
 int main(int argc,char** argv) {
     try {
-        if (argc!=3) throw std::invalid_argument("Usage: jsd-cook-materials INPUT_DIRECTORY OUTPUT_DIRECTORY");
+        const bool compact=argc==4 && std::string_view(argv[3])=="--compact-facades";
+        if (argc!=3 && !compact)
+            throw std::invalid_argument("Usage: jsd-cook-materials INPUT_DIRECTORY OUTPUT_DIRECTORY [--compact-facades]");
         const auto source=jsd::utf8_path(argv[1]),output=jsd::utf8_path(argv[2]);
         std::filesystem::create_directories(output);
         unsigned count=0;
@@ -13,7 +16,10 @@ int main(int argc,char** argv) {
             if (!entry.is_regular_file() || entry.path().extension()!=".png") continue;
             auto path=output/entry.path().filename();
             path.replace_extension(".mip");
-            if (jsd::compileMaterialMipmaps(entry.path(),path)) ++count;
+            const auto stem=entry.path().stem().u8string();
+            const bool facade=compact && (stem.starts_with(u8"facade-hd-") || stem.starts_with(u8"facade-urban-"));
+            const auto storage=facade?jsd::MaterialAlbedoStorage::PreferBlocks:jsd::MaterialAlbedoStorage::Pixels;
+            if (jsd::compileMaterialMipmaps(entry.path(),path,storage)) ++count;
         }
         std::cout<<count<<" compiled materials\n";
         return count?0:1;

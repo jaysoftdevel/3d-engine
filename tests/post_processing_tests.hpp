@@ -175,6 +175,28 @@ void postProcessingGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
           "the display shoulder preserves distinct bright neutral values");
     check(orange[0]>orange[1] && orange[1]>orange[2],
           "a bright warm emitter retains color separation at the display gamut boundary");
+    chart.textureQuality=TextureQuality::Low;
+    chart.bloomThreshold=1.f;
+    chart.bloomStrength=.36f;
+    const auto bloomFrame=[&](Quality quality,float exposure) {
+        chart.bloom=quality;
+        chart.exposureCompensation=exposure;
+        renderer.setSettings(chart);
+        auto chip=lamp;
+        chip.emissive={.2f,.012f,.004f,1};
+        renderer.begin(camera,env);
+        renderer.submit({box,{{0,1,2},{.17f,.17f,.17f},0.f},chip,7});
+        renderer.end();
+        return capture();
+    };
+    check(bloomFrame(Quality::High,0.f).rgba==bloomFrame(Quality::Off,0.f).rgba,
+          "HDR bloom leaves sub-threshold scene colors untouched");
+    const auto highBloom=bloomFrame(Quality::High,4.f),highSharp=bloomFrame(Quality::Off,4.f);
+    unsigned coloredHalo=0;
+    for (std::size_t channel=0;channel<highBloom.rgba.size();channel+=4)
+        coloredHalo+=highBloom.rgba[channel]>highSharp.rgba[channel]+3 &&
+            highBloom.rgba[channel]>highBloom.rgba[channel+1]+3;
+    check(coloredHalo>10,"Exposed saturated highlights feed a colored bloom halo");
     settings.toneMapper=ToneMapper::ACES;
     auto speedSettings=GraphicsSettings::minimal();
     speedSettings.antiAliasing=AntiAliasing::Off;

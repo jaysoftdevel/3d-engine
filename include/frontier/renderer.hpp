@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.109";
+inline constexpr const char *Version = "0.5.111";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -359,7 +359,7 @@ struct RendererStartup {
     std::filesystem::path cacheDirectory;
     std::function<void(const ShaderBuildProgress&)> progress;
     ShaderWarmup warmup=ShaderWarmup::All;
-    // Defer optional OpenGL shader variants until after an application-owned opening scene.
+    // Defer unused variants until the application has a responsive loading screen.
     bool deferOptionalWarmup=false;
 };
 struct ShaderCacheStatistics {
@@ -544,6 +544,8 @@ class Renderer {
     // Each level halves the previous dimensions, rounding down with a minimum of one texel.
     TextureId stageTextureMips(int width,int height,PreparedMipChain rgbaLevels,
                                bool srgb=true,bool compress=true,int coarseEdge=32,PreparedMipChain compressed={});
+    // Omit rgbaLevels for a complete JSD-authored BC7 chain. The renderer expands it
+    // on demand when hardware cannot consume it or project capture requires pixels.
     TextureId stageTextureMips(int width,int height,PreparedMipChain rgbaLevels,
                                bool srgb,TextureBlocks,int coarseEdge=32,PreparedMipChain compressed={});
     // Power-of-two maps in albedo (sRGB), normal (linear), and ORM/retention (linear) order.

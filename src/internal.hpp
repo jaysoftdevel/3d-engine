@@ -3,6 +3,7 @@
 #include "frontier/renderer.hpp"
 #include "frontier/culling.hpp"
 #include "gl.hpp"
+#include "mip_reveal.hpp"
 #include "shader_cache.hpp"
 #include "frontier/detail/sample_budget.hpp"
 #include <future>
@@ -81,6 +82,7 @@ struct GpuTexture {
     int pendingMip=-1, uploadedRows=0;
     float requestDistance=0;
     std::size_t residentBytes=0;
+    detail::MipReveal mipReveal;
     // Bindless snapshot: an independent mip-mapped copy whose parameters never change once its handle exists.
     unsigned bindlessObject=0;
     unsigned long long bindlessHandle=0;

@@ -56,6 +56,69 @@ float3 resolveHdr(Texture2D<float4> image, float2 uv, float2 footprint) {
     return (a * weights.x + b * weights.y + c * weights.z + d * weights.w) / dot(weights, 1.0);
 }
 
+float2 shutterMotion(float4 surface) {
+    float2 motion = surface.xy * displaySize.xy * postMotion.x;
+    if (surface.z <= 0.0 || surface.w <= 0.0 || any(!isfinite(motion))) return 0.0;
+    float limit = postMotion.y * displaySize.y / 1080.0;
+    return motion * min(1.0, limit / max(0.001, length(motion)));
+}
+
+float4 motionResolvePs(ScreenVertex input) : SV_Target {
+    Texture2D<float4> image = ResourceDescriptorHeap[resources.z];
+    Texture2D<float4> vectors = ResourceDescriptorHeap[temporalResources.x];
+    uint width, height;
+    vectors.GetDimensions(width, height);
+    int2 dimensions = int2(width, height);
+    float2 uv = input.uv;
+    int2 sourcePixel = clamp(int2(uv * sourceSize.xy), 0, int2(sourceSize.xy) - 1);
+    float4 center = image.Load(int3(sourcePixel, 0));
+    const float alphaFloor = temporalResources.w != 0u ? 0.0 : 0.995;
+    float4 surface = vectors.Load(int3(clamp(int2((uv + temporalOptions.xy) * dimensions), 0, dimensions - 1), 0));
+    float2 motion = shutterMotion(surface);
+    float span = length(motion);
+    [branch] if (span < 0.75 || center.a < alphaFloor) return center;
+    int count = min(int(postMotion.z) / 2, max(2, int(ceil(span * 0.23))));
+    float3 sum = center.rgb;
+    float total = 1.0;
+    float3 revealed = 0.0;
+    float revealedWeight = 0.0, shutterWeight = 1.0;
+    [loop] for (int i = -count; i <= count; ++i) {
+        if (i == 0) continue;
+        float offset = float(i) / float(2 * count);
+        float2 tapUv = uv + motion * offset * displaySize.zw;
+        if (any(tapUv < 0.0) || any(tapUv >= 1.0)) continue;
+        int2 motionPixel = clamp(int2((tapUv + temporalOptions.xy) * dimensions), 0, dimensions - 1);
+        float4 tap = vectors.Load(int3(motionPixel, 0));
+        float kernel = 1.0 - 2.4 * offset * offset;
+        shutterWeight += kernel;
+        float tolerance = max(0.06, surface.w * (0.011 + 0.30 * abs(offset) * span * displaySize.w));
+        int2 pixel = clamp(int2(tapUv * sourceSize.xy), 0, int2(sourceSize.xy) - 1);
+        if (tap.w <= 0.0 || tap.w > surface.w + tolerance * 2.7) {
+            // Integrate limited background coverage for the moving foreground silhouette only.
+            float4 background = image.Load(int3(pixel, 0));
+            if (background.a >= alphaFloor) {
+                revealed += background.rgb * kernel;
+                revealedWeight += kernel;
+            }
+            continue;
+        }
+        if (tap.z <= 0.0) continue;
+        float delta = length(shutterMotion(tap) - motion);
+        float agreement = 1.0 - smoothstep(max(1.25, span * 0.16), max(3.0, span * 0.48), delta);
+        float depth = 1.0 - smoothstep(tolerance, tolerance * 2.7, abs(tap.w - surface.w));
+        float weight = depth * agreement * kernel;
+        if (weight < 0.003) continue;
+        float4 tapColor = image.Load(int3(pixel, 0));
+        if (tapColor.a < alphaFloor) continue;
+        sum += lerp(tapColor.rgb, image.SampleLevel(clampSampler, tapUv, 0).rgb,
+            0.30 * depth * agreement) * weight;
+        total += weight;
+    }
+    float3 shutterColor = lerp(sum / total, revealed / max(0.001, revealedWeight),
+        min(0.16, 0.42 * revealedWeight / shutterWeight));
+    return float4(lerp(center.rgb, shutterColor, smoothstep(0.75, 2.8, span)), center.a);
+}
+
 float lensViewDepth(Texture2D<float> depth, int2 size, float2 uv) {
     int2 pixel = clamp(int2((uv + temporalOptions.xy) * size), int2(0, 0), size - 1);
     float deviceDepth = depth.Load(int3(pixel, 0));
@@ -69,36 +132,44 @@ float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
     depth.GetDimensions(width, height);
     int2 size = int2(width, height);
     float distance = lensViewDepth(depth, size, uv);
-    float defocus = (distance - postLens.x) / max(distance, postLensRange.x);
-    float radius = min(abs(defocus) * postLens.y * displaySize.y, postLens.z);
-    [branch] if (radius < 0.48) return sharp;
+    float scale = postLens.y * (postLensRange.z > 0.0 ? displaySize.y : 1.0);
+    float signedCircle = clamp((1.0 - postLens.x / max(distance, postLensRange.x)) * scale, -postLens.z, postLens.z);
+    float radius = abs(signedCircle);
+    [branch] if (radius < 0.52) return sharp;
     uint count = uint(postLensRange.y);
     float3 sum = sharp;
     float weight = 1.0;
-    float threshold = max(0.035, distance * 0.025);
+    float edge = max(0.04, distance * 0.021);
     float2 direction = float2(0.91, 0.414608);
     [loop] for (uint tap = 0; tap < count; ++tap) {
         float ring = sqrt((float(tap) + 0.5) / float(count));
         float2 sampleUv = saturate(uv + direction * radius * ring * displaySize.zw);
-        float offset = lensViewDepth(depth, size, sampleUv) - distance;
-        // A defocused background must not pull a sharp foreground silhouette into its blur.
-        float visibility = smoothstep(-threshold, -threshold * 0.18, offset);
-        float acrossEdge = defocus < 0.0 ? 0.76 : 0.30;
-        float sampleWeight = visibility * lerp(1.0, acrossEdge,
-            smoothstep(threshold, 3.0 * threshold, offset)) * (1.0 - 0.30 * ring);
-        sum += image.SampleLevel(clampSampler, sampleUv, 0).rgb * sampleWeight;
-        weight += sampleWeight;
         direction = float2(-0.73737 * direction.x - 0.67549 * direction.y,
                             0.67549 * direction.x - 0.73737 * direction.y);
+        float tapDepth = lensViewDepth(depth, size, sampleUv), delta = tapDepth - distance;
+        float tapCircle = clamp((1.0 - postLens.x / max(tapDepth, postLensRange.x)) * scale, -postLens.z, postLens.z);
+        float overlap = smoothstep(radius * ring * 0.42, max(0.54, radius * ring * 0.87), abs(tapCircle));
+        float compatible = smoothstep(-edge * 1.35, -edge * 0.24, delta) *
+            (1.0 - 0.68 * smoothstep(edge, edge * 4.0, delta));
+        float sampleWeight = overlap * compatible * float(tapCircle * signedCircle > 0.0) * (1.0 - 0.34 * ring);
+        if (sampleWeight < 0.003) continue;
+        int2 pixel = clamp(int2(sampleUv * sourceSize.xy), 0, int2(sourceSize.xy) - 1);
+        float3 rgb = lerp(image.Load(int3(pixel, 0)).rgb, image.SampleLevel(clampSampler, sampleUv, 0).rgb,
+            (1.0 - smoothstep(edge * 0.35, edge * 1.9, abs(delta))) * overlap);
+        sum += rgb * sampleWeight;
+        weight += sampleWeight;
     }
-    return lerp(sharp, sum / weight, smoothstep(0.48, 0.95, radius));
+    return lerp(sharp, sum / weight, smoothstep(0.52, 1.14, radius));
 }
 
 float3 bloomPeak(float3 color) {
-    float luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
-    float gain = max(0.0, luminance - bloomOptions.x) / max(0.001, luminance);
-    float peak = max(color.r, max(color.g, color.b));
-    float shoulder = max(0.75, bloomOptions.x * 1.6);
+    color = max(0.0, color);
+    float peak = max(color.r, max(color.g, color.b)) * outputOptions.x;
+    float meter = max(dot(color, float3(0.2126, 0.7152, 0.0722)) * outputOptions.x, 0.70 * peak);
+    float knee = max(0.04, 0.18 * bloomOptions.x);
+    float soft = clamp(meter - bloomOptions.x + knee, 0.0, 2.0 * knee);
+    float gain = max(meter - bloomOptions.x, soft * soft / (4.0 * knee)) / max(0.0001, meter);
+    float shoulder = max(0.85, bloomOptions.x * 2.2);
     return color * (gain / (1.0 + peak * gain / shoulder));
 }
 
@@ -131,21 +202,25 @@ float4 bloomPrefilterPs(ScreenVertex input) : SV_Target {
 }
 
 template<uint Taps>
-float3 bloomRing(Texture2D<float4> image, float2 uv, float2 size) {
+float3 bloomRing(Texture2D<float4> image, float2 uv, float2 pixel) {
+    float3 core = image.SampleLevel(clampSampler, uv, 0).rgb * 0.23;
     float3 blur = 0.0;
+    float2 inner = pixel * (1.3 + 0.45 * effects.w);
+    float2 outer = pixel * (2.9 + 1.1 * effects.w);
     [unroll] for (uint j = 0; j < Taps; ++j) {
         // Each variant has a fixed tap count so the compiler can fold the ring offsets.
         float angle = (j + 0.5) * (2.0 * pi / Taps);
-        float2 offset = float2(cos(angle), sin(angle)) * size;
-        blur += image.SampleLevel(clampSampler, uv + offset, 0).rgb;
+        float2 direction = float2(cos(angle), sin(angle));
+        blur += image.SampleLevel(clampSampler, uv + direction * inner, 0).rgb * 0.57;
+        blur += image.SampleLevel(clampSampler, uv + direction * outer, 0).rgb * 0.20;
     }
-    return blur * (bloomOptions.y / Taps);
+    return (core + blur / Taps) * bloomOptions.y;
 }
 
 float4 bloomPs(ScreenVertex input) : SV_Target {
     Texture2D<float4> image = ResourceDescriptorHeap[firstInstance];
     // Keep the original radius in presentation pixels, independent of bloom buffer resolution.
-    float2 size = max(displaySize.zw, sourceSize.zw) * (1.7 + 0.69 * effects.w);
+    float2 size = max(displaySize.zw, sourceSize.zw);
     float3 halo;
     [branch] if (effects.w >= 4) halo = bloomRing<12>(image, input.uv, size);
     else if (effects.w >= 3) halo = bloomRing<8>(image, input.uv, size);
@@ -248,6 +323,11 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
         }
     }
     color = lensResolve(image, uv, color);
+    [branch] if (speedOptions.x > 0.0001 && temporalResources.z != noImage) {
+        Texture2D<float4> sharpImage = ResourceDescriptorHeap[temporalResources.z];
+        float subject = length((uv - speedSubject.xy) / max(speedSubject.zw, 0.05));
+        color = lerp(color, resolveHdr(sharpImage, uv, footprint), 1.0 - smoothstep(0.98, 1.24, subject));
+    }
     float speedEdge = 0;
     [branch] if (speedOptions.x > 0.0001 || speedOptions.y > 0.0001 || effects.x != 0.0)
         color = speedResolve(image, uv, color, speedEdge);

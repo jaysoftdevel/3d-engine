@@ -1,5 +1,6 @@
 #include "surface_damage_tests.hpp"
 #include "mesh_streaming_tests.hpp"
+#include "texture_mip_tests.hpp"
 #include <frontier/platform.hpp>
 #include <frontier/renderer.hpp>
 #include "../src/dx12/windows_version.hpp"
@@ -31,6 +32,30 @@ int main() {
         rf::gfx::surfaceDamageGraphicsTests(platform,require);
         auto settings=rf::gfx::GraphicsSettings::minimal();
         settings.renderScale=1.f;
+        {
+            rf::gfx::RendererStartup options;
+            options.cacheShaders=false;
+            options.deferOptionalWarmup=true;
+            rf::gfx::Renderer deferred(platform,settings,options);
+            const auto before=deferred.shaderCacheStatistics().compiled;
+            unsigned planned=0;
+            struct YieldWarmup {};
+            try {
+                deferred.warmupDeferredShaders([&](const auto& step) {
+                    planned=step.planned;
+                    if (step.completed==1) throw YieldWarmup{};
+                });
+            } catch (const YieldWarmup&) {}
+            require(planned>1 && deferred.shaderCacheStatistics().compiled==before+1,
+                "Optional Direct3D pipelines can yield after one completed variant");
+            unsigned completed=0;
+            deferred.warmupDeferredShaders([&](const auto& step) {
+                require(step.planned==planned-1,"Native warmup should resume only with unfinished pipelines");
+                completed=step.completed;
+            });
+            require(completed==planned-1 && deferred.shaderCacheStatistics().compiled==before+planned,
+                "Resumed native warmup should compile each remaining pipeline once");
+        }
         rf::gfx::ShaderBuildProgress startupProgress;
         rf::gfx::RendererStartup startup;
         startup.cacheShaders=false;
@@ -44,6 +69,8 @@ int main() {
         require(warmPipelines>=18 && startupProgress.phase=="Graphics ready" &&
                 startupProgress.completed==startupProgress.planned && startupProgress.planned==warmPipelines,
                 "Expected the driving pipeline set to be ready before rendering");
+
+        rf::gfx::textureMipRevealTest(renderer,require);
 
         renderer.begin({{0,0,-4}, {0,0,1}, 60.f, .08f, std::nullopt});
         rf::gfx::Material material;
@@ -478,6 +505,55 @@ int main() {
         }
         require(blurredPixels>100 && sharpSubject>200,"Thin-lens focus should soften the distant scene and keep the subject sharp");
 
+        auto shutterSettings=lensSettings;
+        shutterSettings.depthOfField=rf::gfx::Quality::Off;
+        shutterSettings.motionBlurStrength=1.f;
+        neutral.deltaSeconds=1.f/60.f;
+        auto shutterCamera=focusCamera;
+        shutterCamera.optics.reset();
+        const auto driveShutter=[&](rf::gfx::Quality quality,bool contactPrepass) {
+            shutterSettings.motionBlur=quality;
+            shutterSettings.shadows=contactPrepass?rf::gfx::Quality::High:rf::gfx::Quality::Off;
+            neutral.contactShadows=contactPrepass;
+            renderer.setSettings(shutterSettings);
+            renderer.resetHistory();
+            rf::gfx::FramePixels image;
+            for (float movement : {-.64f,.17f}) {
+                renderer.begin(shutterCamera,neutral);
+                for (int stripe=-7;stripe<=7;++stripe) {
+                    rf::gfx::Material emit;
+                    emit.albedo={0,0,0,1};
+                    emit.emissive=stripe%2?rf::Color{.85f,.85f,.85f,1}:rf::Color{.10f,.10f,.10f,1};
+                    renderer.submit({box,{{movement+float(stripe)*.24f,0.f,.2f},{.24f,1.3f,.1f}},emit,
+                        std::uint64_t(stripe+20)});
+                }
+                rf::gfx::Material subject;
+                subject.albedo={0,0,0,1};
+                subject.emissive={0,1.3f,0,1};
+                renderer.submit({box,{{0,0,-1.f},{.5f,.5f,.1f}},subject,60});
+                renderer.render();
+                if (movement>0.f) {
+                    renderer.waitForGpu();
+                    image=renderer.captureRgba();
+                }
+                renderer.end();
+                platform.present();
+            }
+            require(!renderer.statistics().temporalHistoryValid &&
+                renderer.statistics().opaqueDepthPrepass==contactPrepass,
+                "Motion blur must reuse the opaque attachment or prepass without enabling TAA");
+            return image;
+        };
+        for (const bool contactPrepass : {false,true}) {
+            const auto open=driveShutter(rf::gfx::Quality::High,contactPrepass);
+            const auto sharp=driveShutter(rf::gfx::Quality::Off,contactPrepass);
+            unsigned changed=0;
+            for (std::size_t channel=0;channel<open.rgba.size();channel+=4)
+                changed+=std::abs(int(open.rgba[channel])-int(sharp.rgba[channel]))>5;
+            require(changed>100 && open.rgba[center+1]==sharp.rgba[center+1],
+                "Native motion blur must smooth moving detail while preserving the stationary foreground");
+        }
+
         auto bloomSettings=settings;
         bloomSettings.shadows=rf::gfx::Quality::Off;
         bloomSettings.renderScale=1.f;
@@ -488,8 +564,9 @@ int main() {
         rf::gfx::Environment black;
         black.sunIntensity=black.ambientIntensity=black.fogDensity=0.f;
         black.skyColor=black.groundColor={0,0,0,1};
-        const auto renderEmitter=[&](rf::gfx::Quality quality,float energy) {
+        const auto renderEmitter=[&](rf::gfx::Quality quality,float energy,float exposure=0.f) {
             bloomSettings.bloom=quality;
+            bloomSettings.exposureCompensation=exposure;
             renderer.setSettings(bloomSettings);
             renderer.begin({{0,0,-4},{0,0,1},60.f,.08f,std::nullopt},black);
             rf::gfx::Material emitter;
@@ -507,6 +584,8 @@ int main() {
         };
         require(renderEmitter(rf::gfx::Quality::Ultra,.2f)==renderEmitter(rf::gfx::Quality::Off,.2f),
             "Sub-threshold emitters should retain their original color and produce no halo");
+        require(renderEmitter(rf::gfx::Quality::Ultra,.2f,4.f)!=renderEmitter(rf::gfx::Quality::Off,.2f,4.f),
+            "Bloom threshold should use the exposed brightness of a saturated emitter");
         const auto isolated=renderEmitter(rf::gfx::Quality::Off,24.f);
         const auto bloom=renderEmitter(rf::gfx::Quality::Ultra,24.f);
         unsigned haloPixels=0;

@@ -131,17 +131,20 @@ ComPtr<ID3D12PipelineState> makePipeline(SceneState& state,std::string_view name
 }
 
 bool needsMotionPipelines(const GraphicsSettings& settings) {
-    return settings.antiAliasing==AntiAliasing::TAA;
+    return settings.antiAliasing==AntiAliasing::TAA || (!settings.wireframe && settings.motionBlur!=Quality::Off);
 }
 }
 
 SceneState::SceneState(Device& device,const GraphicsSettings& settings,const RendererStartup& options,
     ShaderCacheStatistics& stats):gpu(device),cache(device,options,stats),root(createRoot(gpu,rootKey)) {
-    const bool warmShadows=options.warmup==ShaderWarmup::All || settings.shadows!=Quality::Off;
-    const bool warmReflections=options.warmup==ShaderWarmup::All || settings.reflections!=Quality::Off;
-    const bool warmOpaqueMotion=options.warmup==ShaderWarmup::All || needsMotionPipelines(settings);
+    const bool all=options.warmup==ShaderWarmup::All;
+    deferredWarmup=all && options.deferOptionalWarmup;
+    const bool eager=all && !deferredWarmup;
+    const bool warmShadows=eager || settings.shadows!=Quality::Off;
+    const bool warmReflections=eager || settings.reflections!=Quality::Off;
+    const bool warmOpaqueMotion=eager || needsMotionPipelines(settings);
     const unsigned meshCount=settings.wireframe?16u:8u;
-    const unsigned planned=8u+meshCount*5u/2u+static_cast<unsigned>(particlePipelines.size())+
+    const unsigned planned=9u+meshCount*5u/2u+static_cast<unsigned>(particlePipelines.size())+
         (warmShadows?static_cast<unsigned>(shadowPipelines.size()):0u)+
         (warmReflections?static_cast<unsigned>(reflectionSurfacePipelines.size()):0u)+
         (warmOpaqueMotion?meshCount/2u:0u)+
@@ -169,6 +172,8 @@ SceneState::SceneState(Device& device,const GraphicsSettings& settings,const Ren
     resolve=makePipeline(*this,"resolve",bytecode(fullscreenVs),resolveShader,outputFormat,Depth::Off);
     progress();
     temporalResolve=makePipeline(*this,"temporal-reconstruct",bytecode(fullscreenVs),bytecode(temporalPs),hdrFormat,Depth::Off);
+    progress();
+    motionResolve=makePipeline(*this,"motion-filter",bytecode(fullscreenVs),bytecode(motionResolvePs),hdrFormat,Depth::Off);
     progress();
     traceReflection=makePipeline(*this,"screen-reflection-trace",bytecode(fullscreenVs),bytecode(screenReflectionPs),
         hdrFormat,Depth::Off);
@@ -213,6 +218,44 @@ SceneState::SceneState(Device& device,const GraphicsSettings& settings,const Ren
     if (options.progress) options.progress({"Graphics ready",planned,stats.loaded,stats.compiled,stats.enabled,planned});
 }
 
+void SceneState::warmupDeferredPipelines(ShaderCacheStatistics& stats,
+    const std::function<void(const ShaderBuildProgress&)>& progress) {
+    if (!deferredWarmup) return;
+    enum class Family { Shadow, Reflection, Motion, ReflectedMotion };
+    struct Pending { Family family; unsigned variant; };
+    std::vector<Pending> pending;
+    const auto append=[&](auto pipelines,Family family) {
+        for (unsigned index=0;index<pipelines.size();++index)
+            if (!pipelines[index]) pending.push_back({family,index});
+    };
+    append(std::span(shadowPipelines),Family::Shadow);
+    append(std::span(reflectionSurfacePipelines),Family::Reflection);
+    append(std::span(opaqueMotionPipelines).first(meshPipelines[8]?opaqueMotionPipelines.size():4u),Family::Motion);
+    append(std::span(reflectiveMotionPipelines),Family::ReflectedMotion);
+    if (pending.empty()) {
+        deferredWarmup=false;
+        return;
+    }
+    const unsigned planned=static_cast<unsigned>(pending.size());
+    const unsigned initiallyCached=stats.loaded,initiallyCompiled=stats.compiled;
+    const auto notify=[&](unsigned completed) {
+        if (progress) progress({"Preparing driving pipelines",completed,stats.loaded-initiallyCached,
+            stats.compiled-initiallyCompiled,stats.enabled,planned});
+    };
+    notify(0);
+    unsigned completed=0;
+    for (const auto& job:pending) {
+        switch (job.family) {
+        case Family::Shadow: shadowPipeline(job.variant); break;
+        case Family::Reflection: reflectionPipeline(job.variant,job.variant<4u); break;
+        case Family::Motion: opaqueMotionPipeline(job.variant<4u?job.variant:job.variant+4u,false); break;
+        case Family::ReflectedMotion: opaqueMotionPipeline(job.variant,true); break;
+        }
+        notify(++completed);
+    }
+    deferredWarmup=false;
+}
+
 void SceneState::prepareConfiguredPipelines(const GraphicsSettings& settings) {
     if (settings.shadows!=Quality::Off)
         for (unsigned index=0;index<shadowPipelines.size();++index) shadowPipeline(index);
@@ -247,6 +290,7 @@ SceneState::~SceneState() {
         sunFar.release(gpu);
         if (bloomPrefilterTarget.color) gpu.retire(std::move(bloomPrefilterTarget.color),bloomPrefilterTarget.srv);
         if (bloomTarget.color) gpu.retire(std::move(bloomTarget.color),bloomTarget.srv);
+        motionFiltered.release(gpu);
         reflectionSurface.release(gpu);
         reflectionTrace.release(gpu);
     } catch (...) {}

@@ -103,12 +103,13 @@ void copyMipTail(Device& gpu,const Texture& old,ID3D12Resource& result,int oldTo
     }
     gpu.transition(old.resource.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,textureRead);
 }
-Descriptor textureView(Device& gpu,ID3D12Resource& resource,DXGI_FORMAT format,unsigned mips) {
+Descriptor textureView(Device& gpu,ID3D12Resource& resource,DXGI_FORMAT format,unsigned mips,float minLod=0.f) {
     D3D12_SHADER_RESOURCE_VIEW_DESC view{};
     view.Format=format;
     view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
     view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     view.Texture2D.MipLevels=mips;
+    view.Texture2D.ResourceMinLODClamp=minLod;
     const auto descriptor=gpu.allocateSrv();
     gpu.device()->CreateShaderResourceView(&resource,&view,descriptor.cpu);
     return descriptor;
@@ -118,14 +119,30 @@ void retireTexture(Device& gpu,Texture& texture) {
     if (texture.resource || texture.srv) gpu.retire(std::move(texture.resource),texture.srv);
     texture={};
 }
-void publishTexture(Device& gpu,Texture& dst,ComPtr<ID3D12Resource> resource,const TextureMipSource& source,int top) {
+void updateTextureViews(Device& gpu,Texture& texture,const TextureMipSource& source,float minLod) {
+    const auto count=texture.resource->GetDesc().MipLevels;
+    const auto srv=textureView(gpu,*texture.resource.Get(),source.viewFormat,count,minLod);
+    Descriptor rawSrv;
+    try {
+        if (source.rawFormat!=source.viewFormat)
+            rawSrv=textureView(gpu,*texture.resource.Get(),source.rawFormat,count,minLod);
+    } catch (...) {
+        gpu.retire({},srv);
+        throw;
+    }
+    // Keep the previous descriptor intact until commands that reference it have completed.
+    if (texture.rawSrv) gpu.retire({},texture.rawSrv);
+    if (texture.srv) gpu.retire({},texture.srv);
+    texture.srv=srv;
+    texture.rawSrv=rawSrv;
+}
+void publishTexture(Device& gpu,Texture& dst,ComPtr<ID3D12Resource> resource,const TextureMipSource& source,int top,
+                    float minLod) {
     gpu.transition(resource.Get(),D3D12_RESOURCE_STATE_COPY_DEST,textureRead);
     Texture next;
     next.resource=std::move(resource);
-    const auto count=static_cast<unsigned>(source.levels.size()-static_cast<std::size_t>(top));
     try {
-        next.srv=textureView(gpu,*next.resource.Get(),source.viewFormat,count);
-        if (source.rawFormat!=source.viewFormat) next.rawSrv=textureView(gpu,*next.resource.Get(),source.rawFormat,count);
+        updateTextureViews(gpu,next,source,minLod);
     } catch (...) {
         retireTexture(gpu,next);
         throw;
@@ -237,7 +254,6 @@ TextureId Renderer::stageTextureMips(int width,int height,PreparedMipChain level
     detail::validateTextureMipChain(width,height,levels,srgb,compression,coarseEdge,prepared);
     compression=detail::compatibleTextureBlocks(compression,levels,prepared);
     const TextureId id{impl->nextTexture++};
-    if (impl->observer) impl->observer->textureCreated(id,width,height,levels.front(),srgb);
     const int cap=std::min(impl->caps.maxTextureSize,textureEdgeLimit(impl->report.effective.textureQuality));
     if (compression==TextureBlocks::BC1) {
         const int coarse=std::min({coarseEdge,cap,textureEdgeLimit(TextureQuality::Lowest)});
@@ -247,10 +263,18 @@ TextureId Renderer::stageTextureMips(int width,int height,PreparedMipChain level
             compression=TextureBlocks::None;
     } else if (compression!=TextureBlocks::None &&
         !supportsMipTops(impl->gpu,width,height,std::min({coarseEdge,cap,32}))) compression=TextureBlocks::None;
+    if (levels.empty() && compression==TextureBlocks::None)
+        levels=detail::decompressPreparedBc7Mips(width,height,prepared);
+    if (impl->observer) {
+        if (levels.empty())
+            impl->observer->textureCreated(id,width,height,detail::decompressPreparedBc7(width,height,prepared.front()),srgb);
+        else impl->observer->textureCreated(id,width,height,levels.front(),srgb);
+    }
+    const auto count=levels.empty()?prepared.size():levels.size();
     std::vector<Mip> mips;
-    mips.reserve(levels.size());
+    mips.reserve(count);
     int w=width,h=height;
-    for (std::size_t level=0;level<levels.size();++level) {
+    for (std::size_t level=0;level<count;++level) {
         auto data=compression==TextureBlocks::None?std::move(levels[level]):
             prepared.empty()?compressTextureBlocks(compression,w,h,levels[level]):std::move(prepared[level]);
         mips.push_back({static_cast<unsigned>(w),static_cast<unsigned>(h),std::move(data)});

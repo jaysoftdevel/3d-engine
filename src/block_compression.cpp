@@ -135,6 +135,66 @@ EncodedBlock encodeBc7(const PixelBlock& source) {
     return bytes;
 }
 
+PixelBlock decodeBc7Mode6(std::span<const unsigned char,16> bytes) {
+    if ((bytes.front()&0x7fu)!=0x40u)
+        throw std::invalid_argument("Expected a JSD-authored BC7 mode 6 block");
+    unsigned offset=7;
+    const auto bits=[&](unsigned count) {
+        const unsigned at=offset/8,shift=offset%8;
+        unsigned value=unsigned(bytes[at])>>shift;
+        if (shift+count>8) value|=unsigned(bytes[at+1])<<(8-shift);
+        offset+=count;
+        return value&((1u<<count)-1u);
+    };
+    Endpoints endpoints;
+    for (unsigned c=0;c<4;++c) {
+        endpoints.low[c]=static_cast<unsigned char>(bits(7)*2u);
+        endpoints.high[c]=static_cast<unsigned char>(bits(7)*2u);
+    }
+    const auto lowBit=bits(1),highBit=bits(1);
+    for (unsigned c=0;c<4;++c) {
+        endpoints.low[c]|=static_cast<unsigned char>(lowBit);
+        endpoints.high[c]|=static_cast<unsigned char>(highBit);
+    }
+    PixelBlock result{};
+    for (unsigned i=0;i<result.size();++i) {
+        const auto weight=bc7Weights[bits(i==0?3u:4u)];
+        for (unsigned c=0;c<4;++c)
+            result[i][c]=static_cast<unsigned char>(
+                ((64-weight)*endpoints.low[c]+weight*endpoints.high[c]+32)/64);
+    }
+    return result;
+}
+
+}
+
+std::vector<unsigned char> detail::decompressPreparedBc7(int width,int height,std::span<const unsigned char> blocks) {
+    if (width<=0 || height<=0 || width>4096 || height>4096 ||
+        blocks.size()!=textureBlockBytes(TextureBlocks::BC7,width,height))
+        throw std::invalid_argument("Invalid JSD-authored BC7 dimensions");
+    std::vector<unsigned char> rgba(std::size_t(width)*height*4u);
+    for (int y=0;y<height;y+=4)
+        for (int x=0;x<width;x+=4) {
+            const auto pixels=decodeBc7Mode6(blocks.first<16>());
+            blocks=blocks.subspan(16);
+            for (int row=0;row<std::min(4,height-y);++row)
+                for (int column=0;column<std::min(4,width-x);++column) {
+                    const auto pixel=std::size_t(y+row)*width+x+column;
+                    std::copy(pixels[row*4+column].begin(),pixels[row*4+column].end(),rgba.data()+pixel*4u);
+                }
+        }
+    return rgba;
+}
+
+PreparedMipChain detail::decompressPreparedBc7Mips(int width,int height,const PreparedMipChain& blocks) {
+    PreparedMipChain levels;
+    levels.reserve(blocks.size());
+    for (const auto& mip:blocks) {
+        levels.push_back(decompressPreparedBc7(width,height,mip));
+        width=std::max(1,width/2);
+        height=std::max(1,height/2);
+    }
+    return levels;
 }
 
 bool supportsTwoChannelNormals(std::span<const unsigned char> rgba) {

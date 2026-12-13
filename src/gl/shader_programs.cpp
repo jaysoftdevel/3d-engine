@@ -64,6 +64,9 @@ const ShaderCacheStatistics& Renderer::shaderCacheStatistics() const {return imp
 
 void Renderer::warmupDeferredShaders(const std::function<void(const ShaderBuildProgress&)>& progress) {
     auto& deferred=impl->deferredPrograms;
+    // A previous warmup may have yielded to the loading screen, or a program
+    // may already have linked during an opening draw.
+    std::erase_if(deferred,[](const auto* pass) { return pass->linked()!=0; });
     if (deferred.empty()) return;
     const auto initial=shaderCacheStatistics();
     const auto planned=static_cast<unsigned>(deferred.size());

@@ -26,6 +26,12 @@ scene mesh, foliage, transparency, particle and display pipelines. Full warmup
 also prepares the shadow pipelines. Debug wireframe variants are created when
 used or when wireframe is selected at startup.
 
+`deferOptionalWarmup` prepares the configured render paths before restoring any
+unused variants. Call `warmupDeferredShaders` from the loading screen to finish
+optional work. The caller can stop between driver operations through its progress
+callback. A later call considers only the programs or pipelines still missing.
+Configured opaque, cutout and glazing materials remain ready for the first draw.
+
 Drivers with single-PSO cache support can restore compiled pipeline blobs from
 LOCALAPPDATA. Each adapter family has a fixed set of filenames. Root signature
 and bytecode fingerprints, payload checksums and Direct3D's compatibility

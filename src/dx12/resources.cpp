@@ -8,11 +8,6 @@
 
 namespace rf::gfx {
 
-void Renderer::warmupDeferredShaders(const std::function<void(const ShaderBuildProgress&)>&) {
-    // The D3D12 backend prepares its standard scene pipeline states up front.
-}
-
-
 using namespace dx12;
 
 void Renderer::Impl::streamResources(bool preloadMeshes) {
@@ -125,6 +120,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         copyMipTail(gpu,current,*smaller.Get(),source.residentTop,top,static_cast<int>(source.levels.size()));
         publishTexture(gpu,current,std::move(smaller),source,top);
         source.residentTop=top;
+        source.mipReveal={};
     };
     std::size_t textureDetail=0;
     auto& disposableTextures=a.disposableTextures;
@@ -140,6 +136,8 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         } else if (source.residentTop<base && a.frame-source.requestedFrame>retainFrames && ambientReductions<8) {
             reduceTexture(id,source,base);
             ++ambientReductions;
+        } else if (!preloadMeshes && source.mipReveal.advance(environment.deltaSeconds)) {
+            updateTextureViews(gpu,textures.at(id),source,source.mipReveal.minLod());
         }
         if (source.residentTop<base) {
             textureDetail+=tailBytes(source,source.residentTop)-tailBytes(source,base);
@@ -159,7 +157,10 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         const auto base=coarseTop(source,cap);
         const auto detailFor=[&](int level,std::size_t bytes) { return level<base?bytes:0u; };
         const auto publish=[&](ComPtr<ID3D12Resource> resource,int top,std::size_t added) {
-            publishTexture(gpu,textures.at(id),std::move(resource),source,top);
+            auto reveal=source.mipReveal;
+            reveal.promote(source.residentTop-top);
+            publishTexture(gpu,textures.at(id),std::move(resource),source,top,reveal.minLod());
+            source.mipReveal=reveal;
             source.residentTop=top;
             textureDetail+=added;
         };

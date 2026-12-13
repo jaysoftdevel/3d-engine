@@ -189,7 +189,7 @@ void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
         current = dof.texture;
     }
     current=applySpeedEffects(current,sharpScene);
-    const unsigned bloom=drawBloom(current);
+    const unsigned bloom=drawBloom(sharpScene);
     gl.UseProgram(tonemapProgram);
     const auto& rain=camera.windshield;
     gl.Uniform4f(uniform(tonemapProgram,"windshieldOptions"),rain.coverage,rain.flowPhase,rain.crosswind,rain.airSpeed);

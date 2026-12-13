@@ -40,7 +40,8 @@ void main(){
     schedule(fogProgram,fog,shader::fullscreen, lighting::volumeFog);
     schedule(fogCompositeProgram,fog,shader::fullscreen,lighting::fogComposite);
     schedule(aerialProgram,true,shader::fullscreen,lighting::aerialFragment);
-    schedule(distanceHazeProgram,driving,shader::fullscreen,lighting::distanceHaze);
+    // The default environment uses this path before an authored aerial profile is supplied.
+    schedule(distanceHazeProgram,!minimalFrame(),shader::fullscreen,lighting::distanceHaze);
     schedule(motionProgram,settings().motionBlur!=Quality::Off,shader::fullscreen, advanced::motionBlur);
     schedule(speedEffectsProgram,warmup==ShaderWarmup::Driving,shader::fullscreen,advanced::speedEffects);
     schedule(taaProgram,temporal,shader::fullscreen, advanced::taa);
@@ -336,7 +337,7 @@ unsigned Renderer::Impl::postAdvanced(unsigned source,unsigned& sharpScene) {
 
     const float shutter = camera.optics ? camera.optics->shutterSeconds : settings().motionBlurStrength / 60.f;
     const float exposureFraction = std::clamp(shutter * environment.motionBlurScale /
-        std::max(.0001f, environment.deltaSeconds), 0.f, 2.5f);
+        std::max(1.f/360.f, environment.deltaSeconds), 0.f, 1.35f);
     if (motionTarget.fbo && historyValid && exposureFraction > 0.f) {
         const auto [postWidth,postHeight]=postDimensions();
         gl.UseProgram(motionProgram);
@@ -345,7 +346,7 @@ unsigned Renderer::Impl::postAdvanced(unsigned source,unsigned& sharpScene) {
         sampler(motionProgram, "surfaceMap", sceneSurface, 2);
         const int quality = int(settings().motionBlur);
         integer(motionProgram, "maxSamples", std::array{0, 7, 11, 19, 25}[quality]);
-        scalar(motionProgram,"maxPixels",std::array{0.f,24.f,40.f,64.f,88.f}[quality]*postHeight/1080.f);
+        scalar(motionProgram,"maxPixels",std::array{0.f,18.f,32.f,48.f,65.f}[quality]*postHeight/1080.f);
         scalar(motionProgram, "exposure", exposureFraction);
         gl.Uniform2f(uniform(motionProgram,"size"),postWidth,postHeight);
         gl.Uniform2f(uniform(motionProgram,"sceneJitter"),jitter[0],jitter[1]);
@@ -420,6 +421,7 @@ unsigned Renderer::Impl::drawBloom(unsigned source) {
         scalar(bloomProgram,"exposureEV",settings().exposureCompensation+(camera.optics&&camera.optics->physicalExposure?float(std::log2(camera.optics->exposureMultiplier())):0));
         integer(bloomProgram,"autoExposure",exposureValid);
         integer(bloomProgram, "first", i == 0);
+        gl.Uniform2f(uniform(bloomProgram,"targetSize"),float(w),float(h));
         gl.BindFramebuffer(GL_FRAMEBUFFER, bloomPyramid[i].fbo);
         gl.Viewport(0, 0, w, h);
         gl.BindVertexArray(fullscreenVao);

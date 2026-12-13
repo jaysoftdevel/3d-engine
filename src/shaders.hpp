@@ -726,30 +726,32 @@ uniform int autoFocus,physicalLens,samples;
 uniform float focusDistance,aperture,maxBlur,lensFocalLength,lensFNumber,lensSensorHeight,imageHeight;
 
 float depthAt(vec2 uv) {
-    float deviceDepth=texture(depthMap,uv+sceneJitter).r;
+    ivec2 size=textureSize(depthMap,0);
+    ivec2 at=clamp(ivec2(floor((uv+sceneJitter)*vec2(size))),ivec2(0),size-1);
+    float deviceDepth=texelFetch(depthMap,at,0).r;
     return depthTerms.y/(deviceDepth*2.-1.+depthTerms.x);
 }
 
 void main() {
     vec3 center=texture(source,texcoord).rgb;
     float depth=depthAt(texcoord);
-    float focus=autoFocus!=0?texelFetch(focusMap,ivec2(0),0).r:focusDistance;
-    float difference=(depth-focus)/max(depth,.08);
+    float focus=max(.08,autoFocus!=0?texelFetch(focusMap,ivec2(0),0).r:focusDistance);
+    float difference=1.-focus/max(depth,.08);
     float scale=aperture*maxBlur;
     if (physicalLens!=0) {
         float denominator=max(lensFNumber*(focus-lensFocalLength)*lensSensorHeight,1e-7);
         scale=.5*lensFocalLength*lensFocalLength*imageHeight/denominator;
     }
-    float radius=min(abs(difference)*scale,maxBlur);
+    float signedCircle=clamp(difference*scale,-maxBlur,maxBlur);
+    float radius=abs(signedCircle);
     // In-focus pixels and subpixel circles require a single scene read.
-    if (radius<.46 || samples<=0) {
+    if (radius<.52 || samples<=0) {
         outputColor=vec4(center,1);
         return;
     }
     vec2 ray=vec2(.91,.414608);
     const mat2 turn=mat2(-.73737,.67549,-.67549,-.73737);
-    float edge=max(.045,depth*.027);
-    float nearBlur=float(difference<0.);
+    float edge=max(.04,depth*.021);
     float taps=float(samples);
     vec3 sum=center;
     float total=1.;
@@ -758,17 +760,21 @@ void main() {
         float ring=sqrt((float(i)+.5)/taps);
         vec2 uv=clamp(texcoord+ray*pixel*(radius*ring),pixel*.5,vec2(1)-pixel*.5);
         ray=turn*ray;
-        float delta=depthAt(uv)-depth;
-        float weight=smoothstep(-edge,-edge*.22,delta);
-        // A strongly defocused foreground can soften its edge. A far blur
-        // never borrows color from a nearer focused object.
-        float across=mix(.44,.82,nearBlur*smoothstep(.65,2.7,radius));
-        weight*=mix(1.,across,smoothstep(edge,edge*3.,delta));
-        weight*=1.-.32*ring;
-        sum+=texture(source,uv).rgb*weight;
+        float tapDepth=depthAt(uv),delta=tapDepth-depth;
+        float tapCircle=clamp((1.-focus/max(tapDepth,.08))*scale,-maxBlur,maxBlur);
+        // A sharp or differently focused surface cannot spill into a blurred silhouette.
+        float overlap=smoothstep(radius*ring*.42,max(.54,radius*ring*.87),abs(tapCircle));
+        float compatible=smoothstep(-edge*1.35,-edge*.24,delta)*
+            (1.-.68*smoothstep(edge,edge*4.,delta));
+        float weight=overlap*compatible*float(tapCircle*signedCircle>0.)*(1.-.34*ring);
+        if(weight<.003) continue;
+        ivec2 at=ivec2(floor(uv/pixel));
+        vec3 tap=mix(texelFetch(source,at,0).rgb,texture(source,uv).rgb,
+            (1.-smoothstep(edge*.35,edge*1.9,abs(delta)))*overlap);
+        sum+=tap*weight;
         total+=weight;
     }
-    outputColor=vec4(mix(center,sum/total,smoothstep(.46,.94,radius)),1);
+    outputColor=vec4(mix(center,sum/total,smoothstep(.52,1.14,radius)),1);
 })GLSL";
 // Read the depth footprint once per vertex of the fullscreen triangle.
 inline const char *tonemapVertex = R"GLSL(#version 460 core

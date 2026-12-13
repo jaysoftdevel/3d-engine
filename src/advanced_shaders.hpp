@@ -85,12 +85,14 @@ void main() {
     float reactive=step(.5,texelFetch(surfaceMap,pixel,0).a);
     vec2 motion=shutterMotion(surface);
     float span=length(motion);
-    if (span<.65 || reactive>.72) return;
+    if (span<.75 || reactive>.5) return;
 
     // Use an odd number of taps so the center is always sampled. More taps resolve long, fast streaks.
-    int radius=min(maxSamples/2,max(1,int(ceil(span*.24))));
+    int radius=min(maxSamples/2,max(2,int(ceil(span*.23))));
     vec3 result=color.rgb;
     float weightSum=1.;
+    vec3 revealed=vec3(0);
+    float revealedWeight=0.,shutterWeight=1.;
     for (int i=-12;i<=12;++i) {
         if(abs(i)>radius || i==0) continue;
         float offset=float(i)/float(2*radius);
@@ -98,20 +100,33 @@ void main() {
         if(any(lessThan(uv,vec2(0))) || any(greaterThan(uv,vec2(1)))) continue;
         ivec2 samplePixel=pixelAt(uv);
         vec4 tap=texelFetch(motionMap,samplePixel,0);
+        float kernel=1.-2.4*offset*offset;
+        shutterWeight+=kernel;
+        if (texelFetch(surfaceMap,samplePixel,0).a>=.5) continue;
+        float tolerance=max(.06,surface.w*(.011+.30*abs(offset)*span/size.y));
+        ivec2 sourcePixel=clamp(ivec2(floor(uv*size)),ivec2(0),ivec2(size)-1);
+        if (tap.w<=0. || tap.w>surface.w+tolerance*2.7) {
+            // A moving foreground uncovers the scenery behind it during the shutter interval.
+            // Bound this coverage separately, so a nearby foreground cannot bleed into a far surface.
+            revealed+=texelFetch(source,sourcePixel,0).rgb*kernel;
+            revealedWeight+=kernel;
+            continue;
+        }
+        if (tap.z<=0.) continue;
         vec2 tapMotion=shutterMotion(tap);
         float difference=length(tapMotion-motion);
-        float agreement=1.-smoothstep(max(1.4,span*.20),max(3.6,span*.58),difference);
-        float tolerance=max(.075,surface.w*(.015+.36*abs(offset)*span/size.y));
-        float depth=1.-smoothstep(tolerance,tolerance*3.4,abs(tap.w-surface.w));
-        float weight=depth*agreement*(1.-step(.5,texelFetch(surfaceMap,samplePixel,0).a))*
-            (1.-1.4*offset*offset);
-        // Near a silhouette use the validated pixel instead of bilinearly pulling in the other surface.
-        ivec2 sourcePixel=clamp(ivec2(floor(uv*size)),ivec2(0),ivec2(size)-1);
-        vec3 sampleColor=mix(texelFetch(source,sourcePixel,0).rgb,texture(source,uv).rgb,depth*agreement);
-        result+=sampleColor*weight;
+        float agreement=1.-smoothstep(max(1.25,span*.16),max(3.,span*.48),difference);
+        float depth=1.-smoothstep(tolerance,tolerance*2.7,abs(tap.w-surface.w));
+        float weight=depth*agreement*kernel;
+        if(weight<.003) continue;
+        // A small reconstruction footprint smooths the shutter without giving an adjacent surface the whole tap.
+        vec3 tapColor=mix(texelFetch(source,sourcePixel,0).rgb,texture(source,uv).rgb,.30*depth*agreement);
+        result+=tapColor*weight;
         weightSum+=weight;
     }
-    color.rgb=mix(color.rgb,result/weightSum,smoothstep(.65,2.5,span)*(1.-reactive));
+    vec3 shutterColor=mix(result/weightSum,revealed/max(.001,revealedWeight),
+        min(.16,.42*revealedWeight/shutterWeight));
+    color.rgb=mix(color.rgb,shutterColor,smoothstep(.75,2.8,span));
 })GLSL";
 inline const std::string taa = std::string(R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;
@@ -255,28 +270,43 @@ void main(){
  color=vec4(clamp(center+(center-(a+b+c+d)*.25)*amount,low,high),1);
 })GLSL";
 inline const char *bloom = R"GLSL(#version 460 core
-in vec2 texcoord;out vec4 color;uniform sampler2D source,exposureMap;uniform float threshold,exposureEV;uniform int first,autoExposure;
+in vec2 texcoord;out vec4 color;uniform sampler2D source,exposureMap;uniform float threshold,exposureEV;
+uniform vec2 targetSize;uniform int first,autoExposure;
+
+vec3 highlight(vec3 value,float exposure) {
+ value=max(value,vec3(0));
+ float peak=max(value.r,max(value.g,value.b))*exposure;
+ float meter=max(dot(value,vec3(.2126,.7152,.0722))*exposure,.70*peak);
+ float knee=max(.04,.18*threshold);
+ float soft=clamp(meter-threshold+knee,0.,2.*knee);
+ float gain=max(meter-threshold,soft*soft/(4.*knee))/max(.0001,meter);
+ float shoulder=max(.85,threshold*2.2);
+ return value*(gain/(1.+peak*gain/shoulder));
+}
 void main(){
- vec2 pixel=1./vec2(textureSize(source,0));
- float exposure=first!=0?exp2(exposureEV)*(autoExposure!=0?texture(exposureMap,vec2(.5)).r:1.):1.;
- float limit=max(.00001,threshold/max(exposure,.00001));
- vec3 sum=vec3(0);
- for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
-  vec3 value=texture(source,texcoord+vec2(x,y)*pixel).rgb;
-  if(first!=0){
-   // Godot glow fades in with peak HDR intensity. Do it per source tap so
-   // a subpixel lamp can feed bloom before the downsample averages it.
-   float peak=max(value.r,max(value.g,value.b));
-   float feed=smoothstep(limit*.82,limit*1.45,peak);
-   value*=feed*peak/max(peak+limit*.65,.00001);
-  }
-  sum+=value;
+ vec2 size=vec2(textureSize(source,0)),pixel=1./size;
+ if(first==0){
+  vec3 sum=texture(source,texcoord).rgb*4.;
+  for(int y=-1;y<=1;y+=2)for(int x=-1;x<=1;x+=2)
+   sum+=texture(source,texcoord+vec2(x,y)*pixel).rgb;
+  color=vec4(sum*.125,1);
+  return;
  }
- color=vec4(clamp(sum/9.,vec3(0),vec3(60000)),1);
+ // Threshold discrete HDR texels before averaging to retain thin emitters.
+ float exposure=exp2(exposureEV)*(autoExposure!=0?texelFetch(exposureMap,ivec2(0),0).r:1.);
+ vec2 scale=size/targetSize,begin=floor(gl_FragCoord.xy)*scale,end=min(begin+scale,size);
+ ivec2 firstPixel=ivec2(begin),lastPixel=ivec2(ceil(end));
+ vec3 sum=vec3(0);
+ for(int y=firstPixel.y;y<lastPixel.y;++y)for(int x=firstPixel.x;x<lastPixel.x;++x){
+  vec2 tap=vec2(x,y);
+  vec2 coverage=min(end,tap+1.)-max(begin,tap);
+  sum+=highlight(texelFetch(source,ivec2(tap),0).rgb,exposure)*coverage.x*coverage.y;
+ }
+ color=vec4(clamp(sum/(scale.x*scale.y),vec3(0),vec3(60000)),1);
 })GLSL";
 inline const char *blur = R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source,smaller;uniform vec2 direction;uniform int combine;
-void main(){vec3 c=texture(source,texcoord).rgb*.227027;c+=(texture(source,texcoord+direction*1.38461538).rgb+texture(source,texcoord-direction*1.38461538).rgb)*.3162162;c+=(texture(source,texcoord+direction*3.23076704).rgb+texture(source,texcoord-direction*3.23076704).rgb)*.07027;if(combine!=0)c+=texture(smaller,texcoord).rgb*.65;color=vec4(clamp(c,vec3(0),vec3(60000)),1);})GLSL";
+void main(){vec3 c=texture(source,texcoord).rgb*.227027;c+=(texture(source,texcoord+direction*1.38461538).rgb+texture(source,texcoord-direction*1.38461538).rgb)*.3162162;c+=(texture(source,texcoord+direction*3.23076704).rgb+texture(source,texcoord-direction*3.23076704).rgb)*.07027;if(combine!=0)c=mix(c,texture(smaller,texcoord).rgb,.29);color=vec4(clamp(c,vec3(0),vec3(60000)),1);})GLSL";
 inline const char *luminance = R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source,depthMap;uniform vec2 sceneJitter;
 void main(){float l=dot(max(texture(source,texcoord).rgb,vec3(0)),vec3(.2126,.7152,.0722));

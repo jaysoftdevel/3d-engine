@@ -115,7 +115,8 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     auto& gpu=state.gpu;
     auto frame=input;
     frame.displaySize={float(width),float(height),1.f/float(width),1.f/float(height)};
-    const bool temporal=frame.temporalResources[0]!=noIndex;
+    const bool motionBuffer=frame.temporalResources[0]!=noIndex;
+    const bool temporal=frame.temporalResources[3]!=0u;
     const auto resolveWidth=temporal?state.temporal.history.front().width:targets.width;
     const auto resolveHeight=temporal?state.temporal.history.front().height:targets.height;
     // Keep the material attachment and ray budget bounded even at extreme supersampling scales.
@@ -151,7 +152,7 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     // Contact shadows need opaque depth while shading. In other scenes, write temporal motion
     // alongside the opaque color and reflection surface so geometry only needs one submission.
     const bool depthPrepass=frame.sceneFeatures[1]!=0 && !queue.opaque.empty();
-    const bool fusedMotion=temporal && !depthPrepass;
+    const bool fusedMotion=motionBuffer && !depthPrepass;
     const bool depthBeforeTranslucency=reflections || (frame.froxelGrid[0]!=0 && queue.lightSpriteStart!=0);
     const bool lateDepth=!depthPrepass && !depthBeforeTranslucency && frame.postLens[2]>0.f;
     if (depthPrepass) frame.sceneFeatures[0]=targets.depthSrv.index;
@@ -197,7 +198,7 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     viewport(commands,0,0,static_cast<int>(targets.width),static_cast<int>(targets.height));
     constexpr auto sampledDepth=D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     if (depthPrepass) {
-        if (temporal) {
+        if (motionBuffer) {
             const auto& motion=state.temporal.motion;
             gpu.transition(motion.color.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
             const auto motionView=motion.view();
@@ -323,7 +324,6 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
         frame.sourceSize=historySize;
         frame.upVector[3]=1.f;
         bindFrameConstants(gpu,frame);
-        state.temporal.valid=true;
         if (stats) {
             stats->temporalHistoryValid=true;
             stats->temporalUpscaling=resolveWidth>targets.width || resolveHeight>targets.height;
@@ -339,6 +339,17 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
             stats->drawCalls+=2;
             stats->bloomPasses+=2;
             stats->postPasses+=2;
+        }
+    }
+    if (frame.postMotion[0]>0.f) {
+        state.motionFiltered.ensure(gpu,resolveWidth,resolveHeight);
+        drawFullscreenTarget(gpu,state.motionFiltered,state.motionResolve.Get());
+        frame.temporalResources[2]=frame.resources[2];
+        frame.resources[2]=state.motionFiltered.srv.index;
+        bindFrameConstants(gpu,frame);
+        if (stats) {
+            ++stats->drawCalls;
+            ++stats->postPasses;
         }
     }
     commands->OMSetRenderTargets(1,&destination,FALSE,nullptr);

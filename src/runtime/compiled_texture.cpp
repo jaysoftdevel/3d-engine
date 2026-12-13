@@ -11,6 +11,7 @@ namespace jsd {
 namespace {
 constexpr std::array<unsigned char,8> legacySignature{'J','S','D','M','I','P','1',0};
 constexpr std::array<unsigned char,8> signature{'J','S','D','M','I','P','2',0};
+constexpr std::array<unsigned char,8> compactSignature{'J','S','D','M','I','P','3',0};
 constexpr unsigned hasAlbedo=1u,hasNormal=2u;
 
 int materialEdge(int edge,int cap) {
@@ -42,14 +43,16 @@ MaterialMipmaps unpack(const Image& image,unsigned count,int cap=4096) {
     return result;
 }
 
-MaterialMipmaps decode(std::span<const unsigned char> bytes,unsigned count,int cap) {
+MaterialMipmaps decode(std::span<const unsigned char> bytes,unsigned count,int cap,MaterialAlbedoStorage storage) {
     if (bytes.size()<12)
         throw std::runtime_error("Truncated compiled material header");
     const bool legacy=std::equal(legacySignature.begin(),legacySignature.end(),bytes.begin());
-    if (!legacy && !std::equal(signature.begin(),signature.end(),bytes.begin()))
+    const bool compact=std::equal(compactSignature.begin(),compactSignature.end(),bytes.begin());
+    if (!legacy && !compact && !std::equal(signature.begin(),signature.end(),bytes.begin()))
         throw std::runtime_error("Invalid compiled material signature");
     const int edge=int(bytes[8])+256*int(bytes[9]);
-    if (edge<2 || edge>4096 || bytes[10]!=count || bytes[11]>(legacy?hasAlbedo:hasAlbedo+hasNormal))
+    if (edge<2 || edge>4096 || bytes[10]!=count || bytes[11]>(legacy?hasAlbedo:hasAlbedo+hasNormal) ||
+        (compact && !(bytes[11]&hasAlbedo)))
         throw std::runtime_error("Invalid compiled material layout");
     const auto flags=bytes[11];
     bytes=bytes.subspan(12);
@@ -60,7 +63,9 @@ MaterialMipmaps decode(std::span<const unsigned char> bytes,unsigned count,int c
         bytes=bytes.subspan(size);
         return data;
     };
-    for (auto& map:result.maps) {
+    // Compact materials keep the same map ordering, with the duplicate RGBA
+    // albedo removed. Its baked BC7 chain remains after the other authored maps.
+    for (auto& map:std::span(result.maps).subspan(compact?1u:0u)) {
         for (int size=edge;size;size/=2) {
             const auto encoded=take(std::size_t(size)*size*4);
             if (size>result.edge) continue;
@@ -83,6 +88,8 @@ MaterialMipmaps decode(std::span<const unsigned char> bytes,unsigned count,int c
     }
     if (flags&hasNormal) decodeBlocks(gfx::TextureBlocks::BC5Normal,result.compressedNormal);
     if (!bytes.empty()) throw std::runtime_error("Unexpected bytes in compiled material");
+    if (compact && storage==MaterialAlbedoStorage::Pixels)
+        result.maps[0]=gfx::detail::decompressPreparedBc7Mips(result.edge,result.edge,result.compressedAlbedo);
     return result;
 }
 }
@@ -92,12 +99,17 @@ MaterialMipmaps loadMaterialMipmaps(const std::filesystem::path& strip,unsigned 
 }
 
 MaterialMipmaps loadMaterialMipmaps(const std::filesystem::path& strip,unsigned count,int maxEdge) {
+    return loadMaterialMipmaps(strip,count,maxEdge,MaterialAlbedoStorage::Pixels);
+}
+
+MaterialMipmaps loadMaterialMipmaps(const std::filesystem::path& strip,unsigned count,int maxEdge,
+                                  MaterialAlbedoStorage storage) {
     if (count!=3u && count!=4u) throw std::invalid_argument("Material strips require three or four maps");
     if (maxEdge<1) throw std::invalid_argument("Material edge limit must be positive");
     auto file=strip;
     file.replace_extension(".mip");
     try {
-        if (assetFileExists(file)) return decode(readAssetFile(file),count,maxEdge);
+        if (assetFileExists(file)) return decode(readAssetFile(file),count,maxEdge,storage);
         return unpack(loadImage(strip),count,maxEdge);
     } catch (const std::exception& error) {
         throw std::runtime_error("Material "+strip.filename().string()+": "+error.what());
@@ -105,6 +117,11 @@ MaterialMipmaps loadMaterialMipmaps(const std::filesystem::path& strip,unsigned 
 }
 
 bool compileMaterialMipmaps(const std::filesystem::path& strip,const std::filesystem::path& output) {
+    return compileMaterialMipmaps(strip,output,MaterialAlbedoStorage::Pixels);
+}
+
+bool compileMaterialMipmaps(const std::filesystem::path& strip,const std::filesystem::path& output,
+                           MaterialAlbedoStorage storage) {
     const auto image=loadImage(strip);
     unsigned count=0;
     for (unsigned candidate:{3u,4u}) {
@@ -134,12 +151,13 @@ bool compileMaterialMipmaps(const std::filesystem::path& strip,const std::filesy
         if (!out.write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size())))
             throw std::runtime_error("Cannot write compiled material");
     };
-    write(signature);
+    const bool compact=opaque && storage==MaterialAlbedoStorage::PreferBlocks;
+    write(compact?compactSignature:signature);
     const std::array<unsigned char,4> layout{static_cast<unsigned char>(material.edge),
         static_cast<unsigned char>(material.edge/256),static_cast<unsigned char>(count),
         static_cast<unsigned char>((opaque?hasAlbedo:0u)|(normalXY?hasNormal:0u))};
     write(layout);
-    for (auto& map:material.maps) {
+    for (auto& map:std::span(material.maps).subspan(compact?1u:0u)) {
         int size=material.edge;
         for (auto& level:map) {
             const auto pitch=std::size_t(size)*4;

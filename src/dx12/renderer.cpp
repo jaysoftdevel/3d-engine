@@ -65,6 +65,9 @@ Renderer::Renderer(Context,GraphicsSettings,RendererStartup) {
 Renderer::~Renderer() = default;
 const Capabilities& Renderer::capabilities() const { return impl->caps; }
 const ShaderCacheStatistics& Renderer::shaderCacheStatistics() const { return impl->shader; }
+void Renderer::warmupDeferredShaders(const std::function<void(const ShaderBuildProgress&)>& progress) {
+    impl->sceneState->warmupDeferredPipelines(impl->shader,progress);
+}
 const SettingsReport& Renderer::settings() const { return impl->report; }
 SettingsReport Renderer::setSettings(GraphicsSettings s) {
     const auto resolved=resolveSettings(s,impl->caps);

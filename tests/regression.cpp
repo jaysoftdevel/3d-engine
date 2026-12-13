@@ -19,6 +19,7 @@
 #include "hair_tests.hpp"
 #include "bindless_tests.hpp"
 #include "mesh_streaming_tests.hpp"
+#include "texture_mip_tests.hpp"
 #include "ray_shadow_tests.hpp"
 #include "meshlet_tests.hpp"
 #include "illumination_tests.hpp"
@@ -412,21 +413,33 @@ int main(int argc, char **argv) {
                 Renderer opening(platform,initial,startup);
                 test(progress.completed==configured && progress.planned==configured,
                     "opening startup links only configured programs before playback");
+                struct YieldWarmup {};
+                const auto beforeYield=opening.shaderCacheStatistics().compiled;
+                bool yielded=false;
+                try {
+                    opening.warmupDeferredShaders([](const ShaderBuildProgress& step) {
+                        if (step.completed==1) throw YieldWarmup{};
+                    });
+                } catch (const YieldWarmup&) { yielded=true; }
+                test(yielded && opening.shaderCacheStatistics().compiled==beforeYield+1,
+                    "driving warmup can yield after one completed program");
+                const auto remaining=full-configured-1u;
                 unsigned completed=0, callbacks=0;
                 bool reportsPlan=true;
                 const auto onDeferred=[&](const ShaderBuildProgress& step) {
-                    reportsPlan &= step.planned==full-configured && step.completed==callbacks;
+                    reportsPlan &= step.planned==remaining && step.completed==callbacks;
                     completed=step.completed;
                     ++callbacks;
                 };
                 opening.warmupDeferredShaders(onDeferred);
-                test(completed==full-configured && reportsPlan,
-                    "driving warmup reports progress for all remaining programs");
+                test(completed==remaining && reportsPlan,
+                    "driving warmup resumes with only the unfinished programs");
                 opening.warmupDeferredShaders(onDeferred);
-                test(callbacks==full-configured+1,"driving warmup does not repeat completed work");
+                test(callbacks==remaining+1u,"driving warmup does not repeat completed work");
                 std::filesystem::remove_all(dir);
             }
             Renderer renderer(platform, GraphicsSettings::legacy());
+            textureMipRevealTest(renderer,test);
             virtualTextureGraphicsTests(renderer,test);
             lightingGraphicsTests(renderer,test);
             antiAliasingGraphicsTests(renderer,test);

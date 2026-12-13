@@ -116,7 +116,7 @@ struct SceneState {
     std::uint64_t rootKey{};
     SceneTargets scene,preview;
     SunTarget sun,sunFar;
-    ColorTarget bloomPrefilterTarget,bloomTarget;
+    ColorTarget bloomPrefilterTarget,bloomTarget,motionFiltered;
     ColorTarget reflectionSurface,reflectionTrace;
     FroxelTarget froxels;
     ComPtr<ID3D12RootSignature> root;
@@ -128,15 +128,17 @@ struct SceneState {
     ComPtr<ID3D12PipelineState> sky,bloomPrefilter,bloom,resolve,integrateFog;
     FrameScratch scratch;
     TemporalState temporal;
-    ComPtr<ID3D12PipelineState> temporalResolve;
+    ComPtr<ID3D12PipelineState> temporalResolve,motionResolve;
     ComPtr<ID3D12PipelineState> traceReflection,compositeReflection;
     std::array<ComPtr<ID3D12PipelineState>,8> motionPipelines;
     std::array<ComPtr<ID3D12PipelineState>,8> opaqueMotionPipelines;
     std::array<ComPtr<ID3D12PipelineState>,4> reflectiveMotionPipelines;
+    bool deferredWarmup{};
     ID3D12PipelineState* motionPipeline(unsigned index);
     ID3D12PipelineState* opaqueMotionPipeline(unsigned index,bool reflective);
     SceneState(Device&,const GraphicsSettings&,const RendererStartup&,ShaderCacheStatistics&);
     ~SceneState();
+    void warmupDeferredPipelines(ShaderCacheStatistics& stats,const std::function<void(const ShaderBuildProgress&)>& progress);
     void prepareConfiguredPipelines(const GraphicsSettings& settings);
     ID3D12PipelineState* pipeline(unsigned index,bool depthReadOnly=false);
     ID3D12PipelineState* reflectionPipeline(unsigned index,bool depthReadOnly);

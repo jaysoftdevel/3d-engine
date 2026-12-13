@@ -191,7 +191,6 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
         }
         unavailable(s.ambientOcclusion,Quality::Off,"Screen-space ambient occlusion");
         unavailable(s.edgeFusion,Quality::Off,"Edge fusion");
-        unavailable(s.motionBlur,Quality::Off,"Velocity-buffer motion blur");
         unavailable(s.subsurfaceScattering,Quality::Off,"Subsurface blur");
         unavailable(s.autoExposure,false,"Automatic exposure");
         unavailable(s.localExposure,0.f,"Local exposure");

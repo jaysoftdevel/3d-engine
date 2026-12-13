@@ -98,8 +98,9 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup)
     if (caps.perAttachmentBlend) {
         std::string oitSource = shader::sceneFragment;
         oitSource.insert(oitSource.find('\n') + 1, "#define JSD_OIT\n");
-        schedule(oitSceneProgram, false, shader::meshVertex, std::move(oitSource));
-        schedule(oitCompositeProgram, false, shader::fullscreen, shader::oitComposite);
+        const bool active=settings().orderIndependentTransparency && !minimalFrame();
+        schedule(oitSceneProgram,active,shader::meshVertex,std::move(oitSource));
+        schedule(oitCompositeProgram,active,shader::fullscreen,shader::oitComposite);
     }
     schedule(shadowProgram,!minimalFrame(),shader::shadowVertex, shader::shadowFragment);
     if (caps.hardwareTessellation) {

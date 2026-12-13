@@ -280,13 +280,16 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
     frame.aerialColor=color4(env.aerial.albedo,1.f/(camera.farPlane>0.f?camera.farPlane:settings.viewDistance));
     frame.rightVector=vector4(matrixRow(view,0),2.f*std::tan(camera.fovDegrees*pi/360.f)/float(targets.height));
     frame.upVector=vector4(matrixRow(view,1),std::max(1.f,presentationScale));
-    frame.outputOptions={std::exp2(settings.exposureCompensation),settings.contrast,settings.saturation,settings.temperature};
+    const float opticalExposure=camera.optics && camera.optics->physicalExposure?
+        float(camera.optics->exposureMultiplier()):1.f;
+    frame.outputOptions={std::exp2(settings.exposureCompensation)*opticalExposure,settings.contrast,
+        settings.saturation,settings.temperature};
     if (!preview && !settings.wireframe && settings.depthOfField!=Quality::Off && settings.maximumBlur>0.f &&
         (camera.optics || settings.aperture>0.f)) {
         const float farPlane=camera.farPlane>0.f?camera.farPlane:settings.viewDistance;
         const float nearPlane=camera.nearPlane;
         float focus=std::max(settings.focusDistance,nearPlane*2.f);
-        float circleScale=settings.aperture*settings.maximumBlur/1080.f;
+        float circleScale=settings.aperture*settings.maximumBlur;
         if (camera.optics) {
             const auto& optics=*camera.optics;
             focus=std::max(optics.focusDistanceMetres.value_or(focus),optics.focalLengthMetres+.001f);
@@ -294,7 +297,8 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
                 (optics.fNumber*(focus-optics.focalLengthMetres)*optics.sensorHeightMetres);
         }
         frame.postLens={focus,circleScale,settings.maximumBlur,nearPlane/farPlane};
-        frame.postLensRange={nearPlane,std::array{0.f,6.f,8.f,10.f,12.f}[int(settings.depthOfField)],0.f,0.f};
+        frame.postLensRange={nearPlane,std::array{0.f,8.f,12.f,16.f,24.f}[int(settings.depthOfField)],
+            camera.optics?1.f:0.f,0.f};
     }
     frame.bloomOptions={settings.bloomThreshold,settings.bloom==Quality::Off?0.f:settings.bloomStrength*env.bloomScale,
         settings.vignette,settings.sharpening};
@@ -343,6 +347,12 @@ void Renderer::Impl::drawScene() {
     const auto displayWidth=static_cast<unsigned>(outputWidth),displayHeight=static_cast<unsigned>(outputHeight);
     const bool belowNative=width<displayWidth || height<displayHeight;
     const bool temporalActive=settings.antiAliasing==AntiAliasing::TAA;
+    const float shutter=camera.optics?camera.optics->shutterSeconds:settings.motionBlurStrength/60.f;
+    const float shutterFraction=std::clamp(shutter*environment.motionBlurScale /
+        std::max(1.f/360.f,environment.deltaSeconds),0.f,1.35f);
+    const bool blurActive=!settings.wireframe && settings.motionBlur!=Quality::Off && shutterFraction>.001f;
+    const bool motionActive=temporalActive || blurActive;
+    if (settings.wireframe || settings.motionBlur==Quality::Off) state.motionFiltered.release(gpu);
     const bool temporalUpscaling=belowNative && settings.upscaler==Upscaler::Temporal;
     // At native size the motion resolve is TAA. If the player chose spatial
     // scaling, filter the smaller scene first and keep the scaler separate.
@@ -351,7 +361,8 @@ void Renderer::Impl::drawScene() {
     const unsigned historyHeight=internalHistory?height:displayHeight;
     const bool historyResized=temporal.history.front().width!=historyWidth ||
         temporal.history.front().height!=historyHeight;
-    if (!temporalActive || historyResized ||
+    const bool motionResized=temporal.motion.width!=width || temporal.motion.height!=height;
+    if (!motionActive || motionResized || (temporalActive && historyResized) ||
         distance(camera.position,temporal.previousCamera.position)>10.f ||
         dot(normalized(camera.direction),normalized(temporal.previousCamera.direction))<.5f ||
         std::abs(camera.fovDegrees-temporal.previousCamera.fovDegrees)>18.f)
@@ -363,47 +374,57 @@ void Renderer::Impl::drawScene() {
     const float presentationScale=std::max(float(width)/float(outputWidth),float(height)/float(outputHeight));
     auto frame=makeFrame(*this,camera,environment,settings,cameraProjection*view,view,state.scene,false,presentationScale);
     frame.displayModes[2]=belowNative && settings.upscaler==Upscaler::Spatial?1u:0u;
-    if (temporalActive) {
+    if (motionActive) {
         temporal.motion.ensure(gpu,width,height);
-        for (auto& history:temporal.history) history.ensure(gpu,historyWidth,historyHeight);
         const auto unjittered=frame.viewProjection;
         if (!temporal.valid) {
             temporal.models.clear();
             temporal.sequence=0;
         }
-        const auto direction=normalized(camera.direction);
-        if (!temporal.valid || distance(camera.position,temporal.jitterAnchor.position)>.002f ||
-            distance(direction,temporal.jitterAnchor.direction)>.00022f ||
-            std::abs(camera.fovDegrees-temporal.jitterAnchor.fovDegrees)>.012f) {
-            temporal.jitterAnchor=camera;
-            temporal.jitterAnchor.direction=direction;
-            temporal.stationaryFrames=0;
-        } else if (temporal.stationaryFrames<16)
-            ++temporal.stationaryFrames;
-        const auto halton=[](unsigned n,unsigned radix) {
-            float value=0.f;
-            for (float weight=1.f;n;n/=radix) {
-                weight/=float(radix);
-                value+=float(n%radix)*weight;
+        frame.temporalResources[0]=temporal.motion.srv.index;
+        if (temporalActive) {
+            for (auto& history:temporal.history) history.ensure(gpu,historyWidth,historyHeight);
+            const auto direction=normalized(camera.direction);
+            if (!temporal.valid || distance(camera.position,temporal.jitterAnchor.position)>.002f ||
+                distance(direction,temporal.jitterAnchor.direction)>.00022f ||
+                std::abs(camera.fovDegrees-temporal.jitterAnchor.fovDegrees)>.012f) {
+                temporal.jitterAnchor=camera;
+                temporal.jitterAnchor.direction=direction;
+                temporal.stationaryFrames=0;
+            } else if (temporal.stationaryFrames<16)
+                ++temporal.stationaryFrames;
+            const auto halton=[](unsigned n,unsigned radix) {
+                float value=0.f;
+                for (float weight=1.f;n;n/=radix) {
+                    weight/=float(radix);
+                    value+=float(n%radix)*weight;
+                }
+                return value;
+            };
+            if (temporal.stationaryFrames<16) {
+                const unsigned sample=temporal.sequence++%16u+1u;
+                auto projection=cameraProjection;
+                frame.temporalOptions[0]=(.5f-halton(sample,2))/float(width);
+                frame.temporalOptions[1]=(.5f-halton(sample,3))/float(height);
+                projection.m[8]-=2.f*frame.temporalOptions[0];
+                projection.m[9]+=2.f*frame.temporalOptions[1];
+                frame.viewProjection=depthConversion(true)*projection*view;
+                frame.inverseViewProjection=inverse(frame.viewProjection);
             }
-            return value;
-        };
-        auto projection=cameraProjection;
-        if (temporal.stationaryFrames<16) {
-            const unsigned sample=temporal.sequence++%16u+1u;
-            frame.temporalOptions[0]=(.5f-halton(sample,2))/float(width);
-            frame.temporalOptions[1]=(.5f-halton(sample,3))/float(height);
-            projection.m[8]-=2.f*frame.temporalOptions[0];
-            projection.m[9]+=2.f*frame.temporalOptions[1];
-            frame.viewProjection=depthConversion(true)*projection*view;
-            frame.inverseViewProjection=inverse(frame.viewProjection);
+            frame.temporalOptions[2]=settings.temporalWeight;
+            frame.temporalResources[1]=temporal.valid?temporal.history[temporal.slot].srv.index:noIndex;
+            frame.temporalResources[3]=1u;
+        }
+        if (blurActive && temporal.valid) {
+            const auto quality=static_cast<unsigned>(settings.motionBlur);
+            frame.postMotion={shutterFraction,std::array{0.f,18.f,32.f,48.f,65.f}[quality],
+                std::array{0.f,7.f,11.f,19.f,25.f}[quality],0.f};
         }
         frame.previousViewProjection=temporal.valid?temporal.previousViewProjection:unjittered;
-        frame.temporalOptions[2]=settings.temporalWeight;
-        frame.temporalResources[0]=temporal.motion.srv.index;
-        frame.temporalResources[1]=temporal.valid?temporal.history[temporal.slot].srv.index:noIndex;
         temporal.previousViewProjection=unjittered;
         temporal.previousCamera=camera;
+    } else {
+        temporal.motion.release(gpu);
     }
     const auto quality=static_cast<unsigned>(settings.shadows);
     auto shadowEdge=std::array{0u,512u,1024u,2048u,3072u}[quality];
@@ -437,8 +458,8 @@ void Renderer::Impl::drawScene() {
     const CullingFrustum cameraFrustum(cameraVisibilityMatrix(camera.position,camera.direction,camera.fovDegrees,
         float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane));
     prepare(state.scratch,*this,draws,camera,settings,&cameraFrustum,sunFrustum?&*sunFrustum:nullptr,height,&stats,
-        temporalActive?&temporal:nullptr,sunFarFrustum?&*sunFarFrustum:nullptr,frame.sunFarShadow[3]*.28f);
-    if (temporalActive) {
+        motionActive?&temporal:nullptr,sunFarFrustum?&*sunFarFrustum:nullptr,frame.sunFarShadow[3]*.28f);
+    if (motionActive) {
         temporal.models.clear();
         for (const auto& candidate:state.scratch.candidates)
             if (candidate.inCamera && !candidate.draw->staticTransform && candidate.draw->objectId &&
@@ -468,7 +489,8 @@ void Renderer::Impl::drawScene() {
     if (settings.gpuProfiling)
         stats.preparationMilliseconds=std::chrono::duration<double,std::milli>(Clock::now()-preparationStart).count();
     renderScene(state,state.scene,frame,queue,gpu.outputView(),0,0,outputWidth,outputHeight,
-        gpu.supportsVrs() && simpleSky && !temporalActive,&stats);
+        gpu.supportsVrs() && simpleSky && !motionActive,&stats);
+    temporal.valid=motionActive;
 }
 
 TextureId Renderer::createMeshPreviews(int tileWidth,int tileHeight,V3 viewFrom,std::span<const MeshPreview> previews) {
