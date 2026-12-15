@@ -118,4 +118,37 @@ void packedBc7UploadTest(Renderer& renderer,Check check) {
     renderer.setSettings(previous);
 }
 
+template<class Check>
+void textureReadAheadTest(Renderer& renderer,Check check) {
+    const auto previous=renderer.settings().requested;
+    auto settings=GraphicsSettings::minimal();
+    settings.textureQuality=TextureQuality::High;
+    renderer.setSettings(settings);
+    const std::vector<unsigned char> finePixels(1024u*1024u*4u,235);
+    const std::vector<unsigned char> previewPixels(128u*128u*4u,110);
+    const auto fine=renderer.stageTexture(1024,1024,finePixels,true,TextureBlocks::None);
+    const auto preview=renderer.stageTexture(128,128,previewPixels,true,TextureBlocks::None);
+    const Camera camera{{0,0,-2},{0,0,1},50.f,.08f};
+    renderer.begin(camera);
+    renderer.requestTexture(preview,1024,1000.f,TexturePriority::LookAhead);
+    renderer.requestTexture(fine,1024,0.f);
+    renderer.end();
+    check(renderer.textureMipReady(preview,1024) && !renderer.textureMipReady(fine,1024) &&
+          renderer.statistics().lookAheadMipUploadBytes>0 &&
+          renderer.statistics().pendingVisibleTextures==1u,
+          "A large visible request leaves upload room for the finer preview of a smaller source");
+    const auto limited=renderer.stageTexture(128,128,previewPixels,true,TextureBlocks::None);
+    renderer.begin(camera);
+    renderer.requestTexture(limited,128,8.f,TexturePriority::LookAhead);
+    renderer.requestTexture(limited,64,6.f);
+    renderer.end();
+    check(renderer.textureMipReady(limited,64) && !renderer.textureMipReady(limited,128),
+          "A forecast cannot increase the edge of a visible request for the same texture");
+    renderer.destroyTexture(limited);
+    renderer.destroyTexture(preview);
+    renderer.destroyTexture(fine);
+    renderer.setSettings(previous);
+    renderer.check();
+}
+
 } // namespace rf::gfx

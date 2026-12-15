@@ -129,7 +129,7 @@ void Renderer::begin(const Camera &camera, const Environment &environment) {
     i.lineCommands.clear();
     i.requestedProbes={};i.activeProbes={};i.fogVolumes.clear();i.contactDepthValid=false;i.scatterCommands.clear();
     for (const auto id:i.textureRequests)
-        if (auto it=i.textures.find(id);it!=i.textures.end()) it->second.requestedMip=-1;
+        if (auto it=i.textures.find(id);it!=i.textures.end()) it->second.demand.queuedFrame=0;
     i.textureRequests.clear();
     for (const auto id:i.meshRequests)
         if (auto it=i.stagedMeshes.find(id);it!=i.stagedMeshes.end()) it->second.requested=false;

@@ -5,3 +5,4 @@ share
 include/Jolt/
 include/SDL2/
 .jsd-update-backups/
+.jsd-operation.lock

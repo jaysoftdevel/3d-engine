@@ -72,6 +72,7 @@ int main() {
                 "Expected the driving pipeline set to be ready before rendering");
 
         rf::gfx::textureMipRevealTest(renderer,require);
+        rf::gfx::textureReadAheadTest(renderer,require);
 
         renderer.begin({{0,0,-4}, {0,0,1}, 60.f, .08f, std::nullopt});
         rf::gfx::Material material;

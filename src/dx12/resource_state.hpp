@@ -2,6 +2,7 @@
 
 #include "renderer_internal.hpp"
 #include "../mip_reveal.hpp"
+#include "../texture_stream_order.hpp"
 
 #include <unordered_set>
 
@@ -15,11 +16,10 @@ struct TextureMipSource {
     std::vector<Mip> levels;
     DXGI_FORMAT storageFormat,viewFormat,rawFormat;
     int coarseEdge;
-    int residentTop,requestedTop;
-    std::uint64_t requestedFrame{};
-    float distance{};
+    int residentTop;
     bool staged;
     detail::MipReveal mipReveal{};
+    detail::TextureDemand demand;
 };
 struct MeshBounds {
     V3 center;
@@ -41,6 +41,7 @@ struct TextureBuild {
     int top{};
     UINT copiedRows{};
     ComPtr<ID3D12Resource> resource;
+    std::uint64_t requestedFrame{};
 };
 struct ResourceState {
     std::unordered_map<unsigned,MeshSource> meshes;
@@ -48,7 +49,8 @@ struct ResourceState {
     std::unordered_map<unsigned,TextureMipSource> textures;
     std::vector<unsigned> meshRequests,textureRequests,disposableMeshes,disposableTextures;
     std::vector<std::pair<float,unsigned>> meshRequestPriorities;
-    std::optional<TextureBuild> pendingTexture;
+    detail::TextureQueues textureRequestQueues;
+    std::array<std::optional<TextureBuild>,2> pendingTextures;
     std::uint64_t frame=1;
 };
 

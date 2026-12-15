@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.116";
+inline constexpr const char *Version = "0.5.117";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -27,6 +27,7 @@ struct VirtualTextureId {
 };
 using PreparedMipChain = std::vector<std::vector<unsigned char>>;
 enum class TextureBlocks { None, BC1, BC5Normal, BC7 };
+enum class TexturePriority { Visible, LookAhead };
 std::vector<unsigned char> compressBc1(int width,int height,std::span<const unsigned char> rgba);
 std::vector<unsigned char> compressTextureBlocks(TextureBlocks,int width,int height,std::span<const unsigned char> rgba);
 // BC5 stores tangent X and Y. Use it only when Z can be reconstructed in the positive hemisphere.
@@ -452,6 +453,8 @@ struct Statistics {
     unsigned localShadowMaps = 0, localShadowUpdates = 0;
     std::size_t streamedMeshBytes = 0, meshUploadBytes = 0, mipUploadBytes = 0, compressedTextureBytes = 0;
     unsigned streamedMeshes = 0, pendingStreamedMeshes = 0;
+    std::size_t lookAheadMipUploadBytes = 0;
+    unsigned pendingVisibleTextures = 0, pendingLookAheadTextures = 0, oldestTextureRequestFrames = 0;
     unsigned virtualPages = 0, virtualPageRequests = 0, virtualPageUploads = 0;
     std::size_t virtualTextureBytes = 0;
     double reflectionMilliseconds = 0, indirectMilliseconds = 0, probeMilliseconds = 0;
@@ -561,7 +564,12 @@ class Renderer {
     // A zero handle means the context lacks GPU feedback support.
     VirtualTextureId stageVirtualTexture(int edge,std::array<PreparedMipChain,3>&& maps);
     void destroyVirtualTexture(VirtualTextureId);
+    // Visible requests retain the quality needed by this frame. Look-ahead requests
+    // share a bounded part of the upload budget and yield to visible use of the same handle.
     void requestTexture(TextureId texture,int edgePixels,float distanceMetres=0);
+    void requestTexture(TextureId texture,int edgePixels,float distanceMetres,TexturePriority priority);
+    // Test the same resolved mip as requestTexture, including the source and device limits.
+    bool textureMipReady(TextureId texture,int edgePixels) const;
     void destroyTexture(TextureId);
     std::pair<int, int> textureDimensions(TextureId) const;
     EnvironmentId createEnvironment(int width, int height, std::span<const float> rgb);

@@ -201,7 +201,7 @@ TextureFormats textureFormats(TextureBlocks format) {
 }
 TextureMipSource rgbaSource(std::vector<Mip> levels,bool srgb,TextureBlocks compression,int coarseEdge,bool staged) {
     const auto format=textureFormats(compression);
-    return {std::move(levels),format.storage,srgb?format.srgb:format.raw,format.raw,coarseEdge,0,0,0,0.f,staged};
+    return {std::move(levels),format.storage,srgb?format.srgb:format.raw,format.raw,coarseEdge,0,staged,{},{}};
 }
 bool supportsMipTops(Device& gpu,int width,int height,int smallestEdge) {
     // Streaming can promote any eligible mip to the top level of its own resource.
@@ -289,6 +289,9 @@ TextureId Renderer::stageTextureMips(int width,int height,PreparedMipChain level
     return id;
 }
 void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres) {
+    requestTexture(id,edgePixels,distanceMetres,TexturePriority::Visible);
+}
+void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres,TexturePriority priority) {
     auto& a=assets(*impl);
     const auto it=a.textures.find(id.value);
     if (it==a.textures.end()) return;
@@ -296,23 +299,24 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres) 
     auto& source=it->second;
     const int cap=std::min(impl->caps.maxTextureSize,textureEdgeLimit(impl->report.effective.textureQuality));
     const int next=mipForEdge(source,std::min(cap,std::max(32,edgePixels)));
-    if (source.requestedFrame!=a.frame) {
-        source.requestedFrame=a.frame;
-        source.distance=distanceMetres;
-        source.requestedTop=next;
-        if (next<source.residentTop) a.textureRequests.push_back(id.value);
-    } else {
-        if (source.requestedTop>=source.residentTop && next<source.residentTop)
-            a.textureRequests.push_back(id.value);
-        source.distance=std::min(source.distance,distanceMetres);
-        source.requestedTop=std::min(source.requestedTop,next);
-    }
+    if (source.demand.request(a.frame,next,source.residentTop,distanceMetres,priority))
+        a.textureRequests.push_back(id.value);
+}
+bool Renderer::textureMipReady(TextureId id,int edgePixels) const {
+    const auto& i=*impl;
+    if (!i.resourceState) return true;
+    const auto& a=*i.resourceState;
+    const auto it=a.textures.find(id.value);
+    if (it==a.textures.end()) return true;
+    const int cap=std::min(i.caps.maxTextureSize,textureEdgeLimit(i.report.effective.textureQuality));
+    const int top=mipForEdge(it->second,std::min(cap,std::max(32,edgePixels)));
+    return it->second.residentTop<=top;
 }
 void Renderer::destroyTexture(TextureId id) {
     auto& a=assets(*impl);
-    if (a.pendingTexture && a.pendingTexture->id==id.value) {
-        impl->gpu.retire(std::move(a.pendingTexture->resource));
-        a.pendingTexture.reset();
+    for (auto& pending:a.pendingTextures) if (pending && pending->id==id.value) {
+        impl->gpu.retire(std::move(pending->resource));
+        pending.reset();
     }
     a.textures.erase(id.value);
     if (const auto it=impl->textures.find(id.value);it!=impl->textures.end()) {

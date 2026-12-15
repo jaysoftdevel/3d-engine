@@ -173,6 +173,9 @@ int Renderer::Impl::textureMip(const GpuTexture& t,int edge) const {
 }
 
 void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres) {
+    requestTexture(id,edgePixels,distanceMetres,TexturePriority::Visible);
+}
+void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres,TexturePriority priority) {
     auto& i=*impl;
     const auto found=i.textures.find(id.value);
     if (found==i.textures.end() || found->second.mips.empty()) return;
@@ -181,12 +184,14 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres) 
     auto& t=found->second;
     const int level=i.textureMip(t,std::max(edgePixels,32));
     t.lastRequested=i.frameIndex;
-    if (t.residentMip<=level) return;
-    if (t.requestedMip<0) {
+    if (t.demand.request(std::uint64_t(i.frameIndex)+1u,level,t.residentMip,distanceMetres,priority))
         i.textureRequests.push_back(id.value);
-        t.requestDistance=distanceMetres;
-    } else t.requestDistance=std::min(t.requestDistance,distanceMetres);
-    t.requestedMip=t.requestedMip<0?level:std::min(level,t.requestedMip);
+}
+bool Renderer::textureMipReady(TextureId id,int edgePixels) const {
+    const auto& i=*impl;
+    const auto found=i.textures.find(id.value);
+    return found==i.textures.end() || found->second.mips.empty() ||
+        found->second.residentMip<=i.textureMip(found->second,std::max(edgePixels,32));
 }
 
 void Renderer::Impl::uploadMip(GpuTexture& t,int level) {
@@ -353,27 +358,33 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         gl.BindTexture(GL_TEXTURE_2D,t.object);
         gl.TexParameterf(GL_TEXTURE_2D,textureMinLod,t.mipReveal.minLod());
     }
-    std::erase_if(textureRequests,[&](unsigned id){return !textures.contains(id);});
-    std::sort(textureRequests.begin(),textureRequests.end(),[&](unsigned a,unsigned b) {
-        const auto& x=textures.at(a);
-        const auto& y=textures.at(b);
-        return x.requestDistance==y.requestDistance?a<b:x.requestDistance<y.requestDistance;
+    const auto requestFrame=std::uint64_t(frameIndex)+1u;
+    const auto resident=[&](unsigned id) { return textures.at(id).residentMip; };
+    detail::orderTextureRequests(textureRequestQueues,textureRequests,requestFrame,[&](unsigned id) {
+        const auto found=textures.find(id);
+        return found==textures.end()?nullptr:&found->second.demand;
+    },resident);
+    detail::shareTextureBudget(textureRequestQueues,mipBudget,stats,[&](unsigned lane,std::size_t budget) {
+        const auto finish=stats.mipUploadBytes+budget;
+        for (const auto& entry:textureRequestQueues[lane]) {
+            if (stats.mipUploadBytes>=finish) break;
+            auto& t=textures.at(entry.second);
+            const int desired=std::max(t.demand.level,textureMip(t,caps.maxTextureSize));
+            const int previousMip=t.residentMip;
+            for (int level=t.residentMip-1;level>=desired;--level) {
+                const auto remaining=finish-stats.mipUploadBytes;
+                if (t.pendingMip<0 && uploadedMipBytes(t,t.mips[level])<=remaining) uploadMip(t,level);
+                else if (!uploadMipPart(t,level,remaining)) break;
+            }
+            if (t.residentMip<previousMip) {
+                t.mipReveal.promote(previousMip-t.residentMip);
+                gl.BindTexture(GL_TEXTURE_2D,t.object);
+                gl.TexParameterf(GL_TEXTURE_2D,textureMinLod,t.mipReveal.minLod());
+            }
+        }
     });
-    for (const auto id:textureRequests) {
-        auto& t=textures.at(id);
-        const int desired=std::max(t.requestedMip,textureMip(t,caps.maxTextureSize));
-        const int previousMip=t.residentMip;
-        for (int level=t.residentMip-1;level>=desired;--level) {
-            const auto budget=mipBudget-std::min(mipBudget,stats.mipUploadBytes);
-            if (t.pendingMip<0 && uploadedMipBytes(t,t.mips[level])<=budget) uploadMip(t,level);
-            else if (!uploadMipPart(t,level,budget)) break;
-        }
-        if (t.residentMip<previousMip) {
-            t.mipReveal.promote(previousMip-t.residentMip);
-            gl.BindTexture(GL_TEXTURE_2D,t.object);
-            gl.TexParameterf(GL_TEXTURE_2D,textureMinLod,t.mipReveal.minLod());
-        }
-    }
+    detail::countPendingTextures(textureRequestQueues,requestFrame,stats,
+        [&](unsigned id)->auto& { return textures.at(id).demand; },resident);
     if (frameIndex%32u==0) for (auto& [id,t]:textures) {
         (void)id;
         if (t.mips.empty() || frameIndex-t.lastRequested<=retainFrames ||

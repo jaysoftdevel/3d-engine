@@ -103,17 +103,23 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
 
     const int cap=std::min(caps.maxTextureSize,textureEdgeLimit(report.effective.textureQuality));
     const auto desiredTop=[&](const TextureMipSource& source) {
-        return std::max(mipForEdge(source,cap),source.requestedTop);
+        return std::max(mipForEdge(source,cap),source.demand.level);
     };
-    const auto cancelPending=[&] {
-        gpu.retire(std::move(a.pendingTexture->resource));
-        a.pendingTexture.reset();
+    const auto cancelPending=[&](auto& pending) {
+        gpu.retire(std::move(pending->resource));
+        pending.reset();
     };
-    if (a.pendingTexture) {
-        const auto& build=*a.pendingTexture;
-        const auto found=a.textures.find(build.id);
-        if (found==a.textures.end() || found->second.requestedFrame!=a.frame ||
-            desiredTop(found->second)>build.top) cancelPending();
+    for (auto& pending:a.pendingTextures) if (pending) {
+        const auto found=a.textures.find(pending->id);
+        if (found==a.textures.end() || mipForEdge(found->second,cap)>pending->top) {
+            cancelPending(pending);
+            continue;
+        }
+        if (found->second.demand.frame==a.frame && desiredTop(found->second)<=pending->top)
+            pending->requestedFrame=a.frame;
+        // Turning the camera or renewing a sparse forecast need not discard rows
+        // already submitted. Noncurrent partial textures never consume bandwidth.
+        if (a.frame-pending->requestedFrame>12u) cancelPending(pending);
     }
     const auto reduceTexture=[&](unsigned id,TextureMipSource& source,int top) {
         auto& current=textures.at(id);
@@ -132,9 +138,10 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         const int base=coarseTop(source,cap);
         const int allowed=mipForEdge(source,cap);
         if (source.residentTop<allowed) {
-            if (a.pendingTexture && a.pendingTexture->id==id) cancelPending();
+            for (auto& pending:a.pendingTextures)
+                if (pending && pending->id==id) cancelPending(pending);
             reduceTexture(id,source,allowed);
-        } else if (source.residentTop<base && a.frame-source.requestedFrame>retainFrames && ambientReductions<8) {
+        } else if (source.residentTop<base && a.frame-source.demand.frame>retainFrames && ambientReductions<8) {
             reduceTexture(id,source,base);
             ++ambientReductions;
         } else if (!preloadMeshes && source.mipReveal.advance(environment.deltaSeconds)) {
@@ -142,20 +149,27 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         }
         if (source.residentTop<base) {
             textureDetail+=tailBytes(source,source.residentTop)-tailBytes(source,base);
-            if (source.requestedFrame!=a.frame) disposableTextures.push_back(id);
+            if (source.demand.frame!=a.frame &&
+                std::ranges::none_of(a.pendingTextures,[&](const auto& pending) { return pending && pending->id==id; }))
+                disposableTextures.push_back(id);
         }
     }
-    std::erase_if(a.textureRequests,[&](unsigned id){return !a.textures.contains(id);});
-    std::ranges::sort(a.textureRequests,[&](unsigned x,unsigned y){
-        const auto left=a.textures.at(x).distance,right=a.textures.at(y).distance;
-        return left==right?x<y:left<right;
-    });
-    std::size_t budget=textureBudget;
-    for (const auto id:a.textureRequests) {
-        if (a.pendingTexture && a.pendingTexture->id!=id) continue;
+    const auto resident=[&](unsigned id) { return a.textures.at(id).residentTop; };
+    detail::orderTextureRequests(a.textureRequestQueues,a.textureRequests,a.frame,[&](unsigned id) {
+        const auto found=a.textures.find(id);
+        return found==a.textures.end()?nullptr:&found->second.demand;
+    },resident);
+    std::array<unsigned,2> allocations{};
+    const auto streamTexture=[&](unsigned id,unsigned lane,std::size_t& budget) {
         auto& source=a.textures.at(id);
         const auto goal=desiredTop(source);
         const auto base=coarseTop(source,cap);
+        const auto locatePending=[&]() -> std::optional<TextureBuild>& {
+            for (auto& pending:a.pendingTextures)
+                if (pending && pending->id==id) return pending;
+            return a.pendingTextures[lane];
+        };
+        auto& pending=locatePending();
         const auto detailFor=[&](int level,std::size_t bytes) { return level<base?bytes:0u; };
         const auto publish=[&](ComPtr<ID3D12Resource> resource,int top,std::size_t added) {
             auto reveal=source.mipReveal;
@@ -166,11 +180,14 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             textureDetail+=added;
         };
         while (budget && source.residentTop>goal) {
+            const bool continuing=pending && pending->id==id;
             int newTop=source.residentTop-1;
             const auto& nextMip=source.levels[static_cast<std::size_t>(newTop)];
             auto uploadBytes=nextMip.data.size();
             auto added=detailFor(newTop,uploadBytes);
-            if (!a.pendingTexture && uploadBytes<=budget) {
+            const unsigned allocationLimit=lane==0u?24u:8u;
+            if (!continuing && allocations[lane]>=allocationLimit) break;
+            if (!continuing && uploadBytes<=budget) {
                 // Promote a complete group with one allocation, one tail copy and one publication.
                 while (newTop>goal) {
                     const auto bytes=source.levels[static_cast<std::size_t>(newTop-1)].data.size();
@@ -181,14 +198,16 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
                     added+=detail;
                 }
             }
-            if (!a.pendingTexture && uploadBytes>budget) {
+            if (!continuing && uploadBytes>budget) {
                 const auto rows=blockCompressed(source)?(nextMip.height+3u)/4u:nextMip.height;
-                if (uploadBytes/rows>budget) break;
+                if (uploadBytes/rows>budget || (pending && pending->requestedFrame==a.frame)) break;
+                // Idle partial work cannot block a new view that needs this lane.
+                if (pending) cancelPending(pending);
             }
             if (textureDetail+added>detailLimit && !textureVictimsSorted) {
                 std::ranges::sort(disposableTextures,[&](unsigned x,unsigned y){
                     const auto& left=a.textures.at(x);const auto& right=a.textures.at(y);
-                    return left.requestedFrame==right.requestedFrame?x<y:left.requestedFrame>right.requestedFrame;
+                    return left.demand.frame==right.demand.frame?x<y:left.demand.frame>right.demand.frame;
                 });
                 textureVictimsSorted=true;
             }
@@ -201,8 +220,9 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
                 reduceTexture(victim,other,to);
             }
             if (textureDetail+added>detailLimit) break;
-            if (!a.pendingTexture) {
+            if (!continuing) {
                 auto resource=newTexture(gpu,source,newTop);
+                ++allocations[lane];
                 copyMipTail(gpu,textures.at(id),*resource.Get(),source.residentTop,newTop,
                     static_cast<int>(source.levels.size()));
                 if (uploadBytes<=budget) {
@@ -218,9 +238,9 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
                     publish(std::move(resource),newTop,added);
                     continue;
                 }
-                a.pendingTexture.emplace(TextureBuild{id,newTop,0,std::move(resource)});
+                pending.emplace(TextureBuild{id,newTop,0,std::move(resource),a.frame});
             }
-            auto& build=*a.pendingTexture;
+            auto& build=*pending;
             const auto copy=rowsFor(gpu,*build.resource.Get(),0);
             const auto rows=static_cast<UINT>(std::min<std::size_t>(copy.rows-build.copiedRows,budget/copy.rowBytes));
             if (!rows) break;
@@ -231,11 +251,36 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             build.copiedRows+=rows;
             if (build.copiedRows<copy.rows) break;
             auto resource=std::move(build.resource);
-            a.pendingTexture.reset();
+            pending.reset();
             publish(std::move(resource),newTop,added);
+            // A promotion may finish from the other lane after the material
+            // enters the viewport. Further levels will use its current lane.
+            if (&pending!=&a.pendingTextures[lane]) break;
         }
-        if (a.pendingTexture || !budget) break;
-    }
+    };
+    detail::shareTextureBudget(a.textureRequestQueues,textureBudget,stats,[&](unsigned lane,std::size_t budget) {
+        // Finish a used partial resource first. Small complete requests can
+        // still run in either lane even while a large texture is being built.
+        unsigned resumed=0;
+        for (auto& pending:a.pendingTextures) {
+            if (!pending) continue;
+            const auto id=pending->id;
+            const auto& source=a.textures.at(id);
+            if (source.demand.frame!=a.frame || detail::textureQueue(source.demand.priority)!=lane ||
+                desiredTop(source)>pending->top) continue;
+            streamTexture(id,lane,budget);
+            ++resumed;
+        }
+        for (const auto& entry:a.textureRequestQueues[lane]) {
+            if (!budget) break;
+            const auto id=entry.second;
+            if (resumed && std::ranges::any_of(a.pendingTextures,[&](const auto& pending) {
+                return pending && pending->id==id; })) continue;
+            streamTexture(id,lane,budget);
+        }
+    });
+    detail::countPendingTextures(a.textureRequestQueues,a.frame,stats,
+        [&](unsigned id)->auto& { return a.textures.at(id).demand; },resident);
     a.textureRequests.clear();
     ++a.frame;
 

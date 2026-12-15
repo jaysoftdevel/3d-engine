@@ -5,6 +5,7 @@
 #include "frontier/detail/light_clusters.hpp"
 #include "gl.hpp"
 #include "mip_reveal.hpp"
+#include "texture_stream_order.hpp"
 #include "shader_cache.hpp"
 #include "frontier/detail/sample_budget.hpp"
 #include <future>
@@ -80,9 +81,9 @@ struct GpuTexture {
     std::vector<Mip> mips;
     unsigned compression=0, lastRequested=0;
     bool softwareBc7=false;
-    int residentMip=-1, requestedMip=-1, coarseEdge=32;
+    int residentMip=-1, coarseEdge=32;
     int pendingMip=-1, uploadedRows=0;
-    float requestDistance=0;
+    detail::TextureDemand demand;
     std::size_t residentBytes=0;
     detail::MipReveal mipReveal;
     // Bindless snapshot: an independent mip-mapped copy whose parameters never change once its handle exists.
@@ -618,6 +619,7 @@ struct Renderer::Impl {
     std::unordered_set<unsigned> residentStreamedMeshes;
     std::vector<unsigned> meshRequests, textureRequests;
     std::vector<std::pair<float,unsigned>> meshRequestPriorities;
+    detail::TextureQueues textureRequestQueues;
     std::size_t streamedMeshBytes=0;
     bool bc1=false, bc1Srgb=false;
     struct VirtualPage {

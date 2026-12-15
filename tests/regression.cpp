@@ -442,6 +442,7 @@ int main(int argc, char **argv) {
             Renderer renderer(platform, GraphicsSettings::legacy());
             textureMipRevealTest(renderer,test);
             packedBc7UploadTest(renderer,test);
+            textureReadAheadTest(renderer,test);
             virtualTextureGraphicsTests(renderer,test);
             lightingGraphicsTests(renderer,test);
             lowBeamGraphicsTests(renderer,test);
