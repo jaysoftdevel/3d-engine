@@ -2,9 +2,42 @@
 #include <string>
 #include <jsd/engine.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <fstream>
 #include "process_id.hpp"
+template<class Check>
+void compactSurfaceDepthTests(Check check,rf::gfx::Renderer& renderer) {
+    using namespace rf::gfx;
+    const auto original=renderer.settings().requested;
+    renderer.setSettings(GraphicsSettings::minimal());
+    Environment environment;
+    environment.ambientIntensity=environment.sunIntensity=environment.fogDensity=0.f;
+    environment.skyColor=environment.groundColor={0,0,0,1};
+    const auto render=[&](AlphaMode mode,float opacity) {
+        renderer.begin({{0,0,0},{0,0,1},56.f,.08f},environment);
+        Material backdrop,front;
+        backdrop.emissive={3,0,0,1};
+        front.emissive={0,3,0,1};
+        front.alphaMode=mode;
+        front.albedo.a=opacity;
+        renderer.primitive(Primitive::Box,{{0,0,6},{7,7,.2f}},backdrop);
+        renderer.primitive(Primitive::Box,{{0,0,3},{3,3,.2f}},front);
+        renderer.end();
+        renderer.check();
+        const auto frame=renderer.captureRgba();
+        const auto center=(std::size_t(frame.height/2)*frame.width+frame.width/2)*4;
+        return std::array{int(frame.rgba[center]),int(frame.rgba[center+1])};
+    };
+    const auto holes=render(AlphaMode::Mask,0.f);
+    const auto leaves=render(AlphaMode::Mask,1.f);
+    const auto glass=render(AlphaMode::Blend,.45f);
+    const auto solid=render(AlphaMode::Opaque,0.f);
+    check(holes[0]>180 && holes[1]<5 && leaves[1]>180 && leaves[0]<5 &&
+        glass[0]>50 && glass[1]>50 && solid[1]>180 && solid[0]<5,
+        "compact opaque depth leaves cutouts open and preserves blended glass coverage");
+    renderer.setSettings(original);
+}
 template<class Check>void minimalSettingsTests(Check check){using namespace rf::gfx;auto s=GraphicsSettings::minimal();check(s.viewDistance==320&&s.textureQuality==TextureQuality::Lowest&&s.renderScale==1,"minimal extends visibility fourfold with native output and lowest textures");check(textureEdgeLimit(TextureQuality::Lowest)==64&&textureEdgeLimit(TextureQuality::Low)==512&&int(TextureQuality::Ultra)==3,"lowest texture budget preserves existing quality IDs and limits");Capabilities c;c.maxTextureSize=256;auto r=resolveSettings(GraphicsSettings::high(),c);check(r.effective.textureQuality==TextureQuality::Lowest,"small texture capability selects actual lowest supported tier");std::string error;auto p=std::filesystem::temp_directory_path()/("jsd-minimal-settings-"+std::to_string(jsdTestProcessId()));check(saveSettings(p,s,error),"lowest texture settings save");auto restored=GraphicsSettings::high();check(loadSettings(p,restored,error)&&restored==s,"lowest texture settings roundtrip");std::filesystem::remove(p);}
 template<class Check>
 void minimalLightFalloffTest(Check check,rf::gfx::Renderer& renderer) {

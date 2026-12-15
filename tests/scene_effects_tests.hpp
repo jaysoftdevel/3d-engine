@@ -163,10 +163,16 @@ void sceneEffectsGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     const auto stillExact=renderReceiver(true,false);
     check(exact.rgba==stillExact.rgba && !renderer.statistics().directLightFiltered &&
         renderer.statistics().bloomPasses==0,
-        "deterministic lights bypass denoising and zero bloom skips the pyramid");
-    renderReceiver(true,true);
-    check(renderer.statistics().bloomPasses>0,
-        "restoring bloom runs the HDR pyramid with no buffer rebuild");
+        "deterministic lights bypass denoising and zero bloom skips optical scatter");
+    const auto scattered=renderReceiver(false,true);
+    unsigned coloredHalo=0;
+    for (std::size_t pixel=0;pixel<exact.rgba.size();pixel+=4) {
+        coloredHalo+=exact.rgba[pixel]<30 && scattered.rgba[pixel]>exact.rgba[pixel]+6 &&
+            scattered.rgba[pixel]>scattered.rgba[pixel+1]+4;
+    }
+    check(renderer.statistics().bloomPasses==2 && coloredHalo>=8 &&
+        std::abs(int(exact.rgba[0])-int(scattered.rgba[0]))<=2,
+        "HDR scatter preserves emitter color and confines the halo to two reduced-resolution passes");
     settings.stochasticLighting=false;
     settings.bloom=Quality::Off;
     renderer.setSettings(settings);

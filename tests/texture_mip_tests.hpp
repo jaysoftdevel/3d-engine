@@ -66,4 +66,56 @@ void textureMipRevealTest(Renderer& renderer,Check check) {
     renderer.check();
 }
 
+template<class Check>
+void packedBc7UploadTest(Renderer& renderer,Check check) {
+    const auto previous=renderer.settings().requested;
+    auto settings=GraphicsSettings::minimal();
+    settings.textureQuality=TextureQuality::Medium;
+    renderer.setSettings(settings);
+
+    PreparedMipChain packed;
+    for (int edge=512;edge;edge/=2) {
+        std::vector<unsigned char> rgba(std::size_t(edge)*edge*4u,255);
+        for (std::size_t pixel=0;pixel<rgba.size();pixel+=4u) {
+            rgba[pixel]=edge==512?212:52;
+            rgba[pixel+1]=30;
+            rgba[pixel+2]=24;
+        }
+        packed.push_back(compressTextureBlocks(TextureBlocks::BC7,edge,edge,rgba));
+    }
+    const auto texture=renderer.stageTextureMips(512,512,{},true,TextureBlocks::BC7,128,std::move(packed));
+    Material panel;
+    panel.emissive={1,1,1,1};
+    panel.emissiveTexture=texture;
+    Environment env;
+    env.sunIntensity=env.ambientIntensity=0.f;
+    const auto render=[&](bool refine) {
+        renderer.begin({{0,0,-2},{0,0,1},50.f,.08f},env);
+        if (refine) renderer.requestTexture(texture,512);
+        renderer.primitive(Primitive::Box,{{0,0,0},{3.8f,3.8f,.15f}},panel);
+        renderer.end();
+        renderer.check();
+        const auto frame=renderer.captureRgba();
+        const auto center=(std::size_t(frame.height/2)*frame.width+frame.width/2)*4u;
+        return int(frame.rgba[center]);
+    };
+    const int coarse=render(false);
+    const auto residentBytes=renderer.statistics().textureBytes;
+    render(true);
+    const auto& driver=renderer.capabilities().renderer;
+    if (driver.find("llvmpipe")!=std::string::npos || driver.find("softpipe")!=std::string::npos) {
+        check(renderer.textureDimensions(texture)==std::pair{256,256} &&
+            renderer.statistics().mipUploadBytes<=512u*1024u,
+            "Software BC7 accounts for decoded rows and hides unfinished mips");
+    }
+    for (int frame=0;frame<4 && renderer.textureDimensions(texture).first<512;++frame) render(true);
+    check(renderer.textureDimensions(texture)==std::pair{512,512} && renderer.statistics().textureBytes>residentBytes,
+        "Packed-only BC7 levels publish and update resident texture bytes");
+    int finest=coarse;
+    for (int frame=0;frame<12;++frame) finest=render(false);
+    check(finest>coarse+35,"Packed-only BC7 color survives streaming and sRGB sampling");
+    renderer.destroyTexture(texture);
+    renderer.setSettings(previous);
+}
+
 } // namespace rf::gfx

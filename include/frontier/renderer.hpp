@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.114";
+inline constexpr const char *Version = "0.5.116";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -428,6 +428,7 @@ struct Statistics {
     std::uint64_t frameId = 0, gpuTimingFrameId = 0;
     double gpuQueueWaitMilliseconds = 0;
     double meshStreamingCpuMilliseconds = 0;
+    double resourceStreamingCpuMilliseconds = 0, uploadFenceWaitMilliseconds = 0;
     std::uint64_t gpuMemoryUsageBytes = 0, gpuMemoryBudgetBytes = 0;
     bool temporalHistoryValid = false;
     bool speedEffectsApplied = false;

@@ -300,7 +300,13 @@ inline const std::string minimalFragment = std::string(R"GLSL(#version 460 core
 in vec3 N,P;in vec4 tint;in vec2 texcoord;flat in ivec2 panelDamage;
 uniform vec3 eye,sun,sunColor,skyColor,groundColor,emissive;uniform float sunIntensity,ambientIntensity,viewDistance,storm,fogDensity,roughness,metallic,textureScale,alphaCutoff,normalScale;
 uniform sampler2D albedoMap,emissiveMap;uniform samplerBuffer lightData;
-uniform int textured,hasEmissive,textureProjection,alphaMode,doubleSided,localLightCount,physicalLighting;
+uniform int textured,hasEmissive,textureProjection,doubleSided,localLightCount,physicalLighting;
+#ifdef JSD_COMPACT_OPAQUE
+layout(early_fragment_tests) in;
+const int alphaMode=0;
+#else
+uniform int alphaMode;
+#endif
 uniform float compactClearcoat;
 uniform int filterDistantEmission;
 layout(location=0)out vec4 color;
@@ -315,7 +321,27 @@ vec3 shade(vec3 base,vec3 n,vec3 v,vec3 l,vec3 highlight,float pr,float pm,float
 }
 )GLSL" + proceduralSurfaceCode + panelScratches + R"GLSL(
 void main(){vec2 uv=mapUV();vec4 base=tint;if(textured!=0)base*=texture(albedoMap,uv);if(alphaMode==1&&base.a<alphaCutoff)discard;vec3 n=safe(N,vec3(0,1,0));if(doubleSided!=0&&!gl_FrontFacing)n=-n;float pr=roughness,pm=metallic;if(surfaceKind!=0)proceduralSurface(base.rgb,n,pr,pm);float wear=panelWear(panelDamage,L,base.rgb,pr,pm,base.a);base.rgb=physicalReflectance(base.rgb,alphaMode);vec3 v=safe(eye-P,n),sunRay=safe(sun,n);vec3 lit=base.rgb*(physicalLighting!=0?vec3(0):mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.5)+shade(base.rgb,n,v,sunRay,sunRay,pr,pm,diffuseWrap)*sunColor*sunIntensity;
-if(localLightCount>0){uvec2 range=clusterLights(0.);for(uint i=0u;i<range.y;i++){int index=int(texelFetch(lightIndices,int(range.x+i)).r)*lightTexels;vec4 a=texelFetch(lightData,index),b=texelFetch(lightData,index+1),c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);vec3 delta=a.xyz-P;float dd=dot(delta,delta);if(dd>=a.w*a.w||dd<.000001)continue;float dist=sqrt(dd);vec3 l=delta/dist;float q=dd/(a.w*a.w),fall=max(1.-q*q,0.);float attenuation=fall*fall/(d.z>.5?max(dd,d.w*d.w):dd+1.);attenuation*=lightAngularWeight(int(d.y),-l,c.xyz,d.x,c.w);vec3 highlight=safe(emitterAlongRay(index,d.y,delta,reflect(-v,n)),l);lit+=shade(base.rgb,n,v,l,highlight,pr,pm,0.)*b.rgb*b.w*attenuation;}}
+if(localLightCount>0){
+ uvec2 range=clusterLights(0.);
+ vec3 reflected=reflect(-v,n);
+ for(uint i=0u;i<range.y;i++){
+  int index=int(texelFetch(lightIndices,int(range.x+i)).r)*lightTexels;
+  vec4 a=texelFetch(lightData,index);
+  vec3 delta=a.xyz-P;
+  float dd=dot(delta,delta);
+  if(dd>=a.w*a.w||dd<.000001||dot(n,delta)<=0.)continue;
+  vec3 l=delta/sqrt(dd);
+  vec4 c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);
+  float angular=lightAngularWeight(int(d.y),-l,c.xyz,d.x,c.w);
+  if(angular<=0.)continue;
+  float q=dd/(a.w*a.w),fall=max(1.-q*q,0.);
+  float attenuation=fall*fall/(d.z>.5?max(dd,d.w*d.w):dd+1.);
+  attenuation*=angular;
+  vec4 b=texelFetch(lightData,index+1);
+  vec3 highlight=safe(emitterAlongRay(index,d.y,delta,reflected),l);
+  lit+=shade(base.rgb,n,v,l,highlight,pr,pm,0.)*b.rgb*b.w*attenuation;
+ }
+}
 vec3 e=emissive*surfaceEmission();
 if(hasEmissive!=0){
  vec3 delta=P-eye;

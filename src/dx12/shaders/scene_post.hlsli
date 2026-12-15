@@ -13,7 +13,7 @@ float3 speedResolve(Texture2D<float4> image, float2 uv, float3 color, out float 
     float radius = length((uv - 0.5) * float2(2.0, 1.72));
     float outer = smoothstep(0.42, 1.10, radius);
     if (speedOptions.x > 0.0001 && edge > 0.004) {
-        float2 span = delta * (0.10 + 0.20 * outer + speedOptions.z * 0.025) * speedOptions.x * edge;
+        float2 span = delta * (0.10 + 0.32 * outer + speedOptions.z * 0.036) * speedOptions.x * edge;
         float3 trail = color;
         float weights = 1.0;
         [unroll] for (uint j = 1; j <= 5; ++j) {
@@ -162,16 +162,21 @@ float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
     return lerp(sharp, sum / weight, smoothstep(0.52, 1.14, radius));
 }
 
-float3 bloomPeak(float3 color) {
-    color = max(0.0, color);
-    float peak = max(color.r, max(color.g, color.b)) * outputOptions.x;
-    float meter = max(dot(color, float3(0.2126, 0.7152, 0.0722)) * outputOptions.x, 0.70 * peak);
-    float knee = max(0.04, 0.18 * bloomOptions.x);
-    float soft = clamp(meter - bloomOptions.x + knee, 0.0, 2.0 * knee);
-    float gain = max(meter - bloomOptions.x, soft * soft / (4.0 * knee)) / max(0.0001, meter);
-    float shoulder = max(0.85, bloomOptions.x * 2.2);
-    return color * (gain / (1.0 + peak * gain / shoulder));
-}
+#define JSD_BLOOM_RGB float3
+#define JSD_BLOOM_UV float2
+#define JSD_BLOOM_ARGUMENT Texture2D<float4> image,
+#define JSD_BLOOM_PARAMETER image,
+#define JSD_BLOOM_SAMPLE(uv) image.SampleLevel(clampSampler, uv, 0).rgb
+#define JSD_BLOOM_TEXT(...) __VA_ARGS__
+#define JSD_BLOOM_SCATTER_TEXT(...) __VA_ARGS__
+#include "bloom_optics.inc"
+#undef JSD_BLOOM_SCATTER_TEXT
+#undef JSD_BLOOM_TEXT
+#undef JSD_BLOOM_SAMPLE
+#undef JSD_BLOOM_PARAMETER
+#undef JSD_BLOOM_ARGUMENT
+#undef JSD_BLOOM_UV
+#undef JSD_BLOOM_RGB
 
 float4 bloomPrefilterPs(ScreenVertex input) : SV_Target {
     Texture2D<float4> image = ResourceDescriptorHeap[resources.z];
@@ -184,7 +189,7 @@ float4 bloomPrefilterPs(ScreenVertex input) : SV_Target {
         int2 origin = int2(begin);
         [unroll] for (int y = 0; y < 2; ++y) {
             [unroll] for (int x = 0; x < 2; ++x)
-                energy += bloomPeak(image.Load(int3(origin + int2(x, y), 0)).rgb);
+                energy += bloomHighlight(image.Load(int3(origin + int2(x, y), 0)).rgb, outputOptions.x, bloomOptions.x);
         }
         return float4(energy * 0.25, 0.0);
     }
@@ -195,38 +200,17 @@ float4 bloomPrefilterPs(ScreenVertex input) : SV_Target {
         float weightY = min(end.y, y + 1.0) - max(begin.y, float(y));
         [loop] for (int x = first.x; x < last.x; ++x) {
             float weightX = min(end.x, x + 1.0) - max(begin.x, float(x));
-            energy += bloomPeak(image.Load(int3(x, y, 0)).rgb) * (weightX * weightY);
+            energy += bloomHighlight(image.Load(int3(x, y, 0)).rgb, outputOptions.x, bloomOptions.x) * (weightX * weightY);
         }
     }
     return float4(energy / (scale.x * scale.y), 0.0);
 }
 
-template<uint Taps>
-float3 bloomRing(Texture2D<float4> image, float2 uv, float2 pixel) {
-    float3 core = image.SampleLevel(clampSampler, uv, 0).rgb * 0.23;
-    float3 blur = 0.0;
-    float2 inner = pixel * (1.3 + 0.45 * effects.w);
-    float2 outer = pixel * (2.9 + 1.1 * effects.w);
-    [unroll] for (uint j = 0; j < Taps; ++j) {
-        // Each variant has a fixed tap count so the compiler can fold the ring offsets.
-        float angle = (j + 0.5) * (2.0 * pi / Taps);
-        float2 direction = float2(cos(angle), sin(angle));
-        blur += image.SampleLevel(clampSampler, uv + direction * inner, 0).rgb * 0.57;
-        blur += image.SampleLevel(clampSampler, uv + direction * outer, 0).rgb * 0.20;
-    }
-    return (core + blur / Taps) * bloomOptions.y;
-}
-
 float4 bloomPs(ScreenVertex input) : SV_Target {
     Texture2D<float4> image = ResourceDescriptorHeap[firstInstance];
-    // Keep the original radius in presentation pixels, independent of bloom buffer resolution.
-    float2 size = max(displaySize.zw, sourceSize.zw);
-    float3 halo;
-    [branch] if (effects.w >= 4) halo = bloomRing<12>(image, input.uv, size);
-    else if (effects.w >= 3) halo = bloomRing<8>(image, input.uv, size);
-    else if (effects.w >= 2) halo = bloomRing<6>(image, input.uv, size);
-    else halo = bloomRing<4>(image, input.uv, size);
-    return float4(halo, 0.0);
+    float2 opticalPixel = displaySize.zw * (displaySize.y / 1080.0);
+    float2 footprint = max(opticalPixel, sourceSize.zw);
+    return float4(bloomScatter(image, input.uv, footprint, effects.w) * bloomOptions.y, 0.0);
 }
 
 float glassEdge(float2 uv, float2 a, float2 b) {
@@ -326,7 +310,9 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
     [branch] if (speedOptions.x > 0.0001 && temporalResources.z != noImage) {
         Texture2D<float4> sharpImage = ResourceDescriptorHeap[temporalResources.z];
         float subject = length((uv - speedSubject.xy) / max(speedSubject.zw, 0.05));
-        color = lerp(color, resolveHdr(sharpImage, uv, footprint), 1.0 - smoothstep(0.98, 1.24, subject));
+        float protection = 1.0 - smoothstep(0.98, 1.24, subject);
+        [branch] if (protection > 0.0)
+            color = lerp(color, resolveHdr(sharpImage, uv, footprint), protection);
     }
     float speedEdge = 0;
     [branch] if (speedOptions.x > 0.0001 || speedOptions.y > 0.0001 || effects.x != 0.0)

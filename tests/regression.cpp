@@ -441,6 +441,7 @@ int main(int argc, char **argv) {
             }
             Renderer renderer(platform, GraphicsSettings::legacy());
             textureMipRevealTest(renderer,test);
+            packedBc7UploadTest(renderer,test);
             virtualTextureGraphicsTests(renderer,test);
             lightingGraphicsTests(renderer,test);
             lowBeamGraphicsTests(renderer,test);
@@ -751,6 +752,7 @@ int main(int argc, char **argv) {
             autofocusGraphicsTests(test, renderer);
             opticsGraphicsTests(test, renderer);
             minimalGraphicsTests(test,renderer);
+            compactSurfaceDepthTests(test,renderer);
             renderer.destroyMesh(motionBox);
             renderer.destroyTexture(texture);
             test(renderer.textureDimensions(texture) == std::pair{0, 0},

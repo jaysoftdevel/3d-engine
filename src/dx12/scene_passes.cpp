@@ -141,7 +141,8 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
         const auto w=(static_cast<unsigned>(width)+1u)/2u,h=(static_cast<unsigned>(height)+1u)/2u;
         state.bloomPrefilterTarget.ensure(gpu,std::min(w,(resolveWidth+1u)/2u),
             std::min(h,(resolveHeight+1u)/2u));
-        state.bloomTarget.ensure(gpu,w,h);
+        state.bloomTarget.ensure(gpu,(std::min(static_cast<unsigned>(width),resolveWidth)+3u)/4u,
+            (std::min(static_cast<unsigned>(height),resolveHeight)+3u)/4u);
         frame.resources[3]=state.bloomTarget.srv.index;
     }
     if (frame.froxelGrid[0]!=0) {

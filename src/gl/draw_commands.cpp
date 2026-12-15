@@ -309,9 +309,10 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
     const bool lateDepth = depthPrepassed && p == sceneProgram && !transparent;
     const bool useVirtual=!vt.sources.empty() && !transparent && !shadow && !depthOnly &&
         !customMaterialShader && p==sceneProgram && textureEdgeLimit(settings().textureQuality)>64;
+    const bool useCompactOpaque=compactScene && cameraPass && !transparent && !depthOnly && p==minimalProgram;
     unsigned active=p;
-    // Alternate programs for virtual and bindless materials initialise their shared uniforms once per pass.
-    std::array<bool, 2> alternateReady{};
+    // Alternate programs initialise their shared uniforms once per pass.
+    std::array<bool, 3> alternateReady{};
     // Eligible opaque batches are culled and compacted by a compute shader; the rest keep the CPU path.
     const bool gpuPass = !transparent && gpuDrivenActive() && (!gpuBatches.empty() || !meshletBatches.empty());
     const auto planes=gpuPass?frustumPlanes(matrix):FrustumPlanes{};
@@ -346,6 +347,11 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             setDepthBias(depthBias);
         }
         unsigned shader=useVirtual && surface.virtualTexture.value?unsigned(virtualSceneProgram):p;
+        if (useCompactOpaque && surface.alphaMode==AlphaMode::Opaque) {
+            // Only solid fragments may write depth before shading. Masked leaves and grilles
+            // still discard before depth writes, and blended surfaces retain their own pass.
+            shader=minimalOpaqueProgram;
+        }
         if (shader==p && bindlessPass && bindlessEligible(surface)) {
             shader=bindlessSceneProgram;
             if (countDraws) ++stats.bindlessBatches;
@@ -353,7 +359,7 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         if (shader!=active) {
             active=shader;
             boundMaterial=nullptr;
-            const int slot=shader==virtualSceneProgram?0:shader==bindlessSceneProgram?1:-1;
+            const int slot=shader==virtualSceneProgram?0:shader==bindlessSceneProgram?1:shader==minimalOpaqueProgram?2:-1;
             if (slot>=0 && !alternateReady[slot]) {
                 common(shader,matrix);
                 alternateReady[slot]=true;

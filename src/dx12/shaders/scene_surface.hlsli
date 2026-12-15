@@ -393,6 +393,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     }
     float2 lightPixel = input.position.xy - temporalOptions.xy * sourceSize.xy;
     uint2 range = lightClusterRange(lightPixel, mul(viewProjection, float4(input.world, 1.0)).w);
+    float3 mirror = reflect(-view, normal);
     [loop] for (uint i = 0; i < range.y; ++i) {
         uint lightIndex = tileLights[range.x + i];
         LightParameters light = sceneLights[lightIndex];
@@ -402,6 +403,9 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         if (squared >= radius * radius) continue;
         float distanceMetres = sqrt(max(1e-5, squared));
         float3 towards = offset / distanceMetres;
+        float facing = dot(normal, towards);
+        // Skip receivers outside both the BRDF and the thin scattering lobe before tracing shadows.
+        if (facing + d.mapping.z * 0.6 <= 0.0 && (d.optics.z <= 0.0 || facing <= -0.5)) continue;
         int shape = int(light.shape.y);
         int pattern = (shape >> 2) & 3;
         bool lowBeam = pattern == 1 || pattern == 2;
@@ -421,7 +425,6 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         float3 highlight = towards;
         float emitterDistance = distanceMetres;
         [branch] if ((shape & 2) != 0) {
-            float3 mirror = reflect(-view, normal);
             float3 emitter = lightEmitterVector(light, offset, mirror);
             float3 towardMirror = mirror * max(0.0, dot(emitter, mirror)) - emitter;
             float3 rounded = emitter + towardMirror * min(1.0, light.shape.w / max(length(towardMirror), 0.001));
@@ -433,7 +436,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         float3 response = surfaceReflectance(normal, coatNormal, uvTangent, d.optics.y, view, towards, highlight,
             baseLinear, metallic, saturate(roughAlpha + sourceVariance), coat,
             saturate(coatAlpha + sourceVariance), d.mapping.z);
-        response += thinScatter(d, dot(normal, towards), baseLinear);
+        response += thinScatter(d, facing, baseLinear);
         irradiance += response * light.colorIntensity.rgb * light.colorIntensity.a * weight;
     }
     float3 emitted = d.emission.rgb;

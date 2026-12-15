@@ -79,6 +79,7 @@ struct GpuTexture {
     std::vector<unsigned char> pixels;
     std::vector<Mip> mips;
     unsigned compression=0, lastRequested=0;
+    bool softwareBc7=false;
     int residentMip=-1, requestedMip=-1, coarseEdge=32;
     int pendingMip=-1, uploadedRows=0;
     float requestDistance=0;
@@ -149,7 +150,7 @@ struct Renderer::Impl {
     std::map<unsigned, GpuTexture> textures;
     unsigned nextMesh = 1, nextTexture = 1;
     std::array<MeshId, 3> primitives{};
-    ShaderProgram minimalProgram, sceneProgram, virtualSceneProgram, shadowProgram, tessProgram, tessShadowProgram;
+    ShaderProgram minimalProgram, minimalOpaqueProgram, sceneProgram, virtualSceneProgram, shadowProgram, tessProgram, tessShadowProgram;
     // Bindless materials: the four material maps arrive as 64-bit handles instead of bound texture units.
     ShaderProgram bindlessSceneProgram;
     std::array<unsigned, 4> bindlessFallback{};
@@ -417,7 +418,7 @@ struct Renderer::Impl {
     TargetBuffer luminance;
     TargetBuffer fogTarget, fogScattering, aerialTarget, motionTarget, speedEffectsTarget;
     ShaderProgram speedEffectsProgram;
-    std::vector<TargetBuffer> bloomPyramid, bloomScratch;
+    TargetBuffer bloomPrefilter, bloomHalo;
     unsigned temporalIndex = 0, frameIndex = 0, exposureIndex = 0;
     bool exposureValid = false;
     bool historyValid = false;
@@ -433,7 +434,7 @@ struct Renderer::Impl {
     unsigned queryIndex = 0;
     double lastGpuMilliseconds = 0;
     std::uint64_t lastGpuTimingFrameId = 0;
-    enum class ProfilePass { Reflection, Indirect, Probe, Geometry, Shadow, BaseLighting, Post, Count };
+    enum class ProfilePass { Reflection, Indirect, Probe, Geometry, Shadow, BaseLighting, Post, Upload, Fog, Transparency, Count };
     struct PassTiming { std::array<unsigned,2> query{}; bool pending=false; };
     std::array<std::array<PassTiming,unsigned(ProfilePass::Count)>,3> passTimings;
     detail::SampleBudget gpuBudget;

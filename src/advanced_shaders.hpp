@@ -269,44 +269,57 @@ void main(){
  float amount=sharpening*(1.-.86*smoothstep(.07,.38,contrast));
  color=vec4(clamp(center+(center-(a+b+c+d)*.25)*amount,low,high),1);
 })GLSL";
-inline const char *bloom = R"GLSL(#version 460 core
-in vec2 texcoord;out vec4 color;uniform sampler2D source,exposureMap;uniform float threshold,exposureEV;
-uniform vec2 targetSize;uniform int first,autoExposure;
+#define JSD_BLOOM_RGB vec3
+#define JSD_BLOOM_UV vec2
+#define JSD_BLOOM_ARGUMENT
+#define JSD_BLOOM_PARAMETER
+#define JSD_BLOOM_SAMPLE(uv) texture(source, uv).rgb
+#define JSD_BLOOM_STRING(...) #__VA_ARGS__
+#define JSD_BLOOM_TEXT(...) JSD_BLOOM_STRING(__VA_ARGS__)
+#define JSD_BLOOM_SCATTER_TEXT(...) JSD_BLOOM_STRING(__VA_ARGS__)
+inline constexpr char bloomOptics[] =
+#include "dx12/shaders/bloom_optics.inc"
+;
+#undef JSD_BLOOM_SCATTER_TEXT
+#undef JSD_BLOOM_TEXT
+#undef JSD_BLOOM_STRING
+#undef JSD_BLOOM_SAMPLE
+#undef JSD_BLOOM_PARAMETER
+#undef JSD_BLOOM_ARGUMENT
+#undef JSD_BLOOM_UV
+#undef JSD_BLOOM_RGB
 
-vec3 highlight(vec3 value,float exposure) {
- value=max(value,vec3(0));
- float peak=max(value.r,max(value.g,value.b))*exposure;
- float meter=max(dot(value,vec3(.2126,.7152,.0722))*exposure,.70*peak);
- float knee=max(.04,.18*threshold);
- float soft=clamp(meter-threshold+knee,0.,2.*knee);
- float gain=max(meter-threshold,soft*soft/(4.*knee))/max(.0001,meter);
- float shoulder=max(.85,threshold*2.2);
- return value*(gain/(1.+peak*gain/shoulder));
-}
+inline const std::string bloom = std::string(R"GLSL(#version 460 core
+in vec2 texcoord;out vec4 color;uniform sampler2D source,exposureMap;uniform float threshold,exposureEV;
+uniform vec2 targetSize;uniform int autoExposure;
+)GLSL")+bloomOptics+R"GLSL(
 void main(){
- vec2 size=vec2(textureSize(source,0)),pixel=1./size;
- if(first==0){
-  vec3 sum=texture(source,texcoord).rgb*4.;
-  for(int y=-1;y<=1;y+=2)for(int x=-1;x<=1;x+=2)
-   sum+=texture(source,texcoord+vec2(x,y)*pixel).rgb;
-  color=vec4(sum*.125,1);
+ vec2 size=vec2(textureSize(source,0));
+ float exposure=exp2(exposureEV)*(autoExposure!=0?texelFetch(exposureMap,ivec2(0),0).r:1.);
+ vec2 scale=size/targetSize,begin=floor(gl_FragCoord.xy)*scale;
+ vec3 sum=vec3(0);
+ if(all(equal(size,targetSize*2.))){
+  ivec2 origin=ivec2(begin);
+  for(int y=0;y<2;++y)for(int x=0;x<2;++x)
+   sum+=bloomHighlight(texelFetch(source,origin+ivec2(x,y),0).rgb,exposure,threshold);
+  color=vec4(sum*.25,1);
   return;
  }
  // Threshold discrete HDR texels before averaging to retain thin emitters.
- float exposure=exp2(exposureEV)*(autoExposure!=0?texelFetch(exposureMap,ivec2(0),0).r:1.);
- vec2 scale=size/targetSize,begin=floor(gl_FragCoord.xy)*scale,end=min(begin+scale,size);
+ vec2 end=min(begin+scale,size);
  ivec2 firstPixel=ivec2(begin),lastPixel=ivec2(ceil(end));
- vec3 sum=vec3(0);
  for(int y=firstPixel.y;y<lastPixel.y;++y)for(int x=firstPixel.x;x<lastPixel.x;++x){
   vec2 tap=vec2(x,y);
   vec2 coverage=min(end,tap+1.)-max(begin,tap);
-  sum+=highlight(texelFetch(source,ivec2(tap),0).rgb,exposure)*coverage.x*coverage.y;
+  sum+=bloomHighlight(texelFetch(source,ivec2(tap),0).rgb,exposure,threshold)*coverage.x*coverage.y;
  }
  color=vec4(clamp(sum/(scale.x*scale.y),vec3(0),vec3(60000)),1);
 })GLSL";
-inline const char *blur = R"GLSL(#version 460 core
-in vec2 texcoord;out vec4 color;uniform sampler2D source,smaller;uniform vec2 direction;uniform int combine;
-void main(){vec3 c=texture(source,texcoord).rgb*.227027;c+=(texture(source,texcoord+direction*1.38461538).rgb+texture(source,texcoord-direction*1.38461538).rgb)*.3162162;c+=(texture(source,texcoord+direction*3.23076704).rgb+texture(source,texcoord-direction*3.23076704).rgb)*.07027;if(combine!=0)c=mix(c,texture(smaller,texcoord).rgb,.29);color=vec4(clamp(c,vec3(0),vec3(60000)),1);})GLSL";
+inline const std::string bloomBlur = std::string(R"GLSL(#version 460 core
+in vec2 texcoord;out vec4 color;uniform sampler2D source;uniform vec2 pixel;uniform float quality;
+)GLSL")+bloomOptics+R"GLSL(
+void main(){color=vec4(clamp(bloomScatter(texcoord,pixel,quality),vec3(0),vec3(60000)),1);}
+)GLSL";
 inline const char *luminance = R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source,depthMap;uniform vec2 sceneJitter;
 void main(){float l=dot(max(texture(source,texcoord).rgb,vec3(0)),vec3(.2126,.7152,.0722));

@@ -56,12 +56,8 @@ void Renderer::Impl::releaseTargets() {
         destroy(t);
     exposureValid=false;
     destroy(luminance);
-    for (auto &t : bloomPyramid)
-        destroy(t);
-    for (auto &t : bloomScratch)
-        destroy(t);
-    bloomPyramid.clear();
-    bloomScratch.clear();
+    destroy(bloomPrefilter);
+    destroy(bloomHalo);
     for (auto *tex :
          {&sceneColor, &sceneNormal, &sceneSurface, &sceneAlbedo, &sceneDirect, &sceneDepth, &shadowDepth, &sceneMotion, &contactDepth,
           &oitAccum, &oitReveal, &sceneReservoir})

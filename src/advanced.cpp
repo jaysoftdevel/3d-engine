@@ -49,7 +49,7 @@ void main(){
     schedule(upscaleProgram,driving || (settings().antiAliasing!=AntiAliasing::FXAA &&
         settings().antiAliasing!=AntiAliasing::SMAA),shader::fullscreen,advanced::upscale);
     schedule(bloomProgram,bloom,shader::fullscreen, advanced::bloom);
-    schedule(bloomBlurProgram,bloom,shader::fullscreen, advanced::blur);
+    schedule(bloomBlurProgram,bloom,shader::fullscreen, advanced::bloomBlur);
     schedule(exposureProgram,meter,shader::fullscreen, advanced::luminance);
     schedule(exposureAdaptProgram,meter,shader::fullscreen, advanced::exposure);
     schedule(iblProgram,true,shader::fullscreen, advanced::environment);
@@ -126,16 +126,9 @@ void Renderer::Impl::allocateAdvanced() {
     }
     luminance = target(GL_RGBA16F, GL_RGBA, 128, 128);
     if (settings().bloom != Quality::Off) {
-        int w = std::max(1, width / 2), h = std::max(1, height / 2);
-        int levels = 2 + int(settings().bloom);
-        for (int i = 0; i < levels; i++) {
-            bloomPyramid.push_back(target(GL_RGBA16F, GL_RGBA, w, h));
-            bloomScratch.push_back(target(GL_RGBA16F, GL_RGBA, w, h));
-            if (w <= 8 || h <= 8)
-                break;
-            w = std::max(1, w / 2);
-            h = std::max(1, h / 2);
-        }
+        const int w=std::min(postWidth,outputWidth),h=std::min(postHeight,outputHeight);
+        bloomPrefilter=target(GL_RGBA16F,GL_RGBA,(w+1)/2,(h+1)/2);
+        bloomHalo=target(GL_RGBA16F,GL_RGBA,(w+3)/4,(h+3)/4);
     }
 }
 void Renderer::Impl::bind(unsigned p, const char *name, unsigned texture, int unit, unsigned target) {
@@ -412,47 +405,27 @@ unsigned Renderer::Impl::applySpeedEffects(unsigned source,unsigned sharpScene) 
     return speedEffectsTarget.texture;
 }
 unsigned Renderer::Impl::drawBloom(unsigned source) {
-    if (bloomPyramid.empty() || settings().bloomStrength<=0.f || environment.bloomScale<=0.f) return 0;
-    unsigned previous = source;
-    for (size_t i = 0; i < bloomPyramid.size(); i++) {
-        int w = std::max(1, width / (2 << i)), h = std::max(1, height / (2 << i));
-        gl.UseProgram(bloomProgram);
-        sampler(bloomProgram, "source", previous, 0);
-        scalar(bloomProgram, "threshold", settings().bloomThreshold);
-        sampler(bloomProgram,"exposureMap",exposure[exposureIndex].texture,1);
-        scalar(bloomProgram,"exposureEV",settings().exposureCompensation+(camera.optics&&camera.optics->physicalExposure?float(std::log2(camera.optics->exposureMultiplier())):0));
-        integer(bloomProgram,"autoExposure",exposureValid);
-        integer(bloomProgram, "first", i == 0);
-        gl.Uniform2f(uniform(bloomProgram,"targetSize"),float(w),float(h));
-        gl.BindFramebuffer(GL_FRAMEBUFFER, bloomPyramid[i].fbo);
-        gl.Viewport(0, 0, w, h);
-        gl.BindVertexArray(fullscreenVao);
-        gl.DrawArrays(GL_TRIANGLES, 0, 3);
-        stats.drawCalls++;
-        stats.postPasses++;
-        previous = bloomPyramid[i].texture;
-    }
-    for (int i = int(bloomPyramid.size()) - 1; i >= 0; i--) {
-        int w = std::max(1, width / (2 << i)), h = std::max(1, height / (2 << i));
-        gl.UseProgram(bloomBlurProgram);
-        sampler(bloomBlurProgram, "source", bloomPyramid[i].texture, 0);
-        sampler(bloomBlurProgram, "smaller",
-                i + 1 < int(bloomPyramid.size()) ? bloomPyramid[i + 1].texture : 0, 1);
-        integer(bloomBlurProgram, "combine", i + 1 < int(bloomPyramid.size()));
-        gl.Uniform2f(uniform(bloomBlurProgram, "direction"), 1.f / w, 0);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, bloomScratch[i].fbo);
-        gl.Viewport(0, 0, w, h);
-        gl.DrawArrays(GL_TRIANGLES, 0, 3);
-        sampler(bloomBlurProgram, "source", bloomScratch[i].texture, 0);
-        integer(bloomBlurProgram, "combine", 0);
-        gl.Uniform2f(uniform(bloomBlurProgram, "direction"), 0, 1.f / h);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, bloomPyramid[i].fbo);
-        gl.DrawArrays(GL_TRIANGLES, 0, 3);
-        stats.drawCalls += 2;
-        stats.postPasses += 2;
-    }
-    stats.bloomPasses=unsigned(bloomPyramid.size()*3u);
-    return bloomPyramid.front().texture;
+    if (!bloomPrefilter.fbo || settings().bloomStrength<=0.f || environment.bloomScale<=0.f) return 0;
+    const auto [postWidth,postHeight]=postDimensions();
+    const int w=std::min(postWidth,outputWidth),h=std::min(postHeight,outputHeight);
+    gl.UseProgram(bloomProgram);
+    sampler(bloomProgram,"source",source,0);
+    sampler(bloomProgram,"exposureMap",exposure[exposureIndex].texture,1);
+    scalar(bloomProgram,"threshold",settings().bloomThreshold);
+    scalar(bloomProgram,"exposureEV",settings().exposureCompensation+
+        (camera.optics && camera.optics->physicalExposure?float(std::log2(camera.optics->exposureMultiplier())):0.f));
+    integer(bloomProgram,"autoExposure",exposureValid);
+    gl.Uniform2f(uniform(bloomProgram,"targetSize"),float((w+1)/2),float((h+1)/2));
+    fullscreen(bloomProgram,bloomPrefilter.fbo,(w+1)/2,(h+1)/2);
+    gl.UseProgram(bloomBlurProgram);
+    sampler(bloomBlurProgram,"source",bloomPrefilter.texture,0);
+    scalar(bloomBlurProgram,"quality",float(settings().bloom));
+    const float opticalScale=float(outputHeight)/1080.f;
+    gl.Uniform2f(uniform(bloomBlurProgram,"pixel"),std::max(opticalScale/float(outputWidth),1.f/float(postWidth)),
+        std::max(opticalScale/float(outputHeight),1.f/float(postHeight)));
+    fullscreen(bloomBlurProgram,bloomHalo.fbo,(w+3)/4,(h+3)/4);
+    stats.bloomPasses=2u;
+    return bloomHalo.texture;
 }
 unsigned Renderer::Impl::temporalResolve(unsigned source) {
     unsigned next = 1 - temporalIndex;

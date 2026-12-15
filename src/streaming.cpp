@@ -18,6 +18,17 @@ constexpr std::size_t mipBudget=512u*1024u;
 constexpr unsigned retainFrames=160;
 constexpr unsigned textureMinLod=0x813A;
 
+bool cpuDecodableBc7(const PreparedMipChain& prepared) {
+    for (const auto& mip:prepared)
+        for (std::size_t offset=0;offset<mip.size();offset+=16u)
+            if ((mip[offset]&0x7fu)!=0x40u) return false;
+    return true;
+}
+
+std::size_t uploadedMipBytes(const GpuTexture& texture,const GpuTexture::Mip& mip) {
+    return texture.softwareBc7?std::size_t(mip.width)*mip.height*4u:mip.bytes.size();
+}
+
 template<typename T>
 void compactMeshStorage(std::vector<T>& data) {
     if (data.capacity()>data.size()+data.size()/8u) data.shrink_to_fit();
@@ -116,13 +127,18 @@ TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain levels,bool sr
         if (i.caps.major>=3) texture.compression=detail::glBc5Normal;
         break;
     case TextureBlocks::BC7:
-        if (i.caps.major>4 || (i.caps.major==4 && i.caps.minor>=2))
+        if ((i.caps.renderer.find("llvmpipe")!=std::string::npos ||
+            i.caps.renderer.find("softpipe")!=std::string::npos) && cpuDecodableBc7(prepared)) {
+            // These software drivers compile BC7 sampling into each draw variant.
+            // Retain packed source mips and expand only the blocks being uploaded.
+            texture.softwareBc7=true;
+        } else if (i.caps.major>4 || (i.caps.major==4 && i.caps.minor>=2))
             texture.compression=srgb?0x8e8d:0x8e8c; // GL_COMPRESSED_*_BPTC_UNORM
         break;
     case TextureBlocks::None:
         break;
     }
-    if (levels.empty() && !texture.compression)
+    if (levels.empty() && !texture.compression && !texture.softwareBc7)
         levels=detail::decompressPreparedBc7Mips(w,h,prepared);
     const auto packedAverage=levels.empty()?detail::decompressPreparedBc7(1,1,prepared.back()):std::vector<unsigned char>{};
     const auto& coarsePixel=levels.empty()?packedAverage:levels.back();
@@ -135,7 +151,7 @@ TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain levels,bool sr
     }
     const auto count=levels.empty()?prepared.size():levels.size();
     for (std::size_t level=0;level<count;++level) {
-        auto data=texture.compression?
+        auto data=texture.compression || texture.softwareBc7?
             (prepared.empty()?compressTextureBlocks(format,w,h,levels[level]):std::move(prepared[level])):std::move(levels[level]);
         texture.mips.push_back({w,h,std::move(data)});
         w=std::max(1,w/2);
@@ -176,13 +192,17 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres) 
 void Renderer::Impl::uploadMip(GpuTexture& t,int level) {
     const auto& mip=t.mips[level];
     gl.BindTexture(GL_TEXTURE_2D,t.object);
-    if (t.compression)
+    if (t.softwareBc7) {
+        const auto rgba=detail::decompressPreparedBc7(mip.width,mip.height,mip.bytes);
+        gl.TexImage2D(GL_TEXTURE_2D,level,t.srgb?0x8C43:GL_RGBA8,mip.width,mip.height,0,
+            GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
+    } else if (t.compression)
         gl.CompressedTexImage2D(GL_TEXTURE_2D,level,t.compression,mip.width,mip.height,0,
             static_cast<int>(mip.bytes.size()),mip.bytes.data());
     else
         gl.TexImage2D(GL_TEXTURE_2D,level,t.srgb?0x8C43:GL_RGBA8,mip.width,mip.height,0,
             GL_RGBA,GL_UNSIGNED_BYTE,mip.bytes.data());
-    stats.mipUploadBytes+=mip.bytes.size();
+    stats.mipUploadBytes+=uploadedMipBytes(t,mip);
     publishMip(t,level);
 }
 void Renderer::Impl::publishMip(GpuTexture& t,int level) {
@@ -191,14 +211,15 @@ void Renderer::Impl::publishMip(GpuTexture& t,int level) {
     t.residentMip=level;
     t.uploadedWidth=mip.width;
     t.uploadedHeight=mip.height;
-    t.residentBytes+=mip.bytes.size();
+    t.residentBytes+=uploadedMipBytes(t,mip);
     t.pendingMip=-1;t.uploadedRows=0;
 }
 bool Renderer::Impl::uploadMipPart(GpuTexture& t,int level,std::size_t budget) {
     const auto& mip=t.mips[level];
-    const int rowHeight=t.compression?4:1,totalRows=(mip.height+rowHeight-1)/rowHeight;
-    const auto rowBytes=mip.bytes.size()/std::size_t(totalRows);
-    const int rows=std::min(totalRows-t.uploadedRows,int(budget/rowBytes));
+    const int rowHeight=t.compression || t.softwareBc7?4:1,totalRows=(mip.height+rowHeight-1)/rowHeight;
+    const auto packedRowBytes=mip.bytes.size()/std::size_t(totalRows);
+    const auto uploadRowBytes=t.softwareBc7?std::size_t(mip.width)*4u*rowHeight:packedRowBytes;
+    const int rows=std::min(totalRows-t.uploadedRows,int(budget/uploadRowBytes));
     if (rows<=0) return false;
     gl.BindTexture(GL_TEXTURE_2D,t.object);
     if (t.pendingMip!=level) {
@@ -211,14 +232,21 @@ bool Renderer::Impl::uploadMipPart(GpuTexture& t,int level,std::size_t budget) {
         t.pendingMip=level;
     }
     const int y=t.uploadedRows*rowHeight,height=std::min(rows*rowHeight,mip.height-y);
-    const auto* bytes=mip.bytes.data()+std::size_t(t.uploadedRows)*rowBytes;
-    if (t.compression)
+    const auto bytes=std::span(mip.bytes).subspan(std::size_t(t.uploadedRows)*packedRowBytes,
+        std::size_t(rows)*packedRowBytes);
+    if (t.softwareBc7) {
+        const auto rgba=detail::decompressPreparedBc7(mip.width,height,bytes);
+        gl.TexSubImage2D(GL_TEXTURE_2D,level,0,y,mip.width,height,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
+        stats.mipUploadBytes+=rgba.size();
+    } else if (t.compression) {
         gl.CompressedTexSubImage2D(GL_TEXTURE_2D,level,0,y,mip.width,height,t.compression,
-            int(std::size_t(rows)*rowBytes),bytes);
-    else
-        gl.TexSubImage2D(GL_TEXTURE_2D,level,0,y,mip.width,height,GL_RGBA,GL_UNSIGNED_BYTE,bytes);
+            int(bytes.size()),bytes.data());
+        stats.mipUploadBytes+=bytes.size();
+    } else {
+        gl.TexSubImage2D(GL_TEXTURE_2D,level,0,y,mip.width,height,GL_RGBA,GL_UNSIGNED_BYTE,bytes.data());
+        stats.mipUploadBytes+=bytes.size();
+    }
     t.uploadedRows+=rows;
-    stats.mipUploadBytes+=std::size_t(rows)*rowBytes;
     if (t.uploadedRows<totalRows) return false;
     publishMip(t,level);
     return true;
@@ -337,7 +365,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         const int previousMip=t.residentMip;
         for (int level=t.residentMip-1;level>=desired;--level) {
             const auto budget=mipBudget-std::min(mipBudget,stats.mipUploadBytes);
-            if (t.pendingMip<0 && t.mips[level].bytes.size()<=budget) uploadMip(t,level);
+            if (t.pendingMip<0 && uploadedMipBytes(t,t.mips[level])<=budget) uploadMip(t,level);
             else if (!uploadMipPart(t,level,budget)) break;
         }
         if (t.residentMip<previousMip) {

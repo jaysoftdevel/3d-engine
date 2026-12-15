@@ -21,6 +21,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
 
     using Clock=std::chrono::steady_clock;
     const bool profiling=report.effective.gpuProfiling;
+    const double queueBefore=profiling?gpu.queueWaitMilliseconds():0.;
     const auto meshStarted=(!preloadMeshes || profiling)?Clock::now():Clock::time_point{};
     const auto meshDeadline=meshStarted+std::chrono::microseconds(2500);
     constexpr unsigned meshAllocationsPerFrame=96;
@@ -245,6 +246,11 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             stats.compressedTextureBytes+=texture.bytes;
     }
     stats.textureBytes=static_cast<unsigned>(std::min(textureBytes,std::size_t(std::numeric_limits<unsigned>::max())));
+    if (profiling) {
+        stats.resourceStreamingCpuMilliseconds+=
+            std::chrono::duration<double,std::milli>(Clock::now()-meshStarted).count();
+        stats.uploadFenceWaitMilliseconds+=std::max(0.,gpu.queueWaitMilliseconds()-queueBefore);
+    }
 }
 
 } // namespace rf::gfx

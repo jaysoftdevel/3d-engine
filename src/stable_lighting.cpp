@@ -148,7 +148,8 @@ void Renderer::Impl::releaseStableLighting() {
 void Renderer::Impl::collectProfiles() {
     auto& slot=passTimings[queryIndex%passTimings.size()];
     const std::array values{&stats.reflectionMilliseconds,&stats.indirectMilliseconds,&stats.probeMilliseconds,
-        &stats.geometryMilliseconds,&stats.shadowMilliseconds,&stats.baseLightingMilliseconds,&stats.postMilliseconds};
+        &stats.geometryMilliseconds,&stats.shadowMilliseconds,&stats.baseLightingMilliseconds,&stats.postMilliseconds,
+        &stats.gpuUploadMilliseconds,&stats.volumetricMilliseconds,&stats.transparentMilliseconds};
     for (unsigned i=0;i<slot.size();++i) {
         auto& stage=slot[i];
         if (!stage.pending) continue;

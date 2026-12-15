@@ -95,6 +95,9 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup)
                  shader::meshVertex,std::move(virtualFragment));
     }
     schedule(minimalProgram,minimalFrame(),shader::meshVertex, shader::minimalFragment);
+    auto minimalOpaqueSource=shader::minimalFragment;
+    minimalOpaqueSource.insert(minimalOpaqueSource.find('\n')+1,"#define JSD_COMPACT_OPAQUE\n");
+    schedule(minimalOpaqueProgram,minimalFrame(),shader::meshVertex,std::move(minimalOpaqueSource));
     if (caps.perAttachmentBlend) {
         std::string oitSource = shader::sceneFragment;
         oitSource.insert(oitSource.find('\n') + 1, "#define JSD_OIT\n");

@@ -171,7 +171,24 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
     scalar(p,"diffuseWrap",m.diffuseWrap);
     integer(p,"filterDistantEmission",m.filterDistantEmission);
     if (compactScene) scalar(p,"compactClearcoat",m.probeReflectionsOnly?m.clearcoat:0.f);
-    if(p==minimalProgram){scalar(p,"normalScale",m.normalScale);scalar(p,"windStrength",m.windStrength);scalar(p,"alphaCutoff",m.alphaCutoff);integer(p,"alphaMode",int(m.alphaMode));integer(p,"doubleSided",m.doubleSided);integer(p,"textureProjection",int(m.projection));scalar(p,"textureScale",m.textureScale);scalar(p,"roughness",std::clamp(m.roughness*(procedural?1:constantOrm.y),.06f,1.f));scalar(p,"metallic",std::clamp(m.metallic*(procedural?1:constantOrm.z),0.f,1.f));vector(p,"emissive",{m.emissive.r,m.emissive.g,m.emissive.b});auto a=textures.find(m.albedoTexture.value),e=textures.find(m.emissiveTexture.value);integer(p,"textured",!procedural&&a!=textures.end());integer(p,"hasEmissive",e!=textures.end());sampler(p,"albedoMap",a==textures.end()?0:a->second.object,0);sampler(p,"emissiveMap",e==textures.end()?0:e->second.object,1);return;}
+    if (p==minimalProgram || p==minimalOpaqueProgram) {
+        scalar(p,"normalScale",m.normalScale);
+        scalar(p,"windStrength",m.windStrength);
+        scalar(p,"alphaCutoff",m.alphaCutoff);
+        integer(p,"alphaMode",int(m.alphaMode));
+        integer(p,"doubleSided",m.doubleSided);
+        integer(p,"textureProjection",int(m.projection));
+        scalar(p,"textureScale",m.textureScale);
+        scalar(p,"roughness",std::clamp(m.roughness*(procedural?1:constantOrm.y),.06f,1.f));
+        scalar(p,"metallic",std::clamp(m.metallic*(procedural?1:constantOrm.z),0.f,1.f));
+        vector(p,"emissive",{m.emissive.r,m.emissive.g,m.emissive.b});
+        const auto color=textures.find(m.albedoTexture.value),emission=textures.find(m.emissiveTexture.value);
+        integer(p,"textured",!procedural && color!=textures.end());
+        integer(p,"hasEmissive",emission!=textures.end());
+        sampler(p,"albedoMap",color==textures.end()?0:color->second.object,0);
+        sampler(p,"emissiveMap",emission==textures.end()?0:emission->second.object,1);
+        return;
+    }
     scalar(p,"wetness",m.wetness);scalar(p,"dust",m.dust);scalar(p,"sheen",m.sheen);scalar(p,"anisotropy",m.anisotropy);
     const bool scattering=settings().subsurfaceScattering!=Quality::Off && !customMaterialShader;
     scalar(p,"subsurface",scattering?m.subsurface:0.f);

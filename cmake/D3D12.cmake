@@ -64,6 +64,7 @@ set(JSD_DX12_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/generated/dx12")
 set(_jsd_shader_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/dx12")
 set(_jsd_scene_includes
     "${_jsd_shader_sources}/shaders/display_transfer.inc"
+    "${_jsd_shader_sources}/shaders/bloom_optics.inc"
     "${_jsd_shader_sources}/shaders/light_distribution.inc"
     "${_jsd_shader_sources}/shaders/emission_filter.inc"
     "${_jsd_shader_sources}/shaders/scene_fog.hlsli"

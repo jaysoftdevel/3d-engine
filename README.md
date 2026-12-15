@@ -1,4 +1,4 @@
-# JSD Game Engine 0.5.114
+# JSD Game Engine 0.5.116
 
 The OpenGL frame coordinator lives in `src/pipeline.cpp`. Its render targets,
 draw preparation, scene passes, resolve and readback are in `src/gl`. The

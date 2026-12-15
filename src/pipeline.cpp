@@ -9,13 +9,6 @@ void Renderer::Impl::pipeline() {
     auto cpuStart = std::chrono::steady_clock::now();
     instanceOffset = instanceCapacity;
     gpuRegionSerial = ~0u;
-    allocate();
-    streamVirtualTextures();
-    streamResources();
-    stats.renderWidth = width;
-    stats.renderHeight = height;
-    stats.outputWidth = outputWidth;
-    stats.outputHeight = outputHeight;
     stats.frameId=std::uint64_t(frameIndex)+1;
     if (frameIndex && (distance(lastEye, camera.position) > 10 || dot(lastDirection, camera.direction) < .5f)) {
         historyValid = false;
@@ -23,12 +16,12 @@ void Renderer::Impl::pipeline() {
     }
     bool query = false;
     unsigned qi = queryIndex % 3;
-    if (settings().gpuProfiling) collectProfiles();
     if (settings().gpuProfiling || settings().gpuTargetHz>0) {
         int ready = 0;
         if (queryActive[qi])
             gl.GetQueryObjectiv(gpuQueries[qi], 0x8867, &ready);
         if (ready) {
+            if (settings().gpuProfiling) collectProfiles();
             unsigned long long ns;
             gl.GetQueryObjectui64v(gpuQueries[qi], 0x8866, &ns);
             stats.gpuMilliseconds = lastGpuMilliseconds = ns / 1000000.;
@@ -42,6 +35,18 @@ void Renderer::Impl::pipeline() {
             query = true;
         }
     }
+    const bool timeUploads=beginProfile(ProfilePass::Upload);
+    const auto uploadsStarted=timeUploads?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    allocate();
+    streamVirtualTextures();
+    streamResources();
+    if (timeUploads) stats.resourceStreamingCpuMilliseconds=
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-uploadsStarted).count();
+    finishProfile(ProfilePass::Upload,timeUploads);
+    stats.renderWidth = width;
+    stats.renderHeight = height;
+    stats.outputWidth = outputWidth;
+    stats.outputHeight = outputHeight;
     stats.gpuBudgetLevel=gpuBudget.level();
     view = lookAt(camera.position, camera.position + camera.direction);
     const float farDistance=camera.farPlane>0?camera.farPlane:settings().viewDistance;
@@ -127,9 +132,14 @@ void Renderer::Impl::pipeline() {
     uploadLights();
     drawOpaqueScene(farDistance);
     const unsigned litScene=lightOpaqueScene();
-    const bool timePost=beginProfile(ProfilePass::Post);
+    const bool timeFog=beginProfile(ProfilePass::Fog);
     const unsigned opaque=applyAtmosphere(litScene);
-    postProcessScene(drawTransparency(opaque),farDistance);
+    finishProfile(ProfilePass::Fog,timeFog);
+    const bool timeTransparency=beginProfile(ProfilePass::Transparency);
+    const unsigned composed=drawTransparency(opaque);
+    finishProfile(ProfilePass::Transparency,timeTransparency);
+    const bool timePost=beginProfile(ProfilePass::Post);
+    postProcessScene(composed,farDistance);
     drawLines();
     finishProfile(ProfilePass::Post,timePost);
     // The synthesised frame must exclude UI, which is drawn after the scene and warped by nothing.
