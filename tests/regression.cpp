@@ -1,6 +1,7 @@
 #include <string>
 #include "cinematic_tests.hpp"
 #include "lighting_tests.hpp"
+#include "low_beam_tests.hpp"
 #include "anti_aliasing_tests.hpp"
 #include "camera_collision_tests.hpp"
 #include "procedural_surface_tests.hpp"
@@ -442,6 +443,7 @@ int main(int argc, char **argv) {
             textureMipRevealTest(renderer,test);
             virtualTextureGraphicsTests(renderer,test);
             lightingGraphicsTests(renderer,test);
+            lowBeamGraphicsTests(renderer,test);
             antiAliasingGraphicsTests(renderer,test);
             sceneEffectsGraphicsTests(renderer,test);
             proceduralSurfaceTests(renderer,test);

@@ -405,20 +405,24 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         if (squared >= radius * radius) continue;
         float distanceMetres = sqrt(max(1e-5, squared));
         float3 towards = offset / distanceMetres;
-        float weight = saturate(1.0 - squared / (radius * radius));
+        int shape = int(light.shape.y);
+        bool lowBeam = (shape >> 2) != 0;
+        float radialRatio = squared / (radius * radius);
+        if (lowBeam) radialRatio *= radialRatio;
+        float weight = saturate(1.0 - radialRatio);
         weight *= weight;
-        if (light.shape.y > 0.5)
-            weight *= smoothstep(light.directionCone.w, light.shape.x, dot(-towards, light.directionCone.xyz));
+        weight *= lightAngularWeight(shape, -towards, light.directionCone.xyz,
+            light.shape.x, light.directionCone.w);
         float sourceSquared = light.shape.w * light.shape.w +
             (dot(light.emitter.xyz, light.emitter.xyz) + dot(light.emitterCross.xyz, light.emitterCross.xyz)) / 3.0;
         weight *= light.shape.z > 0.5 ? 1.0 / max(0.08, squared + sourceSquared) : 0.11;
-        if (weight <= 0.00001) continue;
+        if (weight <= (lowBeam ? 0.000001 : 0.00001)) continue;
         if ((d.modes.w & 2) != 0)
             weight *= localContactVisibility(input.world, geometricNormal, towards, distanceMetres, light.emitter.w);
         // The highlight follows the emitter shape. Its remaining radius rounds the edge of the source.
         float3 highlight = towards;
         float emitterDistance = distanceMetres;
-        [branch] if (dot(light.emitter.xyz, light.emitter.xyz) >= 1e-6) {
+        [branch] if ((shape & 2) != 0) {
             float3 mirror = reflect(-view, normal);
             float3 emitter = lightEmitterVector(light, offset, mirror);
             float3 towardMirror = mirror * max(0.0, dot(emitter, mirror)) - emitter;

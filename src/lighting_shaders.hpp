@@ -2,6 +2,7 @@
 #include <string>
 #include "shadow_sampling.hpp"
 #include "sky_shader.hpp"
+#include "light_distribution_shader.hpp"
 namespace rf::gfx::lighting {
 inline constexpr char lightClusters[]=R"GLSL(
 uniform usamplerBuffer lightGrid,lightIndices;
@@ -246,15 +247,14 @@ float shadow(vec3 n){
  return value;
 }
 )SHADOW";
-inline const char* emitterShape=R"EMITTER(
+inline const std::string emitterShape=std::string(lightDistribution)+R"EMITTER(
 const int lightTexels=6;
-bool spotEmitter(float flags){return (int(flags)&1)!=0;}
 float closestEmitterOffset(vec3 delta,vec3 span,vec3 ray){
  float along=dot(span,ray),squared=dot(span,span);
  return clamp((along*max(dot(delta,ray),0.)-dot(span,delta))/max(squared-along*along,.000001),-1.,1.);
 }
 vec3 emitterAlongRay(int record,float flags,vec3 delta,vec3 ray){
- if(flags<2.)return delta;
+ if((int(flags)&2)==0)return delta;
  vec3 span=texelFetch(lightData,record+4).xyz;
  vec3 crossSpan=texelFetch(lightData,record+5).xyz;
  if(dot(crossSpan,crossSpan)<.000001)
@@ -347,7 +347,7 @@ vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
  vec4 b=texelFetch(lightData,record+1),c=texelFetch(lightData,record+2),d=texelFetch(lightData,record+3);
  float dist=sqrt(dd),range=max(1.-pow(dist/a.w,4.),0.);
  float attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);
- if(spotEmitter(d.y))attenuation*=smoothstep(c.w,d.x,dot(-delta/dist,normalize(c.xyz)));
+ attenuation*=lightAngularWeight(int(d.y),-delta/dist,c.xyz,d.x,c.w);
  if(attenuation<.000001)return vec3(0);
  emitterRadius=d.w;emitterDistance=dist;
  vec3 reflected=reflect(-v,n),source=emitterAlongRay(record,d.y,delta,reflected);
@@ -379,7 +379,7 @@ float lightWeight(int record,vec3 n,vec3 v,float r,float metal){
  vec4 a=texelFetch(lightData,record),b=texelFetch(lightData,record+1),c=texelFetch(lightData,record+2),d=texelFetch(lightData,record+3);
  vec3 delta=a.xyz-P;float dd=max(dot(delta,delta),.0001),dist=sqrt(dd),nl=max(dot(n,delta/dist),0.);
  float attenuation=pow(max(1.-pow(dist/a.w,4.),0.),2.)/(d.z>.5?max(dd,d.w*d.w):dd+1.);
- if(spotEmitter(d.y))attenuation*=smoothstep(c.w,d.x,dot(-delta/dist,normalize(c.xyz)));
+ attenuation*=lightAngularWeight(int(d.y),-delta/dist,c.xyz,d.x,c.w);
  vec3 specDirection=safeNormal(emitterAlongRay(record,d.y,delta,reflect(-v,n)),delta/dist);
  vec3 h=safeNormal(v+specDirection,n);float nh=max(dot(n,h),0.),a2=pow(r,4.);
  float spec=a2/max(3.141593*pow(nh*nh*(a2-1.)+1.,2.),.000001);

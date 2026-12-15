@@ -1,4 +1,9 @@
 #include "shaders/scene_inputs.hlsli"
+#define JSD_LIGHT_VECTOR float3
+#define JSD_LIGHT_TEXT(...) __VA_ARGS__
+#include "shaders/light_distribution.inc"
+#undef JSD_LIGHT_TEXT
+#undef JSD_LIGHT_VECTOR
 #include "shaders/scene_vertices.hlsli"
 #include "shaders/scene_materials.hlsli"
 #include "shaders/scene_lighting.hlsli"

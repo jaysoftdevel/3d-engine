@@ -19,12 +19,9 @@ float3 fogLocalLights(uint2 range, float3 world, float3 ray, float directional) 
         float radiusSquared = light.positionRadius.w * light.positionRadius.w;
         if (squared >= radiusSquared || power <= 0.001) continue;
         float3 direction = delta * rsqrt(max(squared, 0.001));
-        float coneWeight = 1.0;
-        if (light.shape.y > 0.5) {
-            float alignment = dot(-direction, light.directionCone.xyz);
-            if (alignment <= light.directionCone.w) continue;
-            coneWeight = smoothstep(light.directionCone.w, light.shape.x, alignment);
-        }
+        float coneWeight = lightAngularWeight(int(light.shape.y), -direction, light.directionCone.xyz,
+            light.shape.x, light.directionCone.w);
+        if (coneWeight <= 0.0) continue;
         float radial = saturate(1.0 - (squared * squared) / (radiusSquared * radiusSquared));
         float attenuation = (coneWeight * radial * radial) /
             (light.shape.z > 0.5 ? max(squared, max(0.075, light.shape.w * light.shape.w)) : 1.0 + squared);

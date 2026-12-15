@@ -1,6 +1,7 @@
 #include "surface_damage_tests.hpp"
 #include "mesh_streaming_tests.hpp"
 #include "texture_mip_tests.hpp"
+#include "low_beam_tests.hpp"
 #include <frontier/platform.hpp>
 #include <frontier/renderer.hpp>
 #include "../src/dx12/windows_version.hpp"
@@ -633,6 +634,7 @@ int main() {
 
         renderer.destroyMesh(box);
         rf::gfx::meshStreamingBudgetTests(renderer,require);
+        rf::gfx::lowBeamGraphicsTests(renderer,require);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Direct3D 12 render test failed: " << error.what() << '\n';

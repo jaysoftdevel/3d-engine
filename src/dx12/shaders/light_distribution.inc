@@ -1,0 +1,31 @@
+// Used by surface lighting and volumetric scattering on both backends.
+JSD_LIGHT_TEXT(
+float lightAngularWeight(int shape, JSD_LIGHT_VECTOR ray, JSD_LIGHT_VECTOR forward, float inner, float outer) {
+    if ((shape & 1) == 0) return 1.0;
+    float alignment = dot(ray, forward);
+    if (alignment <= outer) return 0.0;
+    int pattern = shape >> 2;
+    if (pattern == 0) return smoothstep(outer, inner, alignment);
+
+    JSD_LIGHT_VECTOR right = normalize(JSD_LIGHT_VECTOR(forward.z, 0.0, -forward.x));
+    float side = dot(ray, right) / alignment;
+    float elevation = dot(ray, cross(forward, right)) / alignment;
+    if (pattern == 2) {
+        float width = 1.0 - smoothstep(0.048, 0.26, abs(side - 0.024));
+        float top = 1.0 - smoothstep(-0.007, -0.0007, elevation);
+        float reach = smoothstep(-0.22, -0.034, elevation);
+        return width * top * reach;
+    }
+
+    // The asymmetric cutoff illuminates the right shoulder without spilling into eye level.
+    float cutoff = -0.0011 + 0.0011 * smoothstep(0.04, 0.19, side);
+    float top = 1.0 - smoothstep(cutoff - 0.0043, cutoff, elevation);
+    float distanceLobe = (1.0 - smoothstep(0.024, 0.128, abs(side - 0.015))) *
+        smoothstep(-0.082, -0.014, elevation);
+    float shoulderLobe = (1.0 - smoothstep(0.093, 0.31, abs(side - 0.037))) *
+        smoothstep(-0.21, -0.058, elevation);
+    float foreground = (1.0 - smoothstep(0.102, 0.37, abs(side - 0.019))) *
+        smoothstep(-0.37, -0.15, elevation) * (1.0 - smoothstep(-0.10, -0.028, elevation));
+    return top * (0.77 * distanceLobe + 0.20 * shoulderLobe + 0.038 * foreground);
+}
+)

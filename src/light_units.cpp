@@ -21,6 +21,26 @@ Light spotLightLumens(V3 position,V3 direction,float lumens,float range,float in
     auto l=pointLightLumens(position,lumens,range,color);l.type=LightType::Spot;l.direction=direction;
     l.innerCone=inner;l.outerCone=outer;l.intensity=float(spotCandela(lumens,inner,outer));return l;
 }
+Light lowBeamLightCandela(V3 position,V3 direction,float candela,float range,Color color,SpotPattern pattern) {
+    if (!std::isfinite(candela) || candela<0.f || !std::isfinite(range) || range<=0.f ||
+        (pattern!=SpotPattern::LowBeam && pattern!=SpotPattern::TrafficLowBeam))
+        throw std::invalid_argument("Invalid low beam intensity, range or pattern");
+    Light light;
+    light.type=LightType::Spot;
+    light.falloff=LightFalloff::InverseSquare;
+    light.position=position;
+    light.direction=direction;
+    light.radius=range;
+    light.color=photometricColor(color);
+    light.intensity=candela;
+    light.innerCone=.04f;
+    // Conservative envelope around the angular profile, used for tile and camera culling.
+    light.outerCone=pattern==SpotPattern::TrafficLowBeam?.43f:.55f;
+    light.spotPattern=pattern;
+    light.contactShadowReach=0.f;
+    light.fogScattering=0.f;
+    return light;
+}
 Color lightColorTemperature(float kelvin){
     if(!std::isfinite(kelvin)||kelvin<1000||kelvin>25000)throw std::invalid_argument("Light temperature must be 1000–25000 K");
     // Planck spectrum integrated with Wyman/Sloan/Shirley's piecewise Gaussian

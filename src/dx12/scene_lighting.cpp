@@ -1,4 +1,6 @@
 #include "scene_state.hpp"
+#include "frontier/detail/light_bounds.hpp"
+#include "frontier/detail/light_shape.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,10 +45,13 @@ void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights
     queue.lights.reserve(lights.size());
     const CullingFrustum frustum(projection*view);
     for (const auto& light:lights) {
-        const auto position=transformPoint(view,light.position);
-        if (light.intensity<=0.f || -position.z+light.radius<nearPlane || -position.z-light.radius>farPlane ||
-            !frustum.intersects({light.position,{light.radius,light.radius,light.radius}})) continue;
-        const auto [left,bottom,right,top]=projectedLight(position,light.radius,projection,nearPlane);
+        const auto direction=normalized(light.direction);
+        const auto [center,radius]=light.type==LightType::Spot?
+            detail::spotInfluence(light.position,direction,light.radius,light.outerCone):std::pair{light.position,light.radius};
+        const auto position=transformPoint(view,center);
+        if (light.intensity<=0.f || -position.z+radius<nearPlane || -position.z-radius>farPlane ||
+            !frustum.intersects({center,{radius,radius,radius}})) continue;
+        const auto [left,bottom,right,top]=projectedLight(position,radius,projection,nearPlane);
         if (left>1.f || right<-1.f || bottom>1.f || top<-1.f) continue;
         const auto tile=[](float ndc,unsigned resolution,unsigned count) {
             const float pixel=std::clamp(ndc*.5f+.5f,0.f,1.f)*float(resolution);
@@ -57,8 +62,9 @@ void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights
         const auto lightIndex=static_cast<unsigned>(queue.lights.size());
         const float emitterRadius=std::min(light.radius,std::max(.015f,light.sourceRadiusMetres));
         queue.lights.push_back({vector4(light.position,light.radius),color4(light.color,light.intensity),
-            vector4(normalized(light.direction),std::cos(light.outerCone)),
-            {std::cos(light.innerCone),float(light.type==LightType::Spot),float(light.falloff==LightFalloff::InverseSquare),emitterRadius},
+            vector4(direction,std::cos(light.outerCone)),
+            {std::cos(light.innerCone),float(detail::packedLightShape(light)),
+                float(light.falloff==LightFalloff::InverseSquare),emitterRadius},
             vector4(light.sourceSpan,light.contactShadowReach),vector4(light.sourceCrossSpan,light.fogScattering)});
         const float spanX=std::max(1.f,float(endX-beginX)*.5f);
         const float spanY=std::max(1.f,float(endY-beginY)*.5f);

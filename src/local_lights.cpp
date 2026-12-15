@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "frontier/detail/light_bounds.hpp"
+#include "frontier/detail/light_shape.hpp"
 namespace rf::gfx {
 void Renderer::Impl::uploadLights() {
     lightRects.clear();
@@ -13,8 +14,8 @@ void Renderer::Impl::uploadLights() {
         data.push_back({l.position.x, l.position.y, l.position.z, l.radius});
         data.push_back({l.color.r, l.color.g, l.color.b, l.intensity});
         data.push_back({d.x, d.y, d.z, std::cos(l.outerCone)});
-        const unsigned flags=unsigned(l.type==LightType::Spot)+2u*unsigned(dot(l.sourceSpan,l.sourceSpan)>1e-8f);
-        data.push_back({std::cos(l.innerCone),float(flags),float(l.falloff==LightFalloff::InverseSquare),l.sourceRadiusMetres});
+        data.push_back({std::cos(l.innerCone),float(detail::packedLightShape(l)),
+            float(l.falloff==LightFalloff::InverseSquare),l.sourceRadiusMetres});
         data.push_back({l.sourceSpan.x,l.sourceSpan.y,l.sourceSpan.z,l.contactShadowReach});
         data.push_back({l.sourceCrossSpan.x,l.sourceCrossSpan.y,l.sourceCrossSpan.z,l.fogScattering});
         const auto [center,radius]=l.type==LightType::Spot?

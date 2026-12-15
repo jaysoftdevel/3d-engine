@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include "shadow_sampling.hpp"
+#include "light_distribution_shader.hpp"
 namespace rf::gfx::lighting {
 inline constexpr char heightDensity[]=R"GLSL(
 float heightPrimitive(float x){
@@ -55,7 +56,7 @@ uniform float fogReferenceHeight;
 uniform vec4 volumePosition[8],volumeExtent[8],volumeColor[8],volumeEmission[8],volumeVelocity[8];
 uniform vec4 fogLightPosition[12],fogLightColor[12],fogLightDirection[12],fogLightCone[12];
 uniform mat4 localShadowMatrices[4];uniform int fogLightShadow[12];uniform vec4 localShadowBlend;
-)GLSL")+heightDensity+shadowAtlasAddressing+R"GLSL(
+)GLSL")+heightDensity+shadowAtlasAddressing+lightDistribution+R"GLSL(
 float lampVisibility(int j,vec3 p){int slot=fogLightShadow[j];if(slot<0)return 1.;
  vec4 q=localShadowMatrices[slot]*vec4(p,1);
  if(q.w<=0.)return 1.;
@@ -138,7 +139,7 @@ void main(){float depth=texture(depthMap,texcoord).r;vec4 q=invVP*vec4(texcoord*
   for(int j=0;j<12;j++){if(j>=lightCount)break;vec4 a=fogLightPosition[j],b=fogLightColor[j],c=fogLightDirection[j],d=fogLightCone[j];vec3 l=a.xyz-p;float dd=dot(l,l);
    if(dd>a.w*a.w||dd<.001)continue;float dist=sqrt(dd),range=max(1.-pow(dist/a.w,4.),0.);
    float attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);
-   if(d.y>.5)attenuation*=smoothstep(c.w,d.x,dot(-l/dist,normalize(c.xyz)));
+   attenuation*=lightAngularWeight(int(d.y),-l/dist,c.xyz,d.x,c.w);
    if(attenuation<=.000001)continue;
    incoming+=b.rgb*b.w*attenuation*phase(dot(ray,l/dist),g)*lampVisibility(j,p);
   }

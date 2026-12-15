@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.111";
+inline constexpr const char *Version = "0.5.112";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -303,6 +303,7 @@ struct FogVolume {
 };
 enum class LightType { Point, Spot };
 enum class LightFalloff { Legacy, InverseSquare };
+enum class SpotPattern { Circular, LowBeam, TrafficLowBeam };
 struct Light {
     V3 position;
     float radius = 10;
@@ -331,11 +332,15 @@ struct Light {
     // Optional perpendicular half-span of a rectangular emitter, in world metres.
     // A single span forms a line emitter. Both zero spans retain the point source.
     V3 sourceCrossSpan{};
+    SpotPattern spotPattern = SpotPattern::Circular;
 };
 // Helpers accept luminous flux in lumens; returned intensity is candela.
 Light pointLightLumens(V3 position,float lumens,float rangeMetres,Color color={});
 Light spotLightLumens(V3 position,V3 direction,float lumens,float rangeMetres,
                       float innerHalfAngleRadians,float outerHalfAngleRadians,Color color={});
+// Direction is the optical axis. Both patterns cut off above it and favour the right shoulder.
+Light lowBeamLightCandela(V3 position,V3 direction,float candela,float rangeMetres,Color color={},
+                         SpotPattern pattern=SpotPattern::LowBeam);
 // Planckian emitter chromaticity in linear sRGB, normalized to unit luminance.
 Color lightColorTemperature(float kelvin);
 struct Terrain {

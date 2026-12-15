@@ -3,6 +3,7 @@
 #include "internal.hpp"
 #include "shaders.hpp"
 #include "fog_shader.hpp"
+#include "frontier/detail/light_shape.hpp"
 #include <stdexcept>
 namespace rf::gfx {
 using namespace vl;
@@ -294,7 +295,8 @@ unsigned Renderer::Impl::applyAtmosphere(unsigned source) {
             vec4("fogLightPosition",j,l.position.x,l.position.y,l.position.z,l.radius);
             vec4("fogLightColor",j,l.color.r,l.color.g,l.color.b,l.intensity*l.fogScattering);
             vec4("fogLightDirection",j,d.x,d.y,d.z,std::cos(l.outerCone));
-            vec4("fogLightCone",j,std::cos(l.innerCone),float(l.type==LightType::Spot),float(l.falloff==LightFalloff::InverseSquare),l.sourceRadiusMetres);
+            vec4("fogLightCone",j,std::cos(l.innerCone),float(detail::packedLightShape(l)),
+                float(l.falloff==LightFalloff::InverseSquare),l.sourceRadiusMetres);
         }
         gl.BindFramebuffer(GL_FRAMEBUFFER,fogScattering.fbo);gl.Viewport(0,0,std::max(1,width/2),std::max(1,height/2));
         gl.BindVertexArray(fullscreenVao);gl.DrawArrays(GL_TRIANGLES,0,3);stats.drawCalls++;stats.postPasses++;
@@ -514,7 +516,10 @@ void Renderer::light(const Light &light) {
         length(light.sourceSpan)>light.radius || length(light.sourceCrossSpan)>light.radius ||
         light.contactShadowReach<0.f || light.fogScattering<0.f || light.fogScattering>1.f ||
         light.lensFlare<0.f || light.lensFlare>4.f ||
-        (light.type == LightType::Spot && length(light.direction) < 1e-8f))
+        (light.type == LightType::Spot && length(light.direction) < 1e-8f) ||
+        (light.spotPattern!=SpotPattern::Circular &&
+            (light.type!=LightType::Spot || light.direction.x*light.direction.x+light.direction.z*light.direction.z<1.e-8f ||
+             (light.spotPattern!=SpotPattern::LowBeam && light.spotPattern!=SpotPattern::TrafficLowBeam))))
         throw std::invalid_argument("invalid local light");
     if(light.castShadow){
         if(light.type!=LightType::Spot||!light.shadowId||light.outerCone>=pi*.5f-.001f||light.radius<=.1f)
