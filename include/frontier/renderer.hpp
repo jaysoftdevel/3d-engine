@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.117";
+inline constexpr const char *Version = "0.5.118";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -536,6 +536,8 @@ class Renderer {
     MeshId stageMesh(std::vector<Vertex> vertices);
     MeshId stageIndexedMesh(std::vector<Vertex> vertices,std::vector<unsigned> triangles);
     bool requestMesh(MeshId mesh,float distanceMetres);
+    // Checks whether the mesh can be drawn without changing its upload priority.
+    bool meshResident(MeshId mesh) const;
     // Prime the requested meshes at a loading boundary, within the normal residency limit.
     // Call after begin() and before submitting the scene that will use them.
     void preloadMeshes(std::span<const MeshId> meshes);

@@ -144,6 +144,19 @@ void textureReadAheadTest(Renderer& renderer,Check check) {
     renderer.end();
     check(renderer.textureMipReady(limited,64) && !renderer.textureMipReady(limited,128),
           "A forecast cannot increase the edge of a visible request for the same texture");
+    const auto mesh=renderer.stageMesh(makeBox());
+    check(!renderer.meshResident(mesh),"A staged mesh can be inspected without scheduling an upload");
+    renderer.begin(camera);
+    renderer.requestMesh(mesh,400.f);
+    renderer.end();
+    check(renderer.meshResident(mesh),"The mesh query reports completed uploads");
+    for (unsigned frame=0;frame<192u;++frame) {
+        renderer.begin(camera);
+        renderer.end();
+    }
+    check(renderer.textureMipReady(preview,1024) && renderer.meshResident(mesh),
+          "A quiet interval leaves forecast detail resident when the caches have room");
+    renderer.destroyMesh(mesh);
     renderer.destroyTexture(limited);
     renderer.destroyTexture(preview);
     renderer.destroyTexture(fine);

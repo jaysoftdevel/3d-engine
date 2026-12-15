@@ -15,7 +15,8 @@ namespace {
 constexpr std::size_t meshBudget=3u*1024u*1024u;
 constexpr std::size_t meshLimit=96u*1024u*1024u;
 constexpr std::size_t mipBudget=512u*1024u;
-constexpr unsigned retainFrames=160;
+constexpr std::size_t idleTextureDetailLimit=96u*1024u*1024u;
+constexpr unsigned textureIdleFrames=160;
 constexpr unsigned textureMinLod=0x813A;
 
 bool cpuDecodableBc7(const PreparedMipChain& prepared) {
@@ -74,6 +75,9 @@ bool Renderer::requestMesh(MeshId id,float distanceMetres) {
         } else source.distance=std::min(distanceMetres,source.distance);
     }
     return i.meshes.contains(id.value);
+}
+bool Renderer::meshResident(MeshId id) const {
+    return impl->meshes.contains(id.value);
 }
 
 void Renderer::preloadMeshes(std::span<const MeshId> meshes) {
@@ -164,12 +168,7 @@ TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain levels,bool sr
 
 int Renderer::Impl::textureMip(const GpuTexture& t,int edge) const {
     edge=std::clamp(edge,1,std::min(caps.maxTextureSize,textureEdgeLimit(settings().textureQuality)));
-    int level=0;
-    for (const auto& mip:t.mips) {
-        if (std::max(mip.width,mip.height)<=edge) return level;
-        ++level;
-    }
-    return level-1;
+    return detail::streamedMipForEdge(unsigned(std::max(t.width,t.height)),unsigned(edge));
 }
 
 void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres) {
@@ -291,13 +290,8 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             meshes.erase(gpu);
             streamedMeshBytes-=source.bytes();
         };
-        // Eviction never removes a mesh requested or submitted in this frame.
-        std::erase_if(residentStreamedMeshes,[&](unsigned id) {
-            const auto& source=stagedMeshes.at(id);
-            if (frameIndex-source.requestedFrame<=retainFrames) return false;
-            retireMesh(meshes.find(id),source);
-            return true;
-        });
+        // Keep prepared geometry until there is actual mesh cache pressure.
+        // The victim selection below still protects meshes used this frame.
         stats.streamedMeshes=static_cast<unsigned>(residentStreamedMeshes.size());
         std::erase_if(meshRequests,[&](unsigned id){return !stagedMeshes.contains(id) || meshes.contains(id);});
         sortMeshRequests(meshRequests,meshRequestPriorities,[&](unsigned id) {
@@ -364,14 +358,19 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         const auto found=textures.find(id);
         return found==textures.end()?nullptr:&found->second.demand;
     },resident);
-    detail::shareTextureBudget(textureRequestQueues,mipBudget,stats,[&](unsigned lane,std::size_t budget) {
+    using Clock=std::chrono::steady_clock;
+    const auto burstDeadline=!preloadMeshes && textureRequestQueues[0].size()>=detail::textureBurstBacklog?
+        Clock::now()+detail::textureBurstCpuTime:Clock::time_point{};
+    bool burst=false;
+    const auto missedDeadline=[&] { return burst && Clock::now()>=burstDeadline; };
+    const auto streamLane=[&](unsigned lane,std::size_t budget) {
         const auto finish=stats.mipUploadBytes+budget;
         for (const auto& entry:textureRequestQueues[lane]) {
-            if (stats.mipUploadBytes>=finish) break;
+            if (stats.mipUploadBytes>=finish || missedDeadline()) break;
             auto& t=textures.at(entry.second);
             const int desired=std::max(t.demand.level,textureMip(t,caps.maxTextureSize));
             const int previousMip=t.residentMip;
-            for (int level=t.residentMip-1;level>=desired;--level) {
+            for (int level=t.residentMip-1;level>=desired && !missedDeadline();--level) {
                 const auto remaining=finish-stats.mipUploadBytes;
                 if (t.pendingMip<0 && uploadedMipBytes(t,t.mips[level])<=remaining) uploadMip(t,level);
                 else if (!uploadMipPart(t,level,remaining)) break;
@@ -382,16 +381,47 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
                 gl.TexParameterf(GL_TEXTURE_2D,textureMinLod,t.mipReveal.minLod());
             }
         }
-    });
+    };
+    detail::shareTextureBudget(textureRequestQueues,mipBudget,stats,streamLane);
+    if (burstDeadline!=Clock::time_point{}) {
+        burst=true;
+        streamLane(0u,detail::textureBurstAllowance(textureRequestQueues,mipBudget,stats));
+    }
     detail::countPendingTextures(textureRequestQueues,requestFrame,stats,
         [&](unsigned id)->auto& { return textures.at(id).demand; },resident);
-    if (frameIndex%32u==0) for (auto& [id,t]:textures) {
-        (void)id;
-        if (t.mips.empty() || frameIndex-t.lastRequested<=retainFrames ||
-            (t.pendingMip<0 && t.residentMip>=textureMip(t,t.coarseEdge))) continue;
-        gl.DeleteTextures(1,&t.object);
-        t.object=0;
-        refreshStreamTexture(t);
+    if (frameIndex%32u==0) {
+        struct IdleTexture { GpuTexture* texture; std::size_t bytes; unsigned age; };
+        std::vector<IdleTexture> idle;
+        std::size_t idleBytes=0;
+        for (auto& [id,t]:textures) {
+            (void)id;
+            const auto age=frameIndex-t.lastRequested;
+            if (t.mips.empty() || age<=textureIdleFrames) continue;
+            const int coarse=textureMip(t,t.coarseEdge);
+            std::size_t detailBytes=0;
+            for (int level=std::max(0,t.residentMip);level<coarse;++level)
+                detailBytes+=uploadedMipBytes(t,t.mips[level]);
+            if (t.pendingMip>=0) detailBytes+=uploadedMipBytes(t,t.mips[t.pendingMip]);
+            if (!detailBytes) continue;
+            idleBytes+=detailBytes;
+            idle.push_back({&t,detailBytes,age});
+        }
+        if (idleBytes>idleTextureDetailLimit) {
+            std::ranges::sort(idle,[](const IdleTexture& a,const IdleTexture& b) {
+                return a.age==b.age?a.bytes>b.bytes:a.age>b.age;
+            });
+            std::size_t trimmed=0;
+            const auto uploaded=stats.mipUploadBytes;
+            for (const auto& entry:idle) {
+                auto& t=*entry.texture;
+                gl.DeleteTextures(1,&t.object);
+                t.object=0;
+                refreshStreamTexture(t);
+                idleBytes-=entry.bytes;
+                if (idleBytes<=idleTextureDetailLimit || ++trimmed>=8u ||
+                    stats.mipUploadBytes-uploaded>=mipBudget) break;
+            }
+        }
     }
 }
 }

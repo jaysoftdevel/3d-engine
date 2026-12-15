@@ -188,6 +188,9 @@ bool Renderer::requestMesh(MeshId id,float distanceMetres) {
     }
     return impl->meshes.contains(id.value);
 }
+bool Renderer::meshResident(MeshId id) const {
+    return impl->meshes.contains(id.value);
+}
 
 void Renderer::preloadMeshes(std::span<const MeshId> meshes) {
     auto& i=*impl;

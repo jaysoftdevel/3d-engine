@@ -178,6 +178,7 @@ struct Device::Impl {
     DXGI_QUERY_VIDEO_MEMORY_INFO localMemory{};
     std::chrono::steady_clock::time_point memorySampled{};
     double queueWaitMilliseconds{};
+    std::chrono::steady_clock::time_point lastQueueWait{};
     bool trackQueueWait{};
     Event event;
     std::array<Batch,frameCount> batches;
@@ -315,8 +316,9 @@ void Device::Impl::wait(std::uint64_t value) {
     if (status==WAIT_FAILED) require(HRESULT_FROM_WIN32(GetLastError()),"Wait for Direct3D 12 fence");
     if (status!=WAIT_OBJECT_0) throw std::runtime_error("Unexpected Direct3D 12 fence wait status");
     check();
+    lastQueueWait=std::chrono::steady_clock::now();
     if (trackQueueWait)
-        queueWaitMilliseconds+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count();
+        queueWaitMilliseconds+=std::chrono::duration<double,std::milli>(lastQueueWait-began).count();
 }
 
 void Device::Impl::collect() {
@@ -513,6 +515,9 @@ void Device::resetQueueWait(bool enabled) noexcept {
     impl->queueWaitMilliseconds=0;
 }
 double Device::queueWaitMilliseconds() const noexcept { return impl->queueWaitMilliseconds; }
+bool Device::recentQueueWait() const noexcept {
+    return std::chrono::steady_clock::now()-impl->lastQueueWait < std::chrono::milliseconds(20);
+}
 
 void Device::beginTiming(std::uint64_t frameId) {
     auto& state=*impl;

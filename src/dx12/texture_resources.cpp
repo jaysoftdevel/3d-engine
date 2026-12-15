@@ -3,6 +3,7 @@
 #include "../texture_filter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -13,11 +14,8 @@ namespace rf::gfx {
 namespace dx12 {
 
 int mipForEdge(const TextureMipSource& source,int edge) {
-    for (int level=0;level<static_cast<int>(source.levels.size());++level) {
-        const auto& mip=source.levels[static_cast<std::size_t>(level)];
-        if (std::max(mip.width,mip.height)<=static_cast<unsigned>(edge)) return level;
-    }
-    return static_cast<int>(source.levels.size())-1;
+    const auto& first=source.levels.front();
+    return detail::streamedMipForEdge(std::max(first.width,first.height),static_cast<unsigned>(edge));
 }
 std::size_t tailBytes(const TextureMipSource& source,int from) {
     std::size_t bytes=0;
@@ -52,26 +50,39 @@ CopyRows rowsFor(Device& gpu,ID3D12Resource& resource,unsigned subresource) {
     result.rowBytes=static_cast<std::size_t>(rowBytes);
     return result;
 }
+static void packUploadRows(std::byte* target,UINT pitch,const unsigned char* pixels,std::size_t rowBytes,UINT rows) {
+    if (pitch==rowBytes) {
+        std::memcpy(target,pixels,rowBytes*rows);
+        return;
+    }
+    for (UINT y=0;y<rows;++y)
+        std::memcpy(target+std::size_t(y)*pitch,pixels+std::size_t(y)*rowBytes,rowBytes);
+}
+
+static void recordTextureCopy(Device& gpu,ID3D12Resource& upload,ID3D12Resource& texture,
+                              D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout,UINT targetLevel,UINT targetY) {
+    D3D12_TEXTURE_COPY_LOCATION from{};
+    from.pResource=&upload;
+    from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    from.PlacedFootprint=layout;
+    D3D12_TEXTURE_COPY_LOCATION into{};
+    into.pResource=&texture;
+    into.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    into.SubresourceIndex=targetLevel;
+    gpu.commands()->CopyTextureRegion(&into,0,targetY,0,&from,nullptr);
+}
+
 void copyRows(Device& gpu,const Mip& mip,ID3D12Resource& texture,UINT targetLevel,
               CopyRows copy,UINT first,UINT rows,bool compressed) {
     if (!rows) return;
     const auto pitch=copy.layout.Footprint.RowPitch;
     const auto upload=gpu.allocateUpload(std::size_t(pitch)*rows,D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-    for (UINT y=0;y<rows;++y)
-        std::memcpy(upload.cpu+std::size_t(y)*pitch,mip.data.data()+std::size_t(first+y)*copy.rowBytes,copy.rowBytes);
+    packUploadRows(upload.cpu,pitch,mip.data.data()+std::size_t(first)*copy.rowBytes,copy.rowBytes,rows);
     const auto blockHeight=compressed?4u:1u;
     copy.layout.Offset=upload.offset;
     if (rows!=copy.rows)
         copy.layout.Footprint.Height=std::min(copy.layout.Footprint.Height-first*blockHeight,rows*blockHeight);
-    D3D12_TEXTURE_COPY_LOCATION from{};
-    from.pResource=upload.resource;
-    from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    from.PlacedFootprint=copy.layout;
-    D3D12_TEXTURE_COPY_LOCATION into{};
-    into.pResource=&texture;
-    into.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    into.SubresourceIndex=targetLevel;
-    gpu.commands()->CopyTextureRegion(&into,0,first*blockHeight,0,&from,nullptr);
+    recordTextureCopy(gpu,*upload.resource,texture,copy.layout,targetLevel,first*blockHeight);
 }
 bool blockCompressed(const TextureMipSource& source) {
     return source.storageFormat==DXGI_FORMAT_BC1_TYPELESS ||
@@ -85,6 +96,30 @@ void uploadMip(Device& gpu,const TextureMipSource& source,int level,int top,ID3D
     const UINT chunk=std::max(1u,UINT((2u*1024u*1024u)/copy.layout.Footprint.RowPitch));
     for (UINT row=0;row<copy.rows;row+=chunk)
         copyRows(gpu,mip,resource,subresource,copy,row,std::min(chunk,copy.rows-row),blockCompressed(source));
+}
+void uploadMipGroup(Device& gpu,const TextureMipSource& source,int first,int end,ID3D12Resource& resource) {
+    if (end-first==1) {
+        uploadMip(gpu,source,first,first,resource);
+        return;
+    }
+    // The streamed texture cannot exceed the device's maximum mip count.
+    constexpr std::size_t maxLevels=D3D12_REQ_MIP_LEVELS;
+    std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT,maxLevels> layouts{};
+    std::array<UINT,maxLevels> rows{};
+    std::array<UINT64,maxLevels> rowBytes{};
+    UINT64 totalBytes=0;
+    const auto description=resource.GetDesc();
+    const auto count=static_cast<UINT>(end-first);
+    gpu.device()->GetCopyableFootprints(&description,0,count,0,layouts.data(),rows.data(),rowBytes.data(),&totalBytes);
+    const auto upload=gpu.allocateUpload(static_cast<std::size_t>(totalBytes),D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    for (UINT level=0;level<count;++level) {
+        auto& layout=layouts[level];
+        const auto& mip=source.levels[static_cast<std::size_t>(first)+level];
+        packUploadRows(upload.cpu+static_cast<std::size_t>(layout.Offset),layout.Footprint.RowPitch,
+            mip.data.data(),static_cast<std::size_t>(rowBytes[level]),rows[level]);
+        layout.Offset+=upload.offset;
+        recordTextureCopy(gpu,*upload.resource,resource,layout,level,0);
+    }
 }
 void copyMipTail(Device& gpu,const Texture& old,ID3D12Resource& result,int oldTop,int newTop,int levels) {
     if (!old.resource) return;

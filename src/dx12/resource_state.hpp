@@ -36,11 +36,17 @@ struct MeshSource {
         return vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned);
     }
 };
+struct CopyRows {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+    UINT rows{};
+    std::size_t rowBytes{};
+};
 struct TextureBuild {
     unsigned id{};
     int top{};
     UINT copiedRows{};
     ComPtr<ID3D12Resource> resource;
+    CopyRows copy{};
     std::uint64_t requestedFrame{};
 };
 struct ResourceState {
@@ -58,7 +64,6 @@ inline constexpr auto textureRead=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D
 inline constexpr std::size_t meshBudget=3u*1024u*1024u,meshLimit=96u*1024u*1024u;
 // Reserve headroom for frame targets, default opaque meshes and device allocations.
 inline constexpr std::size_t textureBudget=2u*1024u*1024u,detailLimit=384u*1024u*1024u;
-inline constexpr std::uint64_t retainFrames=160;
 
 inline ResourceState& assets(auto& renderer) {
     if (!renderer.resourceState) renderer.resourceState=std::make_shared<ResourceState>();
@@ -71,16 +76,12 @@ void retireMesh(Device& gpu,Mesh& mesh);
 int mipForEdge(const TextureMipSource& source,int edge);
 std::size_t tailBytes(const TextureMipSource& source,int from);
 ComPtr<ID3D12Resource> newTexture(Device& gpu,const TextureMipSource& source,int top);
-struct CopyRows {
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
-    UINT rows{};
-    std::size_t rowBytes{};
-};
 CopyRows rowsFor(Device& gpu,ID3D12Resource& resource,unsigned subresource);
 void copyRows(Device& gpu,const Mip& mip,ID3D12Resource& texture,UINT targetLevel,
               CopyRows copy,UINT first,UINT rows,bool compressed);
 bool blockCompressed(const TextureMipSource& source);
 void uploadMip(Device& gpu,const TextureMipSource& source,int level,int top,ID3D12Resource& resource);
+void uploadMipGroup(Device& gpu,const TextureMipSource& source,int first,int end,ID3D12Resource& resource);
 void copyMipTail(Device& gpu,const Texture& old,ID3D12Resource& result,int oldTop,int newTop,int levels);
 void retireTexture(Device& gpu,Texture& texture);
 void updateTextureViews(Device& gpu,Texture& texture,const TextureMipSource& source,float minLod);

@@ -47,6 +47,7 @@ public:
     std::uint64_t nextSceneFrameId() noexcept;
     void resetQueueWait(bool enabled) noexcept;
     double queueWaitMilliseconds() const noexcept;
+    bool recentQueueWait() const noexcept;
     void beginTiming(std::uint64_t frameId);
     void timestamp(TimingPoint point) noexcept;
     void endTiming() noexcept;

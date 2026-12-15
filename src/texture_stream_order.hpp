@@ -4,11 +4,19 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <chrono>
 #include <limits>
 #include <utility>
 #include <vector>
 
 namespace rf::gfx::detail {
+
+inline constexpr int streamedMipForEdge(unsigned edge,unsigned limit) {
+    // At level L the integer edge is edge >> L, so the first fitting
+    // level is the first power of two greater than edge / (limit+1).
+    return static_cast<int>(std::bit_width(edge/(limit+1u)));
+}
 
 struct TextureDemand {
     std::uint64_t frame{}, queuedFrame{}, firstPending{}, lastPending{};
@@ -48,6 +56,16 @@ inline constexpr unsigned textureQueue(TexturePriority priority) {
 }
 
 using TextureQueues=std::array<std::vector<std::pair<float,unsigned>>,2>;
+
+inline constexpr std::size_t textureBurstBacklog=12u;
+inline constexpr auto textureBurstCpuTime=std::chrono::microseconds(2500);
+
+inline std::size_t textureBurstAllowance(const TextureQueues& queues,std::size_t base,const Statistics& stats) {
+    // Keep the normal budget when it can keep up, including a small tolerance
+    // for rows that could not fit at the end of the last copy.
+    if (queues[0].size()<textureBurstBacklog || stats.mipUploadBytes<base-base/16u) return 0u;
+    return std::min(base,2u*base-std::min(2u*base,stats.mipUploadBytes));
+}
 
 template<class Lookup,class Resident>
 void orderTextureRequests(TextureQueues& queues,const std::vector<unsigned>& requested,

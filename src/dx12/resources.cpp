@@ -40,20 +40,15 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         retireMesh(gpu,it->second);
         meshes.erase(it);
     };
-    std::erase_if(a.residentMeshes,[&](unsigned id) {
+    for (const unsigned id:a.residentMeshes) {
         const auto& source=a.meshes.at(id);
-        if (a.frame-source.requestedFrame>retainFrames) {
-            releaseMesh(id);
-            return true;
-        }
         meshBytes+=source.bytes();
         ++stats.streamedMeshes;
         if (source.requestedFrame!=a.frame) {
             disposableMeshes.push_back(id);
             disposableMeshBytes+=source.bytes();
         }
-        return false;
-    });
+    }
     std::erase_if(a.meshRequests,[&](unsigned id){return !a.meshes.contains(id) || meshes.contains(id);});
     sortMeshRequests(a.meshRequests,a.meshRequestPriorities,[&](unsigned id) {
         return a.meshes.at(id).distance;
@@ -133,7 +128,6 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
     auto& disposableTextures=a.disposableTextures;
     disposableTextures.clear();
     bool textureVictimsSorted=false;
-    unsigned ambientReductions=0;
     for (auto& [id,source]:a.textures) if (source.staged) {
         const int base=coarseTop(source,cap);
         const int allowed=mipForEdge(source,cap);
@@ -141,14 +135,13 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             for (auto& pending:a.pendingTextures)
                 if (pending && pending->id==id) cancelPending(pending);
             reduceTexture(id,source,allowed);
-        } else if (source.residentTop<base && a.frame-source.demand.frame>retainFrames && ambientReductions<8) {
-            reduceTexture(id,source,base);
-            ++ambientReductions;
         } else if (!preloadMeshes && source.mipReveal.advance(environment.deltaSeconds)) {
             updateTextureViews(gpu,textures.at(id),source,source.mipReveal.minLod());
         }
         if (source.residentTop<base) {
             textureDetail+=tailBytes(source,source.residentTop)-tailBytes(source,base);
+            // Look-ahead mips must survive the travel time to the texture.
+            // Keep inactive refinements until another request needs their space.
             if (source.demand.frame!=a.frame &&
                 std::ranges::none_of(a.pendingTextures,[&](const auto& pending) { return pending && pending->id==id; }))
                 disposableTextures.push_back(id);
@@ -159,6 +152,10 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         const auto found=a.textures.find(id);
         return found==a.textures.end()?nullptr:&found->second.demand;
     },resident);
+    const auto burstDeadline=!preloadMeshes && a.textureRequestQueues[0].size()>=detail::textureBurstBacklog?
+        Clock::now()+detail::textureBurstCpuTime:Clock::time_point{};
+    bool burst=false;
+    const auto missedDeadline=[&] { return burst && (Clock::now()>=burstDeadline || gpu.recentQueueWait()); };
     std::array<unsigned,2> allocations{};
     const auto streamTexture=[&](unsigned id,unsigned lane,std::size_t& budget) {
         auto& source=a.textures.at(id);
@@ -179,7 +176,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             source.residentTop=top;
             textureDetail+=added;
         };
-        while (budget && source.residentTop>goal) {
+        while (budget && source.residentTop>goal && !missedDeadline()) {
             const bool continuing=pending && pending->id==id;
             int newTop=source.residentTop-1;
             const auto& nextMip=source.levels[static_cast<std::size_t>(newTop)];
@@ -227,8 +224,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
                     static_cast<int>(source.levels.size()));
                 if (uploadBytes<=budget) {
                     try {
-                        for (int level=source.residentTop-1;level>=newTop;--level)
-                            uploadMip(gpu,source,level,newTop,*resource.Get());
+                        uploadMipGroup(gpu,source,newTop,source.residentTop,*resource.Get());
                     } catch (...) {
                         gpu.retire(std::move(resource));
                         throw;
@@ -238,10 +234,11 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
                     publish(std::move(resource),newTop,added);
                     continue;
                 }
-                pending.emplace(TextureBuild{id,newTop,0,std::move(resource),a.frame});
+                const auto copy=rowsFor(gpu,*resource.Get(),0);
+                pending.emplace(TextureBuild{id,newTop,0,std::move(resource),copy,a.frame});
             }
             auto& build=*pending;
-            const auto copy=rowsFor(gpu,*build.resource.Get(),0);
+            const auto copy=build.copy;
             const auto rows=static_cast<UINT>(std::min<std::size_t>(copy.rows-build.copiedRows,budget/copy.rowBytes));
             if (!rows) break;
             copyRows(gpu,nextMip,*build.resource.Get(),0,copy,build.copiedRows,rows,blockCompressed(source));
@@ -258,11 +255,12 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             if (&pending!=&a.pendingTextures[lane]) break;
         }
     };
-    detail::shareTextureBudget(a.textureRequestQueues,textureBudget,stats,[&](unsigned lane,std::size_t budget) {
+    const auto streamLane=[&](unsigned lane,std::size_t budget) {
         // Finish a used partial resource first. Small complete requests can
         // still run in either lane even while a large texture is being built.
         unsigned resumed=0;
         for (auto& pending:a.pendingTextures) {
+            if (!budget || missedDeadline()) break;
             if (!pending) continue;
             const auto id=pending->id;
             const auto& source=a.textures.at(id);
@@ -272,13 +270,18 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             ++resumed;
         }
         for (const auto& entry:a.textureRequestQueues[lane]) {
-            if (!budget) break;
+            if (!budget || missedDeadline()) break;
             const auto id=entry.second;
             if (resumed && std::ranges::any_of(a.pendingTextures,[&](const auto& pending) {
                 return pending && pending->id==id; })) continue;
             streamTexture(id,lane,budget);
         }
-    });
+    };
+    detail::shareTextureBudget(a.textureRequestQueues,textureBudget,stats,streamLane);
+    if (burstDeadline!=Clock::time_point{}) {
+        burst=true;
+        streamLane(0u,detail::textureBurstAllowance(a.textureRequestQueues,textureBudget,stats));
+    }
     detail::countPendingTextures(a.textureRequestQueues,a.frame,stats,
         [&](unsigned id)->auto& { return a.textures.at(id).demand; },resident);
     a.textureRequests.clear();
