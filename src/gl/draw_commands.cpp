@@ -144,7 +144,8 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
     transparentOrder.clear();
     const auto started = std::chrono::steady_clock::now();
     prepared.resize(commands.size());
-    const CullingFrustum cameraFrustum(vp);
+    const float farPlane=camera.farPlane>0.f?camera.farPlane:settings().viewDistance;
+    const CullingFrustum cameraFrustum(vp,camera.position,camera.direction,farPlane);
     const float rangeSquared=settings().viewDistance*settings().viewDistance;
     const bool shadowSun=shadowFbo && environment.sunIntensity>0.f;
     const bool shadowLocal=shadowFbo && std::any_of(lights.begin(),lights.end(),[](const Light& light) {
@@ -179,6 +180,7 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
                         bits(a.emissive.r),
                         bits(a.emissive.g),
                         bits(a.emissive.b),
+                        unsigned(a.filterDistantEmission),
                         unsigned(a.receiveShadow),
                         unsigned(a.alphaMode),
                         bits(a.alphaCutoff),

@@ -1,9 +1,3 @@
-uint2 fogTileRange(float2 pixel) {
-    if (lightGrid.w == 0) return 0;
-    uint2 tile = min(uint2(max(0.0, pixel)) / lightGrid.z, lightGrid.xy - 1u);
-    return tileRanges[tile.y * lightGrid.x + tile.x];
-}
-
 float scatterPhase(float lightViewCosine, float g) {
     float inverseRoot = rsqrt(max(0.015, 1.0 + g * g - 2.0 * g * lightViewCosine));
     return (1.0 - g * g) * inverseRoot * inverseRoot * inverseRoot;
@@ -77,7 +71,8 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
     float previousDensityLog = eyeDensityLog;
     float previousAirDensity = relativeAirDensity(previousDensityLog);
     output[uint3(id.xy, 0)] = float4(0, 0, 0, 1);
-    uint2 lights = fogTileRange(uv * sourceSize.xy);
+    float2 lightPixel = uv * sourceSize.xy;
+    float viewDepthPerMetre = mul(viewProjection, float4(ray, 0.0)).w;
 
     float3 skyTint = aerialFogColor();
     float sunPhase = scatterPhase(dot(ray, sunDirection.xyz), 0.35);
@@ -102,7 +97,8 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
         }
         float distanceMetres = froxelOptions.y * (exp2(logarithmicStep * slice) - 1.0);
         float lengthMetres = distanceMetres - previous;
-        float3 world = eyeTime.xyz + ray * (0.5 * (previous + distanceMetres));
+        float sampleDistance = 0.5 * (previous + distanceMetres);
+        float3 world = eyeTime.xyz + ray * sampleDistance;
         float densityLog = eyeDensityLog + rayDensityLogSlope * distanceMetres;
         float airDensity = relativeAirDensity(densityLog);
         float extinction = aerial.x * meanAirDensity(previousDensityLog, densityLog, previousAirDensity, airDensity);
@@ -130,6 +126,7 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
         if (extinction > 0.000001) {
             float cellTransmission = exp(-extinction * lengthMetres);
             float g = clamp(weightedPhase / extinction, -0.6, 0.6);
+            uint2 lights = lightClusterRange(lightPixel, sampleDistance * viewDepthPerMetre);
             float3 incident = sunScatter * fogSunVisibility(world) + 0.18 * fogLocalLights(lights, world, ray, g);
             scatter += transmission * (1.0 - cellTransmission) *
                 ((fogColor + scatteredColor * incident + glow) / extinction);

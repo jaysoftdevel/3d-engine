@@ -4,12 +4,20 @@ float lightAngularWeight(int shape, JSD_LIGHT_VECTOR ray, JSD_LIGHT_VECTOR forwa
     if ((shape & 1) == 0) return 1.0;
     float alignment = dot(ray, forward);
     if (alignment <= outer) return 0.0;
-    int pattern = shape >> 2;
+    int pattern = (shape >> 2) & 3;
     if (pattern == 0) return smoothstep(outer, inner, alignment);
 
     JSD_LIGHT_VECTOR right = normalize(JSD_LIGHT_VECTOR(forward.z, 0.0, -forward.x));
     float side = dot(ray, right) / alignment;
     float elevation = dot(ray, cross(forward, right)) / alignment;
+    if (pattern == 3) {
+        // The elongated pool follows the road. Stronger off-axis output covers
+        // the gaps between masts with a single optic per carriageway.
+        float along = abs(side);
+        float pool = (1.0 - smoothstep(3.0, 12.5, along)) *
+            (1.0 - smoothstep(0.35, 1.32, abs(elevation)));
+        return pool * (0.36 + 2.85 * smoothstep(0.48, 3.65, along));
+    }
     if (pattern == 2) {
         float width = 1.0 - smoothstep(0.048, 0.26, abs(side - 0.024));
         float top = 1.0 - smoothstep(-0.007, -0.0007, elevation);

@@ -377,6 +377,7 @@ vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
 // Importance of one light for this receiver: its unshadowed luminance, used by both stochastic selection and ReSTIR.
 float lightWeight(int record,vec3 n,vec3 v,float r,float metal){
  vec4 a=texelFetch(lightData,record),b=texelFetch(lightData,record+1),c=texelFetch(lightData,record+2),d=texelFetch(lightData,record+3);
+ if((int(d.y)&16)!=0)return 0.;
  vec3 delta=a.xyz-P;float dd=max(dot(delta,delta),.0001),dist=sqrt(dd),nl=max(dot(n,delta/dist),0.);
  float attenuation=pow(max(1.-pow(dist/a.w,4.),0.),2.)/(d.z>.5?max(dd,d.w*d.w):dd+1.);
  attenuation*=lightAngularWeight(int(d.y),-delta/dist,c.xyz,d.x,c.w);
@@ -438,14 +439,24 @@ vec3 localLighting(vec3 base,vec3 n,vec3 v,float r,float metal){
  if(localLightCount==0)return vec3(0);
  uvec2 range=clusterLights(linearDepths.y);
  vec3 result=vec3(0);int budget=directSamples;
- if(budget==0||int(range.y)<=budget){for(uint i=0u;i<128u;i++){if(i>=range.y)break;
+ if(budget==0||int(range.y)<=budget||(restir==0&&range.y>128u)){for(uint i=0u;i<range.y;i++){
   result+=evaluateLocal(int(texelFetch(lightIndices,int(range.x+i)).r),base,n,v,r,metal);}return result;}
- if(restir!=0)return restirLighting(base,n,v,r,metal,range,budget);
+ if(restir!=0){
+  for(uint i=0u;i<range.y;i++){
+   int index=int(texelFetch(lightIndices,int(range.x+i)).r);
+   if((int(texelFetch(lightData,index*lightTexels+3).y)&16)!=0)result+=evaluateLocal(index,base,n,v,r,metal);
+  }
+  return result+restirLighting(base,n,v,r,metal,range,budget);
+ }
  float weights[128];float sum=0.;
  for(uint j=0u;j<128u;j++){if(j>=range.y)break;
-  sum+=lightWeight(int(texelFetch(lightIndices,int(range.x+j)).r)*lightTexels,n,v,r,metal);weights[j]=sum;
+  int index=int(texelFetch(lightIndices,int(range.x+j)).r);
+  if((int(texelFetch(lightData,index*lightTexels+3).y)&16)!=0)result+=evaluateLocal(index,base,n,v,r,metal);
+  else sum+=lightWeight(index*lightTexels,n,v,r,metal);
+  weights[j]=sum;
  }
- float jitter=directHash(uvec2(gl_FragCoord.xy));
+ if(sum<=0.)return result;
+ float jitter=max(.0001,directHash(uvec2(gl_FragCoord.xy)));
  for(int s=0;s<32;s++){if(s>=budget)break;float target=(float(s)+jitter)/float(budget)*sum;
   int lo=0,hi=int(range.y)-1;for(int k=0;k<7;k++){int mid=(lo+hi)/2;if(weights[mid]<target)lo=mid+1;else hi=mid;}
   int index=int(texelFetch(lightIndices,int(range.x)+lo).r);

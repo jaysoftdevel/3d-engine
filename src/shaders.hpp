@@ -290,14 +290,21 @@ float glassAlpha(float alpha,int mode,vec3 normal,vec3 toEye){
  return mix(alpha,1.,grazingOpacity*pow(1.-cosine,2.8));
 }
 )GLSL";
+#define JSD_EMISSION_TEXT(...) #__VA_ARGS__
+inline constexpr char emissionFilter[] =
+#include "dx12/shaders/emission_filter.inc"
+;
+#undef JSD_EMISSION_TEXT
+
 inline const std::string minimalFragment = std::string(R"GLSL(#version 460 core
 in vec3 N,P;in vec4 tint;in vec2 texcoord;flat in ivec2 panelDamage;
 uniform vec3 eye,sun,sunColor,skyColor,groundColor,emissive;uniform float sunIntensity,ambientIntensity,viewDistance,storm,fogDensity,roughness,metallic,textureScale,alphaCutoff,normalScale;
 uniform sampler2D albedoMap,emissiveMap;uniform samplerBuffer lightData;
 uniform int textured,hasEmissive,textureProjection,alphaMode,doubleSided,localLightCount,physicalLighting;
 uniform float compactClearcoat;
+uniform int filterDistantEmission;
 layout(location=0)out vec4 color;
-)GLSL") + grazingTransmission + lighting::reflectance + lighting::emitterShape + lighting::lightClusters + lighting::layerFog + R"GLSL(
+)GLSL") + emissionFilter + grazingTransmission + lighting::reflectance + lighting::emitterShape + lighting::lightClusters + lighting::layerFog + R"GLSL(
 vec3 safe(vec3 v,vec3 fallback){float d=dot(v,v);return d>1e-12?v*inversesqrt(d):fallback;}
 vec2 mapUV(){vec3 n=abs(N);return textureScale*(textureProjection==0?texcoord:n.y>=n.x&&n.y>=n.z?P.xz:n.x>=n.z?P.zy:P.xy);}
 vec3 shade(vec3 base,vec3 n,vec3 v,vec3 l,vec3 highlight,float pr,float pm,float wrap){
@@ -308,8 +315,14 @@ vec3 shade(vec3 base,vec3 n,vec3 v,vec3 l,vec3 highlight,float pr,float pm,float
 }
 )GLSL" + proceduralSurfaceCode + panelScratches + R"GLSL(
 void main(){vec2 uv=mapUV();vec4 base=tint;if(textured!=0)base*=texture(albedoMap,uv);if(alphaMode==1&&base.a<alphaCutoff)discard;vec3 n=safe(N,vec3(0,1,0));if(doubleSided!=0&&!gl_FrontFacing)n=-n;float pr=roughness,pm=metallic;if(surfaceKind!=0)proceduralSurface(base.rgb,n,pr,pm);float wear=panelWear(panelDamage,L,base.rgb,pr,pm,base.a);base.rgb=physicalReflectance(base.rgb,alphaMode);vec3 v=safe(eye-P,n),sunRay=safe(sun,n);vec3 lit=base.rgb*(physicalLighting!=0?vec3(0):mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.5)+shade(base.rgb,n,v,sunRay,sunRay,pr,pm,diffuseWrap)*sunColor*sunIntensity;
-if(localLightCount>0){uvec2 range=clusterLights(0.);for(uint i=0u;i<128u;i++){if(i>=range.y)break;int index=int(texelFetch(lightIndices,int(range.x+i)).r)*lightTexels;vec4 a=texelFetch(lightData,index),b=texelFetch(lightData,index+1),c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);vec3 delta=a.xyz-P;float dd=dot(delta,delta);if(dd>=a.w*a.w||dd<.000001)continue;float dist=sqrt(dd);vec3 l=delta/dist;float q=dd/(a.w*a.w),fall=max(1.-q*q,0.);float attenuation=fall*fall/(d.z>.5?max(dd,d.w*d.w):dd+1.);attenuation*=lightAngularWeight(int(d.y),-l,c.xyz,d.x,c.w);vec3 highlight=safe(emitterAlongRay(index,d.y,delta,reflect(-v,n)),l);lit+=shade(base.rgb,n,v,l,highlight,pr,pm,0.)*b.rgb*b.w*attenuation;}}
-vec3 e=emissive*surfaceEmission();if(hasEmissive!=0)e*=texture(emissiveMap,uv).rgb;lit+=e;
+if(localLightCount>0){uvec2 range=clusterLights(0.);for(uint i=0u;i<range.y;i++){int index=int(texelFetch(lightIndices,int(range.x+i)).r)*lightTexels;vec4 a=texelFetch(lightData,index),b=texelFetch(lightData,index+1),c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);vec3 delta=a.xyz-P;float dd=dot(delta,delta);if(dd>=a.w*a.w||dd<.000001)continue;float dist=sqrt(dd);vec3 l=delta/dist;float q=dd/(a.w*a.w),fall=max(1.-q*q,0.);float attenuation=fall*fall/(d.z>.5?max(dd,d.w*d.w):dd+1.);attenuation*=lightAngularWeight(int(d.y),-l,c.xyz,d.x,c.w);vec3 highlight=safe(emitterAlongRay(index,d.y,delta,reflect(-v,n)),l);lit+=shade(base.rgb,n,v,l,highlight,pr,pm,0.)*b.rgb*b.w*attenuation;}}
+vec3 e=emissive*surfaceEmission();
+if(hasEmissive!=0){
+ vec3 delta=P-eye;
+ float footprint=filterDistantEmission!=0?distantEmissionScale(dot(delta,delta)):1.;
+ e*=textureGrad(emissiveMap,uv,dFdx(uv)*footprint,dFdy(uv)*footprint).rgb;
+}
+lit+=e;
 if(compactClearcoat>0.){
  vec3 ray=reflect(-v,n);
  float coat=compactClearcoat*(1.-.91*wear)*(.04+.96*pow(1.-clamp(dot(n,v),0.,1.),5.));
@@ -337,7 +350,7 @@ uniform sampler2D albedoMap,normalMap,ormMap,emissiveMap,brdfMap;uniform sampler
 uniform float detailCellsPerMetre,indirectSpecular;uniform vec3 detailStrength;
 uniform float parallaxDepthMetres,shadingFootprint;
 uniform int tireDecalOffset;
-uniform int probeReflectionsOnly;
+uniform int probeReflectionsOnly,filterDistantEmission;
 uniform float interiorDepth;uniform int planarSurface;
 uniform samplerBuffer lightData;
 uniform int physicalLighting,deferIndirect;
@@ -348,7 +361,7 @@ layout(location=0)out vec4 color;layout(location=1)out float reveal;vec4 normal,
 #else
 layout(location=0)out vec4 color;layout(location=1)out vec4 normal;layout(location=2)out vec4 surface;layout(location=3)out vec4 motion;layout(location=4)out vec4 albedo;layout(location=5)out vec4 direct;layout(location=6)out vec4 reservoir;
 #endif
-)GLSL") + grazingTransmission + lighting::refractedBackground + lighting::layerFog + R"GLSL(
+)GLSL") + emissionFilter + grazingTransmission + lighting::refractedBackground + lighting::layerFog + R"GLSL(
 vec3 safeNormal(vec3 a,vec3 fallback){float len=dot(a,a);return len>1e-12?a*inversesqrt(len):fallback;}
 vec3 brdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal){vec3 h=safeNormal(v+l,n);float nl=clamp(dot(n,l),0.,1.),nv=clamp(dot(n,v),.001,1.),nh=clamp(dot(n,h),0.,1.),vh=clamp(dot(v,h),0.,1.);float a=r*r,a2=a*a,d=nh*nh*(a2-1.)+1.,D=a2/max(3.14159265*d*d,1.e-10),k=(r+1.)*(r+1.)/8.;float G=nv/(nv*(1.-k)+k)*nl/max(nl*(1.-k)+k,.001);vec3 f0=mix(vec3(.04),base,metal),F=f0+(1.-f0)*pow(1.-vh,5.);return ((1.-F)*(1.-metal)*base/3.14159265+D*G*F/max(4.*nv*nl,.001))*nl;}
 vec3 environmentDirection(vec3 d){float c=cos(-environmentRotation),s=sin(-environmentRotation);return vec3(c*d.x+s*d.z,d.y,-s*d.x+c*d.z);}
@@ -418,13 +431,14 @@ void sampleRelief() {
  roomUV+=(gx*dot(a,travel)+gy*dot(b,travel))*(hit/area);
  roadRelief=crackDepth(point+travel.xz*hit)*fade;
 }
-vec4 mapped(sampler2D map){
+vec4 mappedFiltered(sampler2D map,float footprint){
  if(textureProjection==0){
-  if(interiorDepth>0.||parallaxDepthMetres>0.)return textureGrad(map,roomUV,dFdx(texcoord)*textureScale,dFdy(texcoord)*textureScale);
+  if(interiorDepth>0.||parallaxDepthMetres>0.||footprint>1.)
+   return textureGrad(map,roomUV,dFdx(texcoord)*(textureScale*footprint),dFdy(texcoord)*(textureScale*footprint));
   return texture(map,texcoord*textureScale);
  }
  vec3 w=weights(normalize(N));
- vec3 p=P*textureScale,dx=dFdx(p),dy=dFdy(p);
+ vec3 p=P*textureScale,dx=dFdx(p)*footprint,dy=dFdy(p)*footprint;
  if(lowestTextures!=0||max(w.x,max(w.y,w.z))>.998){
   if(w.y>=w.x&&w.y>=w.z)return textureGrad(map,p.xz,dx.xz,dy.xz);
   if(w.x>=w.z)return textureGrad(map,p.zy,dx.zy,dy.zy);
@@ -433,6 +447,7 @@ vec4 mapped(sampler2D map){
  return textureGrad(map,p.zy,dx.zy,dy.zy)*w.x+textureGrad(map,p.xz,dx.xz,dy.xz)*w.y+
         textureGrad(map,p.xy,dx.xy,dy.xy)*w.z;
 }
+vec4 mapped(sampler2D map){return mappedFiltered(map,1.);}
 )GLSL" + virtualTextureCode + proceduralSurfaceCode + lighting::shadows + lighting::probes + lighting::ambient + lighting::surfaceFlags + lighting::reflectance + lighting::layers + lighting::emitterShape + lighting::lightClusters + lighting::direct + panelScratches + R"GLSL(
 uniform float subsurface,subsurfaceRadius;uniform vec3 subsurfaceColor;
 uniform int rtShadows;uniform sampler2D rtShadowMask;
@@ -627,7 +642,13 @@ vec3 local=localLighting(base,n,v,r,metal);
  float scatterCode=0.;
  if(subsurface>0.){float q=floor(clamp(subsurface,0.,1.)*31.+.5);if(q>0.)scatterCode=q*32.+floor(clamp(subsurfaceRadius/.25,0.,1.)*31.+.5);}
  direct=vec4(clamp(local,vec3(0),vec3(60000)),scatterCode);lit+=local;reservoir=reservoirResult;
-vec3 e=emissive*surfaceEmission()*roomShade;if(hasEmissive!=0)e*=mapped(emissiveMap).rgb;lit+=e;
+vec3 e=emissive*surfaceEmission()*roomShade;
+if(hasEmissive!=0){
+ vec3 delta=P-eye;
+ float footprint=filterDistantEmission!=0?distantEmissionScale(dot(delta,delta)):1.;
+ e*=mappedFiltered(emissiveMap,footprint).rgb;
+}
+lit+=e;
 float opacity=glassAlpha(baseColor.a,alphaMode,geometricNormal,v);
 vec3 refractedLight=vec3(0);bool refracted=false;
 if(glass){

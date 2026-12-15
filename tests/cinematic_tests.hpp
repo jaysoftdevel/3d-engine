@@ -234,8 +234,9 @@ inline void cinematicGraphicsTests(const std::function<void(bool, const char *)>
     r.end();
     r.check();
     r.validateFrame();
-    test(r.statistics().localLights == 200 && r.statistics().lightTileOverflows > 0,
-         "flat light bins retain bounded ranges when more than 128 lights overlap");
+    test(r.statistics().localLights == 200 && r.statistics().lightTileOverflows == 0 &&
+        r.statistics().maxLightsPerCluster == 200,
+        "every overlapping light survives an overfilled screen bin");
     Environment env;
     env.atmosphere.enabled = true;
     env.atmosphere.clouds = Quality::Medium;

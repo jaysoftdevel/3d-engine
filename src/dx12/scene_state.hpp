@@ -4,6 +4,7 @@
 #include "pipeline_cache.hpp"
 
 #include <frontier/culling.hpp>
+#include <frontier/detail/light_clusters.hpp>
 
 namespace rf::gfx::dx12 {
 
@@ -85,17 +86,11 @@ struct RenderQueue {
         lightSpriteStart=0;
     }
 };
-struct LightTile {
-    std::array<unsigned,localLightLimit> ids;
-    std::array<float,localLightLimit> weights;
-    unsigned count{},weakest{};
-    bool overflow{};
-};
 struct FrameScratch {
     RenderQueue queue;
     std::vector<Candidate> candidates;
     std::vector<Uint4> damage;
-    std::vector<LightTile> lightTiles;
+    std::vector<detail::ProjectedLight> projectedLights;
     std::vector<std::pair<float,Sprite>> transparentSprites;
     std::vector<Sprite> additiveSprites;
 };

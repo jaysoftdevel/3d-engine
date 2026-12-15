@@ -519,7 +519,8 @@ void Renderer::light(const Light &light) {
         (light.type == LightType::Spot && length(light.direction) < 1e-8f) ||
         (light.spotPattern!=SpotPattern::Circular &&
             (light.type!=LightType::Spot || light.direction.x*light.direction.x+light.direction.z*light.direction.z<1.e-8f ||
-             (light.spotPattern!=SpotPattern::LowBeam && light.spotPattern!=SpotPattern::TrafficLowBeam))))
+             (light.spotPattern!=SpotPattern::LowBeam && light.spotPattern!=SpotPattern::TrafficLowBeam &&
+              light.spotPattern!=SpotPattern::Roadway))))
         throw std::invalid_argument("invalid local light");
     if(light.castShadow){
         if(light.type!=LightType::Spot||!light.shadowId||light.outerCone>=pi*.5f-.001f||light.radius<=.1f)

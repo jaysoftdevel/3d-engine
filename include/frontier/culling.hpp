@@ -44,6 +44,13 @@ public:
         }
     }
 
+    CullingFrustum(const Mat4& viewProjection,V3 eye,V3 forward,float farPlane)
+        : CullingFrustum(viewProjection) {
+        // Subtracting the projection rows loses the far plane at large depth ratios.
+        const auto n=normalized(forward)*-1.f;
+        planes_[4]={n,{std::abs(n.x),std::abs(n.y),std::abs(n.z)},farPlane-dot(n,eye)};
+    }
+
     // Return the planes that still intersect the box. A contained parent
     // lets the traversal drop those tests for every descendant.
     int clip(const VisibilityBounds& box,int mask=allPlanes) const {
@@ -67,6 +74,11 @@ private:
 };
 
 inline constexpr float cameraGuardScale=1.20f;
+
+inline float cameraRasterFar(float nearPlane,float viewFar) {
+    // At long ranges, reserve depth values between the draw cutoff and the sky clear value.
+    return viewFar>nearPlane*40000.f?viewFar*1.05f:viewFar;
+}
 
 inline Mat4 cameraVisibilityMatrix(V3 eye,V3 forward,float fovDegrees,float aspect,float nearPlane,float farPlane,
                                    float scale=cameraGuardScale) {

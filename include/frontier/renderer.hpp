@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.112";
+inline constexpr const char *Version = "0.5.114";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -125,6 +125,8 @@ struct Material {
     bool receivesTireDecals = false;
     // Let baked plant meshes store bend weight separately from atlas UV. The tint alpha is then kept opaque.
     bool windWeightFromAlpha = false;
+    // Broaden the texture footprint of small emitters such as distant rooms.
+    bool filterDistantEmission = false;
 };
 // Result of Renderer::pick: what the visibility buffer holds at one pixel, with the triangle's attributes rebuilt
 // analytically from the pixel ray. Displacement applied by the vertex shader (wind, water, tires, panel damage) is not
@@ -303,7 +305,7 @@ struct FogVolume {
 };
 enum class LightType { Point, Spot };
 enum class LightFalloff { Legacy, InverseSquare };
-enum class SpotPattern { Circular, LowBeam, TrafficLowBeam };
+enum class SpotPattern { Circular, LowBeam, TrafficLowBeam, Roadway };
 struct Light {
     V3 position;
     float radius = 10;
@@ -333,6 +335,7 @@ struct Light {
     // A single span forms a line emitter. Both zero spans retain the point source.
     V3 sourceCrossSpan{};
     SpotPattern spotPattern = SpotPattern::Circular;
+    bool stableDirectLighting = false;
 };
 // Helpers accept luminous flux in lumens; returned intensity is candela.
 Light pointLightLumens(V3 position,float lumens,float rangeMetres,Color color={});

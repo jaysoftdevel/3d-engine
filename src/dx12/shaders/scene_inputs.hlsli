@@ -70,7 +70,7 @@ cbuffer Frame : register(b0) {
     float4 windshieldWiper;    // oscillation phase in cycles, negative when parked
     uint4 resources;            // panorama, shadow map, scene HDR, filtered bloom
     uint4 displayModes;         // tone mapper, FXAA, spatial upscale, sharpening
-    uint4 lightGrid;            // columns, rows, pixels per tile, enabled
+    uint4 lightGrid;            // columns, rows, pixels per tile, depth slice count
     uint4 sceneFeatures;        // readable depth SRV, contact quality, reflection surface and trace SRVs
     column_major float4x4 previousViewProjection;
     float4 temporalOptions;
@@ -92,6 +92,14 @@ cbuffer Frame : register(b0) {
     float4 starBasisX, starBasisY, starBasisZ;
 };
 cbuffer DrawIndex : register(b1) { uint firstInstance; }; // Bloom blur uses this DWORD for its prefilter SRV.
+
+uint2 lightClusterRange(float2 pixel, float viewDepth) {
+    if (lightGrid.w == 0) return 0;
+    uint2 tile = min(uint2(max(0.0, pixel)) / lightGrid.z, lightGrid.xy - 1u);
+    // Keep this logarithmic slice mapping in sync with lightDepthSlice on the CPU.
+    uint slice = min(uint(log2(max(1.0, viewDepth))), lightGrid.w - 1u);
+    return tileRanges[(slice * lightGrid.y + tile.y) * lightGrid.x + tile.x];
+}
 
 SamplerState materialSampler : register(s0);
 SamplerState clampSampler : register(s1);

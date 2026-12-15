@@ -2,6 +2,7 @@
 #include "frontier/jobs.hpp"
 #include "frontier/renderer.hpp"
 #include "frontier/culling.hpp"
+#include "frontier/detail/light_clusters.hpp"
 #include "gl.hpp"
 #include "mip_reveal.hpp"
 #include "shader_cache.hpp"
@@ -395,13 +396,8 @@ struct Renderer::Impl {
     std::vector<DamageRange> surfaceDamageRanges;
     int lightGridWidth=0,lightGridHeight=0,lightGridSlices=1,lightGridShift=4;
     int maxLightListTexels=65536;
-    float lightGridNear=1.f,lightGridDepthScale=0.f;
-    struct LightRect {
-        unsigned light;
-        std::array<float,4> screen;
-        float nearDepth,farDepth;
-    };
-    std::vector<LightRect> lightRects;
+    static constexpr float lightGridNear=1.f,lightGridDepthScale=1.f;
+    std::vector<detail::ProjectedLight> lightRects;
     std::vector<std::array<float, 4>> lightUpload;
     std::vector<std::array<unsigned, 2>> lightRanges;
     std::vector<unsigned> lightIndices;
@@ -485,7 +481,7 @@ struct Renderer::Impl {
     void drawParticles(std::size_t first,std::size_t count);
     unsigned drawTransparency(unsigned source);
     std::vector<Draw> commands;
-    using BatchKey = std::array<unsigned, 59>;
+    using BatchKey = std::array<unsigned, 60>;
     struct PreparedDraw {
         const Draw *source;
         const GpuMesh *mesh;

@@ -46,7 +46,7 @@ void Renderer::Impl::pipeline() {
     view = lookAt(camera.position, camera.position + camera.direction);
     const float farDistance=camera.farPlane>0?camera.farPlane:settings().viewDistance;
     projection = perspective(camera.fovDegrees * pi / 180, float(outputWidth) / outputHeight,
-                             camera.nearPlane, farDistance);
+                             camera.nearPlane,cameraRasterFar(camera.nearPlane,farDistance));
     jitter={};
     if (settings().antiAliasing == AntiAliasing::TAA) {
         // Measure motion from an anchor so slow translation or panning eventually restarts jitter.

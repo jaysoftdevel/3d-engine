@@ -246,7 +246,8 @@ void sceneEffectsGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     renderer.light(near);
     renderer.end();
     renderer.check();
-    check(renderer.statistics().lightClusterDepthSlices>1 && renderer.statistics().lightTileOverflows>0 &&
+    check(renderer.statistics().lightClusterDepthSlices>1 && renderer.statistics().lightTileOverflows==0 &&
+        renderer.statistics().maxLightsPerCluster>=148u &&
         middle(renderer.captureRgba())>55,
         "nearby lighting survives a saturated far cluster in the same screen tiles");
 

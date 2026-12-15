@@ -1,5 +1,6 @@
 #pragma once
 #include "../math.hpp"
+#include "../culling.hpp"
 #include <algorithm>
 #include <array>
 #include <utility>
@@ -34,5 +35,23 @@ inline std::pair<V3,float> spotInfluence(V3 position,V3 direction,float range,fl
  const float offset=angle<=pi*.25f?range/(2.f*cosine):range*cosine;
  const float radius=angle<=pi*.25f?offset:range*std::sin(angle);
  return {position+normalized(direction)*offset,radius+.035f};
+}
+
+// Axis extrema of the same spherical sector tested by the lighting shaders.
+// This also works in view space, where the minimum depth of a wide downlight
+// can be much farther away than the enclosing sphere's near edge.
+inline VisibilityBounds spotlightBounds(V3 position,V3 direction,float range,float angle) {
+    if (dot(direction,direction)<.25f) return {position,{range,range,range}};
+    const auto axis=normalized(direction);
+    const float cosine=std::cos(angle), sine=std::sin(angle);
+    const auto extent=[&](float alignment) {
+        if (alignment>=cosine) return range;
+        const float across=std::sqrt(std::max(0.f,1.f-alignment*alignment));
+        return range*std::max(0.f,alignment*cosine+across*sine);
+    };
+    const auto low=position-V3{extent(-axis.x),extent(-axis.y),extent(-axis.z)};
+    const auto high=position+V3{extent(axis.x),extent(axis.y),extent(axis.z)};
+    constexpr V3 margin{.02f,.02f,.02f};
+    return {(low+high)*.5f,(high-low)*.5f+margin};
 }
 }

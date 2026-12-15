@@ -391,11 +391,8 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         sunResponse += thinScatter(d, dot(normal, sunDirection.xyz), baseLinear);
         irradiance += sunResponse * sunColorIntensity.rgb * sunColorIntensity.a * shadowFactor;
     }
-    uint2 range = 0;
-    if (lightGrid.w != 0) {
-        uint2 tile = min(uint2(input.position.xy) / lightGrid.z, lightGrid.xy - 1);
-        range = tileRanges[tile.y * lightGrid.x + tile.x];
-    }
+    float2 lightPixel = input.position.xy - temporalOptions.xy * sourceSize.xy;
+    uint2 range = lightClusterRange(lightPixel, mul(viewProjection, float4(input.world, 1.0)).w);
     [loop] for (uint i = 0; i < range.y; ++i) {
         uint lightIndex = tileLights[range.x + i];
         LightParameters light = sceneLights[lightIndex];
@@ -406,7 +403,8 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         float distanceMetres = sqrt(max(1e-5, squared));
         float3 towards = offset / distanceMetres;
         int shape = int(light.shape.y);
-        bool lowBeam = (shape >> 2) != 0;
+        int pattern = (shape >> 2) & 3;
+        bool lowBeam = pattern == 1 || pattern == 2;
         float radialRatio = squared / (radius * radius);
         if (lowBeam) radialRatio *= radialRatio;
         float weight = saturate(1.0 - radialRatio);
@@ -441,7 +439,9 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float3 emitted = d.emission.rgb;
     if (d.images.w != noImage) {
         Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(d.images.w)];
-        emitted *= sampleMap(image, input, d, geometricNormal, uv).rgb;
+        float3 delta = input.world - eyeTime.xyz;
+        float footprint = d.emission.w > 0.5 ? distantEmissionScale(dot(delta, delta)) : 1.0;
+        emitted *= sampleMapFiltered(image, input, d, geometricNormal, uv, footprint).rgb;
     }
     irradiance = (irradiance + emitted) * roomGlow;
     float finalAlpha = 1.0;

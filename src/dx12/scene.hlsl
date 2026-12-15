@@ -4,6 +4,9 @@
 #include "shaders/light_distribution.inc"
 #undef JSD_LIGHT_TEXT
 #undef JSD_LIGHT_VECTOR
+#define JSD_EMISSION_TEXT(...) __VA_ARGS__
+#include "shaders/emission_filter.inc"
+#undef JSD_EMISSION_TEXT
 #include "shaders/scene_vertices.hlsli"
 #include "shaders/scene_materials.hlsli"
 #include "shaders/scene_lighting.hlsli"

@@ -1,5 +1,6 @@
 #pragma once
 #include <frontier/detail/light_bounds.hpp>
+#include <frontier/detail/light_clusters.hpp>
 #include <cmath>
 template<class Check> void lightBoundsTests(Check check){
  using namespace rf;using namespace rf::gfx::detail;
@@ -32,4 +33,41 @@ template<class Check> void lightBoundsTests(Check check){
    }
  }
  check(coversCone,"spotlight tile bounds contain the complete spherical sector at narrow and wide angles");
+
+ const auto projection=perspective(65.f*pi/180.f,16.f/9.f,.08f,1200.f);
+ const V3 origin{1.f,4.7f,-3.f},axis=normalized(V3{.48f,-.79f,-.41f});
+ const auto side=normalized(cross(axis,{0,1,0})),up=cross(side,axis);
+ for (float angle:{.21f,.55f,1.486f}) {
+    const auto volume=spotlightBounds(origin,axis,109.f,angle);
+    const auto bounds=projectLightVolume(0u,volume,projection,.08f,1200.f);
+    bool covers=true;
+    for (unsigned tilt=0;tilt<=16u;++tilt) for (unsigned around=0;around<32u;++around) {
+        const float cone=angle*float(tilt)/16.f,turn=2.f*pi*float(around)/32.f;
+        const auto ray=axis*std::cos(cone)+(side*std::cos(turn)+up*std::sin(turn))*std::sin(cone);
+        for (float distance:{0.f,7.f,109.f}) {
+            const auto v=origin+ray*distance;
+            if (-v.z<.08f) continue;
+            const float x=v.x*projection.m[0]/-v.z,y=v.y*projection.m[5]/-v.z;
+            if (std::abs(x)>1.f || std::abs(y)>1.f) continue;
+            covers&=bounds && x>=bounds->screen[0] && x<=bounds->screen[2] && y>=bounds->screen[1] &&
+                y<=bounds->screen[3] && -v.z>=bounds->nearDepth && -v.z<=bounds->farDepth;
+        }
+    }
+    check(covers,"near-plane clipping preserves the complete tilted light volume on screen");
+ }
+ std::vector<ProjectedLight> overlap;
+ for (unsigned i=0;i<80u;++i) overlap.push_back({i,{-1.f,-1.f,1.f,1.f},57.f,61.f});
+ overlap.push_back({80u,{-1.f,-1.f,1.f,1.f},2.1f,3.8f});
+ std::vector<std::array<unsigned,2>> ranges;
+ std::vector<unsigned> indices;
+ for (bool topDown:{false,true}) {
+    const auto grid=buildLightGrid(overlap,128,64,5,12,topDown,320,ranges,indices);
+    const auto cells=grid.columns*grid.rows;
+    const auto atFar=ranges[lightDepthSlice(58.f,grid.slices)*cells];
+    const auto atNear=ranges[lightDepthSlice(2.8f,grid.slices)*cells];
+    check(grid.shift>5u && grid.references<=320u && atFar[1]==80u && atNear[1]==1u && indices[atNear[0]]==80u,
+        "bounded light-grid uploads widen cells and keep all near and far lights at their own depths");
+    check(indices[atFar[0]]==0u && indices[atFar[0]+79u]==79u,
+        "dense light bins preserve the full and stable list of emitters");
+ }
 }

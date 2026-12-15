@@ -10,7 +10,6 @@ inline constexpr DXGI_FORMAT hdrFormat=DXGI_FORMAT_R16G16B16A16_FLOAT;
 inline constexpr DXGI_FORMAT depthFormat=DXGI_FORMAT_D32_FLOAT;
 inline constexpr DXGI_FORMAT reflectionSurfaceFormat=DXGI_FORMAT_R32G32_UINT;
 inline constexpr unsigned noIndex=~0u;
-inline constexpr unsigned lightTilePixels=32, localLightLimit=32;
 
 using Float4=std::array<float,4>;
 using Uint4=std::array<unsigned,4>;

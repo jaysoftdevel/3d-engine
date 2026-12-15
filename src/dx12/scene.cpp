@@ -93,7 +93,7 @@ Instance packInstance(const auto& impl,const Candidate& candidate,std::span<cons
     }
     const auto* normal=lowest?nullptr:sceneTexture(impl,m.normalTexture);
     if (normal && normal->normalXY) flags|=512u;
-    return {candidate.model,normalMatrix(candidate.model),color4(m.albedo),color4(m.emissive),
+    return {candidate.model,normalMatrix(candidate.model),color4(m.albedo),color4(m.emissive,float(m.filterDistantEmission)),
         {m.roughness,m.metallic,m.occlusionStrength,m.alphaCutoff},
         {lowest?0.f:m.clearcoat,m.clearcoatRoughness,m.wetness,m.normalScale},
         {m.textureScale,lowest?0.f:m.macroVariation,m.diffuseWrap,m.indirectSpecular},
@@ -370,7 +370,8 @@ void Renderer::Impl::drawScene() {
     state.scene.ensure(gpu,width,height);
     const float farPlane=camera.farPlane>0.f?camera.farPlane:settings.viewDistance;
     const auto view=lookAt(camera.position,camera.position+camera.direction);
-    const auto cameraProjection=perspective(camera.fovDegrees*pi/180.f,float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane);
+    const auto cameraProjection=perspective(camera.fovDegrees*pi/180.f,float(outputWidth)/float(outputHeight),
+        camera.nearPlane,cameraRasterFar(camera.nearPlane,farPlane));
     const float presentationScale=std::max(float(width)/float(outputWidth),float(height)/float(outputHeight));
     auto frame=makeFrame(*this,camera,environment,settings,cameraProjection*view,view,state.scene,false,presentationScale);
     frame.displayModes[2]=belowNative && settings.upscaler==Upscaler::Spatial?1u:0u;
@@ -456,7 +457,7 @@ void Renderer::Impl::drawScene() {
         frame.resources[1]=state.sun.srv.index;
     }
     const CullingFrustum cameraFrustum(cameraVisibilityMatrix(camera.position,camera.direction,camera.fovDegrees,
-        float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane));
+        float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane),camera.position,camera.direction,farPlane);
     prepare(state.scratch,*this,draws,camera,settings,&cameraFrustum,sunFrustum?&*sunFrustum:nullptr,height,&stats,
         motionActive?&temporal:nullptr,sunFarFrustum?&*sunFarFrustum:nullptr,frame.sunFarShadow[3]*.28f);
     if (motionActive) {

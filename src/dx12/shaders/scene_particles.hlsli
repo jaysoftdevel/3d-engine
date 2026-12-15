@@ -129,7 +129,12 @@ float4 particlePs(ParticleVertex input) : SV_Target {
         float sunScatter = scatterPhase(dot(ray, sunDirection.xyz), smoke ? 0.42 : 0.31);
         float shadow = vapour ? fogSunVisibility(input.world) : 1.0;
         float3 sunlight = sunColorIntensity.rgb * sunColorIntensity.a * (0.12 * sunScatter * shadow);
-        float3 nearby = vapour ? fogLocalLights(fogTileRange(input.position.xy), input.world, ray, 0.23) * 0.19 : 0.0;
+        float3 nearby = 0.0;
+        if (vapour) {
+            float2 lightPixel = input.position.xy - temporalOptions.xy * sourceSize.xy;
+            uint2 lights = lightClusterRange(lightPixel, mul(viewProjection, float4(input.world, 1.0)).w);
+            nearby = fogLocalLights(lights, input.world, ray, 0.23) * 0.19;
+        }
         radiance *= skyAmbient.rgb * 0.76 + sunlight + nearby;
     }
     if (input.style == 2 || input.style == 4) {
