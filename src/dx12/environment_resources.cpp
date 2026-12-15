@@ -91,7 +91,7 @@ EnvironmentId Renderer::createEnvironment(int width,int height,std::span<const f
     constexpr auto format=DXGI_FORMAT_R16G16B16A16_FLOAT;
     const int cap=std::clamp(impl->caps.maxTextureSize,1,4096);
     TextureMipSource source{hdrMips(unsigned(width),unsigned(height),rgb,highlightLimit,unsigned(cap)),
-                            format,format,format,cap,0,false,{},{}};
+                            format,format,format,cap,0,false};
     Texture texture;
     finishImmediate(impl->gpu,texture,source,0);
     const TextureId image{impl->nextTexture++};
@@ -116,7 +116,7 @@ void Renderer::setReflectionGeometry(std::span<const ReflectionBox> geometry) {
         std::vector<Mip> levels;
         levels.push_back({atlas.width,atlas.height,std::move(atlas.pixels)});
         TextureMipSource source{std::move(levels),rgba,rgba,rgba,int(std::max(atlas.width,atlas.height)),
-            0,false,{},{}};
+            0,false};
         Texture texture;
         finishImmediate(impl->gpu,texture,source,0);
         const TextureId image{impl->nextTexture++};

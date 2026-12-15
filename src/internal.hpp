@@ -6,6 +6,7 @@
 #include "gl.hpp"
 #include "mip_reveal.hpp"
 #include "texture_stream_order.hpp"
+#include "texture_cpu_cache.hpp"
 #include "shader_cache.hpp"
 #include "frontier/detail/sample_budget.hpp"
 #include <future>
@@ -72,6 +73,7 @@ struct GpuTexture {
     struct Mip {
         int width, height;
         std::vector<unsigned char> bytes;
+        std::shared_ptr<const std::vector<unsigned char>> softwareBlocks{};
     };
     unsigned object = 0;
     int width = 0, height = 0, uploadedWidth = 0, uploadedHeight = 0;
@@ -620,6 +622,7 @@ struct Renderer::Impl {
     std::vector<unsigned> meshRequests, textureRequests;
     std::vector<std::pair<float,unsigned>> meshRequestPriorities;
     detail::TextureQueues textureRequestQueues;
+    detail::PreparedTextureCache<std::vector<unsigned char>> preparedTextures;
     std::size_t streamedMeshBytes=0;
     bool bc1=false, bc1Srgb=false;
     struct VirtualPage {
@@ -656,9 +659,9 @@ struct Renderer::Impl {
     void bindVirtualMaterial(unsigned,const Material&);
     void streamResources(bool preloadMeshes=false);
     void refreshStreamTexture(GpuTexture&);
-    void uploadMip(GpuTexture&,int level);
+    void uploadMip(GpuTexture&,int level,std::span<const unsigned char> decoded={});
     void publishMip(GpuTexture&,int level);
-    bool uploadMipPart(GpuTexture&,int level,std::size_t budget);
+    bool uploadMipPart(GpuTexture&,int level,std::size_t budget,std::span<const unsigned char> decoded={});
     int textureMip(const GpuTexture&,int edge) const;
     void allocate();
     void releaseTargets();

@@ -96,6 +96,9 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
     if (profiling) stats.meshStreamingCpuMilliseconds+=
         std::chrono::duration<double,std::milli>(Clock::now()-meshStarted).count();
 
+    a.preparedTextures.collect(a.frame);
+    stats.texturePreparedRamBytes=a.preparedTextures.bytes();
+    stats.texturePreparedPending=a.preparedTextures.pending();
     const int cap=std::min(caps.maxTextureSize,textureEdgeLimit(report.effective.textureQuality));
     const auto desiredTop=[&](const TextureMipSource& source) {
         return std::max(mipForEdge(source,cap),source.demand.level);
@@ -224,7 +227,16 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
                     static_cast<int>(source.levels.size()));
                 if (uploadBytes<=budget) {
                     try {
-                        uploadMipGroup(gpu,source,newTop,source.residentTop,*resource.Get());
+                        std::array<const PreparedTextureUpload*,D3D12_REQ_MIP_LEVELS> prepared{};
+                        std::size_t preparedBytes=0;
+                        for (int level=newTop;level<source.residentTop;++level) {
+                            const auto* upload=a.preparedTextures.get(id,level,a.frame);
+                            prepared[static_cast<std::size_t>(level-newTop)]=upload;
+                            if (upload) preparedBytes+=source.levels[static_cast<std::size_t>(level)].data.size();
+                        }
+                        const auto count=static_cast<std::size_t>(source.residentTop-newTop);
+                        uploadMipGroup(gpu,source,newTop,source.residentTop,*resource.Get(),std::span(prepared).first(count));
+                        stats.texturePreparedUploadBytes+=preparedBytes;
                     } catch (...) {
                         gpu.retire(std::move(resource));
                         throw;
@@ -241,8 +253,11 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             const auto copy=build.copy;
             const auto rows=static_cast<UINT>(std::min<std::size_t>(copy.rows-build.copiedRows,budget/copy.rowBytes));
             if (!rows) break;
-            copyRows(gpu,nextMip,*build.resource.Get(),0,copy,build.copiedRows,rows,blockCompressed(source));
+            const auto* prepared=a.preparedTextures.get(id,newTop,a.frame);
+            const bool prepacked=copyRows(gpu,nextMip,*build.resource.Get(),0,copy,build.copiedRows,rows,
+                blockCompressed(source),prepared);
             const auto bytes=std::size_t(rows)*copy.rowBytes;
+            if (prepacked) stats.texturePreparedUploadBytes+=bytes;
             budget-=bytes;
             stats.mipUploadBytes+=bytes;
             build.copiedRows+=rows;

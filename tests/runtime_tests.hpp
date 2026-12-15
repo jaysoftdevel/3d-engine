@@ -3,8 +3,31 @@
 #include "process_id.hpp"
 #include <fstream>
 #include <jsd/engine.hpp>
+#include "../src/texture_cpu_cache.hpp"
 inline void runtimeTests(const std::function<void(bool, const char *)> &test) {
     using namespace jsd;
+    {
+        rf::gfx::detail::PreparedTextureCache<int> cache;
+        std::promise<void> release;
+        const auto gate=release.get_future().share();
+        constexpr std::size_t upload=23u*1024u*1024u;
+        cache.stage(1u,0,1u,upload,30.f,false,[gate] { gate.wait(); return 73; });
+        cache.stage(1u,0,1u,upload,2.f,true,[] { return -1; });
+        cache.stage(2u,0,1u,upload,30.f,false,[gate] { gate.wait(); return 88; });
+        cache.stage(3u,0,1u,upload,30.f,false,[] { return -1; });
+        cache.remove(2u);
+        const bool bounded=cache.pending()==2u && cache.bytes()==2u*upload && !cache.get(1u,0,1u);
+        release.set_value();
+        for (int attempts=0;attempts<500 && cache.pending();++attempts) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            cache.collect(2u);
+        }
+        const auto* prepared=cache.get(1u,0,2u);
+        test(bounded && !cache.pending() && prepared && *prepared==73 && cache.bytes()==upload,
+             "Texture CPU preparation deduplicates jobs, caps RAM and discards cancelled uploads");
+        cache.collect(183u);
+        test(!cache.get(1u,0,183u) && cache.bytes()==0u,"Texture read-ahead RAM releases stale uploads");
+    }
     Registry registry;
     auto first = registry.create();
     registry.emplace<int>(first, 42);

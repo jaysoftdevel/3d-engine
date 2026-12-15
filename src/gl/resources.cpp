@@ -247,6 +247,7 @@ TextureId Renderer::createTexture(int w, int h, std::span<const unsigned char> b
 void Renderer::destroyTexture(TextureId id) {
     auto it = impl->textures.find(id.value);
     if (it != impl->textures.end()) {
+        impl->preparedTextures.remove(id.value);
         impl->sunShadowsValid = false;
         impl->releaseBindless(it->second);
         impl->gl.DeleteTextures(1, &it->second.object);

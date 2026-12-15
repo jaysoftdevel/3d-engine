@@ -454,6 +454,8 @@ struct Statistics {
     std::size_t streamedMeshBytes = 0, meshUploadBytes = 0, mipUploadBytes = 0, compressedTextureBytes = 0;
     unsigned streamedMeshes = 0, pendingStreamedMeshes = 0;
     std::size_t lookAheadMipUploadBytes = 0;
+    std::size_t texturePreparedRamBytes = 0, texturePreparedUploadBytes = 0;
+    unsigned texturePreparedPending = 0;
     unsigned pendingVisibleTextures = 0, pendingLookAheadTextures = 0, oldestTextureRequestFrames = 0;
     unsigned virtualPages = 0, virtualPageRequests = 0, virtualPageUploads = 0;
     std::size_t virtualTextureBytes = 0;
@@ -570,6 +572,9 @@ class Renderer {
     // share a bounded part of the upload budget and yield to visible use of the same handle.
     void requestTexture(TextureId texture,int edgePixels,float distanceMetres=0);
     void requestTexture(TextureId texture,int edgePixels,float distanceMetres,TexturePriority priority);
+    // Prepare CPU-side upload data. Fine mips become resident through requestTexture.
+    // Hardware that can upload authored blocks directly may need no CPU preparation.
+    void prepareTexture(TextureId texture,int edgePixels,float distanceMetres,TexturePriority priority);
     // Test the same resolved mip as requestTexture, including the source and device limits.
     bool textureMipReady(TextureId texture,int edgePixels) const;
     void destroyTexture(TextureId);

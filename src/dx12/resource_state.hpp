@@ -3,6 +3,7 @@
 #include "renderer_internal.hpp"
 #include "../mip_reveal.hpp"
 #include "../texture_stream_order.hpp"
+#include "../texture_cpu_cache.hpp"
 
 #include <unordered_set>
 
@@ -13,13 +14,19 @@ struct Mip {
     std::vector<unsigned char> data;
 };
 struct TextureMipSource {
-    std::vector<Mip> levels;
+    std::shared_ptr<const std::vector<Mip>> pixels;
+    std::span<const Mip> levels;
     DXGI_FORMAT storageFormat,viewFormat,rawFormat;
     int coarseEdge;
     int residentTop;
     bool staged;
     detail::MipReveal mipReveal{};
     detail::TextureDemand demand;
+
+    TextureMipSource(std::vector<Mip> mips,DXGI_FORMAT storage,DXGI_FORMAT view,DXGI_FORMAT raw,
+                     int edge,int top,bool streamed)
+        : pixels(std::make_shared<const std::vector<Mip>>(std::move(mips))),levels(*pixels),
+          storageFormat(storage),viewFormat(view),rawFormat(raw),coarseEdge(edge),residentTop(top),staged(streamed) {}
 };
 struct MeshBounds {
     V3 center;
@@ -41,6 +48,10 @@ struct CopyRows {
     UINT rows{};
     std::size_t rowBytes{};
 };
+struct PreparedTextureUpload {
+    ComPtr<ID3D12Resource> resource;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+};
 struct TextureBuild {
     unsigned id{};
     int top{};
@@ -56,6 +67,7 @@ struct ResourceState {
     std::vector<unsigned> meshRequests,textureRequests,disposableMeshes,disposableTextures;
     std::vector<std::pair<float,unsigned>> meshRequestPriorities;
     detail::TextureQueues textureRequestQueues;
+    detail::PreparedTextureCache<PreparedTextureUpload> preparedTextures;
     std::array<std::optional<TextureBuild>,2> pendingTextures;
     std::uint64_t frame=1;
 };
@@ -77,11 +89,12 @@ int mipForEdge(const TextureMipSource& source,int edge);
 std::size_t tailBytes(const TextureMipSource& source,int from);
 ComPtr<ID3D12Resource> newTexture(Device& gpu,const TextureMipSource& source,int top);
 CopyRows rowsFor(Device& gpu,ID3D12Resource& resource,unsigned subresource);
-void copyRows(Device& gpu,const Mip& mip,ID3D12Resource& texture,UINT targetLevel,
-              CopyRows copy,UINT first,UINT rows,bool compressed);
+bool copyRows(Device& gpu,const Mip& mip,ID3D12Resource& texture,UINT targetLevel,
+              CopyRows copy,UINT first,UINT rows,bool compressed,const PreparedTextureUpload* prepared=nullptr);
 bool blockCompressed(const TextureMipSource& source);
 void uploadMip(Device& gpu,const TextureMipSource& source,int level,int top,ID3D12Resource& resource);
-void uploadMipGroup(Device& gpu,const TextureMipSource& source,int first,int end,ID3D12Resource& resource);
+void uploadMipGroup(Device& gpu,const TextureMipSource& source,int first,int end,ID3D12Resource& resource,
+                    std::span<const PreparedTextureUpload* const> prepared={});
 void copyMipTail(Device& gpu,const Texture& old,ID3D12Resource& result,int oldTop,int newTop,int levels);
 void retireTexture(Device& gpu,Texture& texture);
 void updateTextureViews(Device& gpu,Texture& texture,const TextureMipSource& source,float minLod);

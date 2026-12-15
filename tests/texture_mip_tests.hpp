@@ -1,7 +1,9 @@
 #pragma once
 
 #include <frontier/renderer.hpp>
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include <utility>
 
 namespace rf::gfx {
@@ -101,9 +103,25 @@ void packedBc7UploadTest(Renderer& renderer,Check check) {
     };
     const int coarse=render(false);
     const auto residentBytes=renderer.statistics().textureBytes;
-    render(true);
     const auto& driver=renderer.capabilities().renderer;
-    if (driver.find("llvmpipe")!=std::string::npos || driver.find("softpipe")!=std::string::npos) {
+    const bool software=driver.find("llvmpipe")!=std::string::npos || driver.find("softpipe")!=std::string::npos;
+    if (software || renderer.capabilities().nativeDirect3D12) {
+        renderer.prepareTexture(texture,512,100.f,TexturePriority::LookAhead);
+        for (int n=0;n<40;++n) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            renderer.begin({{0,0,-2},{0,0,1},50.f,.08f},env);
+            renderer.end();
+            if (!renderer.statistics().texturePreparedPending) break;
+        }
+        check(renderer.textureDimensions(texture)==std::pair{128,128} &&
+            renderer.statistics().texturePreparedRamBytes>0 && renderer.statistics().mipUploadBytes==0,
+            "CPU texture preparation stages upload RAM without increasing GPU residency");
+    }
+    render(true);
+    if (software || renderer.capabilities().nativeDirect3D12)
+        check(renderer.statistics().texturePreparedUploadBytes>0,
+            "An upload uses already-prepared CPU texture bytes");
+    if (software) {
         check(renderer.textureDimensions(texture)==std::pair{256,256} &&
             renderer.statistics().mipUploadBytes<=512u*1024u,
             "Software BC7 accounts for decoded rows and hides unfinished mips");
