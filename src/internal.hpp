@@ -77,7 +77,7 @@ struct GpuTexture {
     };
     unsigned object = 0;
     int width = 0, height = 0, uploadedWidth = 0, uploadedHeight = 0;
-    bool srgb = true, screenImage = false, averageReady = false;
+    bool srgb = true, screenImage = false, averageReady = false, uiAtlas = false;
     std::array<float,4> average{1,1,1,1};
     std::vector<unsigned char> pixels;
     std::vector<Mip> mips;

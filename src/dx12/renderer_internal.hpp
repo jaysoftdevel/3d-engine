@@ -27,7 +27,7 @@ struct Texture {
     int width{},height{};
     Descriptor rawSrv;
     std::size_t bytes{};
-    bool normalXY{};
+    bool normalXY{},uiAtlas{};
     Descriptor uiSrv() const { return rawSrv?rawSrv:srv; }
 };
 struct BakedReflections {

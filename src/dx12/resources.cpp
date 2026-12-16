@@ -29,7 +29,9 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
     for (const auto& draw:draws)
         if (const auto found=a.meshes.find(draw.mesh.value);found!=a.meshes.end() && meshes.contains(draw.mesh.value))
             found->second.requestedFrame=a.frame;
-    const auto uploadBudget=preloadMeshes?meshLimit:meshBudget;
+    const bool copyPressure=gpu.recentQueueWait();
+    const float uploadInterval=copyPressure?1.f/60.f:environment.deltaSeconds;
+    const auto uploadBudget=preloadMeshes?meshLimit:detail::uploadBudgetForFrame(meshBudget,uploadInterval);
     std::size_t meshBytes=0;
     auto& disposableMeshes=a.disposableMeshes;
     disposableMeshes.clear();
@@ -292,7 +294,8 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             streamTexture(id,lane,budget);
         }
     };
-    detail::shareTextureBudget(a.textureRequestQueues,textureBudget,stats,streamLane);
+    detail::shareTextureBudget(a.textureRequestQueues,detail::uploadBudgetForFrame(textureBudget,uploadInterval),
+        stats,streamLane);
     if (burstDeadline!=Clock::time_point{}) {
         burst=true;
         streamLane(0u,detail::textureBurstAllowance(a.textureRequestQueues,textureBudget,stats));

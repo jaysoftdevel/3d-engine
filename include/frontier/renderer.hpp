@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.118";
+inline constexpr const char *Version = "0.5.119";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -546,6 +546,10 @@ class Renderer {
     void updateMesh(MeshId, std::span<const Vertex> vertices);
     void destroyMesh(MeshId);
     TextureId createTexture(int width, int height, std::span<const unsigned char> rgba, bool srgb = true);
+    // Single-level RGBA8 screen atlas, independent of world texture quality.
+    // Upload each region before it is first used by an image command.
+    TextureId createUiAtlas(int width,int height);
+    void uploadUiRegion(TextureId,int x,int y,int width,int height,std::span<const unsigned char> rgba);
     // Render up to four studio views into a two-column UI atlas between frames.
     // All tiles use the same orthographic framing. No scene or temporal history is recorded.
     TextureId createMeshPreviews(int tileWidth,int tileHeight,V3 viewFrom,std::span<const MeshPreview>);

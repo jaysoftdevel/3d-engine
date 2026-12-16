@@ -316,7 +316,7 @@ void Renderer::Impl::refreshStreamTexture(GpuTexture& t) {
 
 void Renderer::Impl::streamResources(bool preloadMeshes) {
     if (!stagedMeshes.empty()) {
-        const auto uploadBudget=preloadMeshes?meshLimit:meshBudget;
+        const auto uploadBudget=preloadMeshes?meshLimit:detail::uploadBudgetForFrame(meshBudget,environment.deltaSeconds);
         const auto retireMesh=[&](auto gpu,const StreamMesh& source) {
             destroy(gpu->second);
             meshes.erase(gpu);
@@ -419,7 +419,8 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             }
         }
     };
-    detail::shareTextureBudget(textureRequestQueues,mipBudget,stats,streamLane);
+    detail::shareTextureBudget(textureRequestQueues,detail::uploadBudgetForFrame(mipBudget,environment.deltaSeconds),
+        stats,streamLane);
     if (burstDeadline!=Clock::time_point{}) {
         burst=true;
         streamLane(0u,detail::textureBurstAllowance(textureRequestQueues,mipBudget,stats));

@@ -244,6 +244,33 @@ TextureId Renderer::createTexture(int w, int h, std::span<const unsigned char> b
     if(impl->observer)impl->observer->textureCreated({id},w,h,bytes,srgb);
     return {id};
 }
+TextureId Renderer::createUiAtlas(int width,int height) {
+    auto& i=*impl;
+    const int limit=std::min(i.caps.maxTextureSize,4096);
+    if (width<=0 || height<=0 || width>limit || height>limit)
+        throw std::invalid_argument("Invalid UI atlas dimensions");
+    GpuTexture atlas;
+    atlas.width=atlas.uploadedWidth=width;
+    atlas.height=atlas.uploadedHeight=height;
+    atlas.srgb=false;
+    atlas.screenImage=atlas.uiAtlas=true;
+    atlas.object=i.texture(width,height,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+    const TextureId id{i.nextTexture++};
+    i.textures.emplace(id.value,std::move(atlas));
+    return id;
+}
+void Renderer::uploadUiRegion(TextureId id,int x,int y,int width,int height,std::span<const unsigned char> rgba) {
+    auto& i=*impl;
+    const auto found=i.textures.find(id.value);
+    if (found==i.textures.end() || !found->second.uiAtlas)
+        throw std::invalid_argument("Invalid UI atlas");
+    const auto& atlas=found->second;
+    if (x<0 || y<0 || width<=0 || height<=0 || width>atlas.width-x || height>atlas.height-y ||
+        rgba.size()!=std::size_t(width)*std::size_t(height)*4u)
+        throw std::invalid_argument("Invalid UI atlas region");
+    i.gl.BindTexture(GL_TEXTURE_2D,atlas.object);
+    i.gl.TexSubImage2D(GL_TEXTURE_2D,0,x,y,width,height,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
+}
 void Renderer::destroyTexture(TextureId id) {
     auto it = impl->textures.find(id.value);
     if (it != impl->textures.end()) {

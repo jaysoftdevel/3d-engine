@@ -322,6 +322,50 @@ TextureId Renderer::createTexture(int width,int height,std::span<const unsigned 
     impl->textures.emplace(id.value,std::move(texture));
     return id;
 }
+TextureId Renderer::createUiAtlas(int width,int height) {
+    auto& i=*impl;
+    const int limit=std::min(i.caps.maxTextureSize,4096);
+    if (width<=0 || height<=0 || width>limit || height>limit)
+        throw std::invalid_argument("Invalid UI atlas dimensions");
+    const auto source=rgbaSource({Mip{static_cast<unsigned>(width),static_cast<unsigned>(height),{}}},
+        false,TextureBlocks::None,std::max(width,height),false);
+    auto resource=newTexture(i.gpu,source,0);
+    Texture atlas;
+    publishTexture(i.gpu,atlas,std::move(resource),source,0);
+    atlas.uiAtlas=true;
+    atlas.bytes=std::size_t(width)*std::size_t(height)*4u;
+    const TextureId id{i.nextTexture++};
+    i.textures.emplace(id.value,std::move(atlas));
+    return id;
+}
+void Renderer::uploadUiRegion(TextureId id,int x,int y,int width,int height,std::span<const unsigned char> rgba) {
+    auto& i=*impl;
+    const auto found=i.textures.find(id.value);
+    if (found==i.textures.end() || !found->second.uiAtlas)
+        throw std::invalid_argument("Invalid UI atlas");
+    const auto& atlas=found->second;
+    if (x<0 || y<0 || width<=0 || height<=0 || width>atlas.width-x || height>atlas.height-y ||
+        rgba.size()!=std::size_t(width)*std::size_t(height)*4u)
+        throw std::invalid_argument("Invalid UI atlas region");
+    constexpr UINT align=D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    const UINT rowBytes=static_cast<UINT>(width)*4u;
+    const UINT pitch=(rowBytes+align-1u)&~(align-1u);
+    const auto upload=i.gpu.allocateUpload(std::size_t(pitch)*std::size_t(height),
+        D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    packUploadRows(upload.cpu,pitch,rgba.data(),rowBytes,static_cast<UINT>(height));
+    D3D12_TEXTURE_COPY_LOCATION from{};
+    from.pResource=upload.resource;
+    from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    from.PlacedFootprint={upload.offset,{DXGI_FORMAT_R8G8B8A8_UNORM,static_cast<UINT>(width),
+        static_cast<UINT>(height),1u,pitch}};
+    D3D12_TEXTURE_COPY_LOCATION into{};
+    into.pResource=atlas.resource.Get();
+    into.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    into.SubresourceIndex=0;
+    i.gpu.transition(atlas.resource.Get(),textureRead,D3D12_RESOURCE_STATE_COPY_DEST);
+    i.gpu.commands()->CopyTextureRegion(&into,static_cast<UINT>(x),static_cast<UINT>(y),0,&from,nullptr);
+    i.gpu.transition(atlas.resource.Get(),D3D12_RESOURCE_STATE_COPY_DEST,textureRead);
+}
 TextureId Renderer::stageTexture(int width,int height,std::span<const unsigned char> rgba,bool srgb,bool compressed,int coarseEdge) {
     return stageTexture(width,height,rgba,srgb,compressed?TextureBlocks::BC1:TextureBlocks::None,coarseEdge);
 }
@@ -390,8 +434,10 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres,T
     auto& source=it->second;
     const int cap=std::min(impl->caps.maxTextureSize,textureEdgeLimit(impl->report.effective.textureQuality));
     const int next=mipForEdge(source,std::min(cap,std::max(32,edgePixels)));
-    if (source.demand.request(a.frame,next,source.residentTop,distanceMetres,priority))
+    if (source.demand.request(a.frame,next,source.residentTop,distanceMetres,priority)) {
         a.textureRequests.push_back(id.value);
+        if (priority==TexturePriority::Visible) prepareTexture(id,edgePixels,distanceMetres,priority);
+    }
 }
 void Renderer::prepareTexture(TextureId id,int edgePixels,float distanceMetres,TexturePriority priority) {
     auto& a=assets(*impl);

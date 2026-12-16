@@ -57,6 +57,13 @@ inline constexpr unsigned textureQueue(TexturePriority priority) {
 
 using TextureQueues=std::array<std::vector<std::pair<float,unsigned>>,2>;
 
+inline constexpr std::size_t uploadBudgetForFrame(std::size_t bytes,float seconds) {
+    // At 30 Hz allow up to the same bytes per second as at 60 Hz.
+    // Limit each submission when frames become longer still.
+    if (!(seconds>1.f/60.f)) return bytes;
+    return static_cast<std::size_t>(static_cast<double>(bytes)*std::min(seconds*60.f,2.f));
+}
+
 inline constexpr std::size_t textureBurstBacklog=12u;
 inline constexpr auto textureBurstCpuTime=std::chrono::microseconds(2500);
 
