@@ -519,7 +519,8 @@ vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal,float wrap){
 }
 void materialLayers(inout vec3 base,inout float r,inout float metal,vec3 n,float retention,float variance){
  float cover=dust*smoothstep(-.15,.85,n.y);base=mix(base,vec3(.25,.18,.105),cover);
- float film=clamp(wetness*mix(1.,retention,wetnessVariation),0.,1.);
+ float drainage=mix(.74,1.,smoothstep(.45,.96,abs(geometricNormal.y)));
+ float film=clamp(wetness*mix(1.,retention*drainage,wetnessVariation),0.,1.);
  float pooling=smoothstep(.15,.83,film)*smoothstep(.44,.94,geometricNormal.y);
  r=mix(r,.9,cover);metal*=1.-cover;base*=1.-film*mix(.24,.34,retention);
  r=mix(r,mix(.46,.29,retention),film*.46);

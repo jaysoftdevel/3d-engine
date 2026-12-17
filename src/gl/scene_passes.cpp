@@ -296,6 +296,19 @@ unsigned Renderer::Impl::lightOpaqueScene() {
     bindAdvanced(lightingProgram);bindProbe(lightingProgram);
     // The world radiance volume's sampler needs a unit of its own even while unused; unit 17 is beyond the sixteen above.
     if (caps.maxFragmentTextureUnits >= 18) bind(lightingProgram, "giVolume", 0, 17, 0x806F);
+    if (caps.maxFragmentTextureUnits>=19) {
+        const auto& volume=environment.diffuseIrradiance;
+        const auto texture=textures.find(volume.image.value);
+        const bool active=volume.active() && texture!=textures.end();
+        sampler(lightingProgram,"bakedIrradiance",active?texture->second.object:0,18);
+        scalar(lightingProgram,"irradianceStrength",active?volume.strength:0.f);
+        if (active) {
+            vector(lightingProgram,"irradianceOrigin",volume.origin);
+            vector(lightingProgram,"irradianceInvSpacing",
+                {1.f/volume.spacing.x,1.f/volume.spacing.y,1.f/volume.spacing.z});
+            vector(lightingProgram,"irradianceCells",{float(volume.cells[0]),float(volume.cells[1]),float(volume.cells[2])});
+        }
+    }
     scalar(lightingProgram,"ambientIntensity",environment.ambientIntensity);
     integer(lightingProgram,"hybridReflection",settings().reflections!=Quality::Off);integer(lightingProgram,"physicalLighting",physicalLighting);integer(lightingProgram,"customLighting",customMaterialShader);
     vector(lightingProgram,"groundColor",{environment.groundColor.r,environment.groundColor.g,environment.groundColor.b});

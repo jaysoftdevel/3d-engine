@@ -53,8 +53,15 @@ struct Frame {
     Float4 moonDirectionRadius;
     Float4 celestialOptions; // moon intensity, authored solar disc, star seed, reserved
     Float4 starBasisX,starBasisY,starBasisZ;
+    Float4 irradianceOrigin,irradianceInvSpacing;
+    Uint4 irradianceResources{noIndex,0u,0u,0u};
+    Float4 exposureControls; // adaptation per frame, minimum EV, maximum EV, local strength
+    Uint4 exposureResources{noIndex,noIndex,0u,0u}; // meter history, tile luminance, flags
+    Uint4 occlusionResources{0u,noIndex,noIndex,0u}; // quality, current and previous AO
+    Float4 occlusionReprojection;
+    Uint4 reflectionDepthHierarchy{noIndex,noIndex,0u,0u}; // 4x4 and 16x16 nearest depth
 };
-static_assert(sizeof(Instance)==416 && sizeof(Frame)==1056);
+static_assert(sizeof(Instance)==416 && sizeof(Frame)==1184);
 static_assert(sizeof(SceneLight)==96);
 
 inline Float4 vector4(V3 v,float w=0.f) { return {v.x,v.y,v.z,w}; }

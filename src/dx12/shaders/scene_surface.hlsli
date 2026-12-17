@@ -267,7 +267,8 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float rough = clamp(d.surface.x * orm.g, 0.07, 1.0);
     float metallic = saturate(d.surface.y * orm.b);
     float occlusion = lerp(1.0, orm.r, d.surface.z);
-    float wet = saturate(d.coating.z * lerp(1.0, orm.a, d.tire.w));
+    float drainage = lerp(0.74, 1.0, smoothstep(0.45, 0.96, abs(geometricNormal.y)));
+    float wet = saturate(d.coating.z * lerp(1.0, orm.a * drainage, d.tire.w));
     base.rgb *= 1.0 - wet * 0.19;
     base.rgb = lerp(base.rgb, float3(0.33, 0.26, 0.17), saturate(d.tire.z) * 0.36);
     rough = lerp(rough, max(0.085, rough * 0.45), wet);
@@ -344,7 +345,8 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         float3 ambientMap = image.SampleLevel(panoramaSampler, panoramaUv(normal), max(0.0, panorama.w - 1.0)).rgb;
         ambient = lerp(ambient, min(ambientMap, 4.0), panorama.z * 0.58);
     }
-    float3 irradiance = ambient * diffuse * baseLinear;
+    float3 irradiance = (ambient * diffuse + volumeDiffuse(input.world, normal) *
+        ((1.0 - metallic) * occlusion)) * baseLinear;
     float facing = saturate(dot(view, normal));
     bool glass = d.modes.x == 2 && d.glass.x > 0.0;
     float indirect = skyAmbient.a * d.mapping.w * occlusion * 0.55;

@@ -186,10 +186,9 @@ void Scene::lights(Frame& constants,std::span<const Light> sources,const Mat4& v
         const auto screen=detail::projectLightVolume(unsigned(lamps.size()),box,projection,constants.depthRange[0],
             constants.depthRange[1]);
         if (!screen) continue;
-        const bool beam=source.spotPattern==SpotPattern::LowBeam || source.spotPattern==SpotPattern::TrafficLowBeam;
-        const float pattern=source.type!=LightType::Spot?0.f:beam?2.f:1.f;
+        const unsigned shape=source.type!=LightType::Spot?0u:1u | (unsigned(source.spotPattern)<<2u);
         lamps.push_back({vector(source.position,source.radius),rgba(source.color,source.intensity),
-            vector(direction,std::cos(source.outerCone)),{std::cos(source.innerCone),pattern,
+            vector(direction,std::cos(source.outerCone)),{std::cos(source.innerCone),float(shape),
             source.falloff==LightFalloff::InverseSquare?1.f:0.f,std::max(.08f,source.sourceRadiusMetres)}});
         projected.push_back(*screen);
     }
@@ -348,6 +347,16 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         std::max(1.f,float(height)/float(outputHeight))};
     constants.depthRange={cam.nearPlane,cameraFar,shadowEdge?2.f*shadowRange/float(shadowEdge):0.f,
         settings.fogHeightFalloff*.14f};
+    ID3D11ShaderResourceView* irradiance=nullptr;
+    const auto& volume=env.diffuseIrradiance;
+    if (volume.active()) {
+        if (const auto found=textures.find(volume.image.value);found!=textures.end()) {
+            irradiance=found->second.view.Get();
+            constants.irradianceOrigin=vector(volume.origin,volume.strength);
+            constants.irradianceInvSpacing={1.f/volume.spacing.x,1.f/volume.spacing.y,1.f/volume.spacing.z,0.f};
+            constants.irradianceCells={volume.cells[0],volume.cells[1],volume.cells[2],0u};
+        }
+    }
     const CullingFrustum frustum(projection*view),shadowFrustum(lightMatrix);
     pass.opaque.clear();
     pass.transparent.clear();
@@ -379,6 +388,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     ctx.UpdateSubresource(pass.frame.Get(),0,nullptr,&constants,0,0);
     ctx.VSSetConstantBuffers(0,1,pass.frame.GetAddressOf());
     ctx.PSSetConstantBuffers(0,1,pass.frame.GetAddressOf());
+    ctx.PSSetShaderResources(11,1,&irradiance);
     ctx.VSSetConstantBuffers(1,1,pass.object.GetAddressOf());
     ctx.PSSetConstantBuffers(1,1,pass.object.GetAddressOf());
     ctx.VSSetConstantBuffers(3,1,pass.damage.GetAddressOf());
@@ -448,11 +458,12 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         const float sprite=id==particlesMesh?1.f:id==glowsMesh?2.f:0.f;
         const auto normals=!casting || (cutout && m.projection==TextureProjection::Triplanar)?normalMatrix(model):Mat4{};
         const Instance instance{model,normals,rgba(m.albedo),rgba(m.emissive,m.filterDistantEmission?1.f:0.f),
-            {m.roughness,m.metallic,std::clamp(m.wetness+m.clearcoat*.65f,0.f,1.f),m.diffuseWrap},
+            {m.roughness,m.metallic,m.wetness,m.diffuseWrap},
             {float(m.alphaMode),m.receiveShadow?1.f:0.f,m.alphaCutoff,!casting && boundNormal->normalXY?1.f:0.f},
             {m.textureScale,m.depthBias,m.normalTexture.value?m.normalScale:0.f,float(m.projection)},
             {float(markCount),sprite,item.draw->tireContact.radius,item.draw->tireContact.compression},
-            {m.windStrength,m.windWeightFromAlpha?1.f:0.f,float(m.waterMotion),m.waveStrength}};
+            {m.windStrength,m.windWeightFromAlpha?1.f:0.f,float(m.waterMotion),m.waveStrength},
+            {m.clearcoat,m.clearcoatRoughness,m.wetnessVariation,m.grazingOpacity}};
         ctx.UpdateSubresource(pass.object.Get(),0,nullptr,&instance,0,0);
         if (boundMesh!=item.mesh) {
             constexpr UINT stride=sizeof(Vertex),offset=0;
@@ -530,7 +541,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         {std::exp2(settings.exposureCompensation),float(settings.toneMapper),settings.bloomThreshold,
             bloom?env.bloomScale*settings.bloomStrength:0.f},
         {settings.saturation,settings.contrast,settings.antiAliasing==AntiAliasing::FXAA?1.f:0.f,settings.vignette},
-        {env.speedEffects.radialBlur,env.speedEffects.vignette,0.f,0.f},
+        {env.speedEffects.radialBlur,env.speedEffects.vignette,settings.temperature,0.f},
         {subject[0],1.f-subject[1],subject[2],subject[3]}
     }};
     ctx.UpdateSubresource(pass.presentation.Get(),0,nullptr,resolveOptions.data(),0,0);

@@ -262,6 +262,14 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
     frame.starBasisX=vector4(matrixRow(env.stars.orientation,0));
     frame.starBasisY=vector4(matrixRow(env.stars.orientation,1));
     frame.starBasisZ=vector4(matrixRow(env.stars.orientation,2));
+    const auto& volume=env.diffuseIrradiance;
+    if (volume.active()) {
+        if (const auto texture=impl.textures.find(volume.image.value);texture!=impl.textures.end()) {
+            frame.irradianceResources={texture->second.srv.index,volume.cells[0],volume.cells[1],volume.cells[2]};
+            frame.irradianceOrigin=vector4(volume.origin,volume.strength);
+            frame.irradianceInvSpacing={1.f/volume.spacing.x,1.f/volume.spacing.y,1.f/volume.spacing.z,0.f};
+        }
+    }
     frame.resources={noIndex,noIndex,targets.srv.index,noIndex};
     const auto panorama=impl.environments.find(env.image.value);
     if (panorama!=impl.environments.end()) {
@@ -284,6 +292,12 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
         float(camera.optics->exposureMultiplier()):1.f;
     frame.outputOptions={std::exp2(settings.exposureCompensation)*opticalExposure,settings.contrast,
         settings.saturation,settings.temperature};
+    if (!preview && !settings.wireframe) {
+        frame.exposureControls={std::clamp(env.deltaSeconds,0.f,.1f)*settings.exposureAdaptation,
+            settings.minExposureEV,settings.maxExposureEV,settings.localExposure};
+        frame.exposureResources[2]=(settings.autoExposure?1u:0u)|(settings.localExposure>0.f?2u:0u);
+        frame.occlusionResources[0]=static_cast<unsigned>(settings.ambientOcclusion);
+    }
     if (!preview && !settings.wireframe && settings.depthOfField!=Quality::Off && settings.maximumBlur>0.f &&
         (camera.optics || settings.aperture>0.f)) {
         const float farPlane=camera.farPlane>0.f?camera.farPlane:settings.viewDistance;

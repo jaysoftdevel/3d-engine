@@ -91,6 +91,12 @@ cbuffer Frame : register(b0) {
     float4 moonDirectionRadius;
     float4 celestialOptions;      // moon intensity, authored solar disc, star seed
     float4 starBasisX, starBasisY, starBasisZ;
+    float4 irradianceOrigin, irradianceInvSpacing;
+    uint4 irradianceResources; // atlas SRV, X size, number of planes, Z size
+    float4 exposureControls;
+    uint4 exposureResources, occlusionResources;
+    float4 occlusionReprojection;
+    uint4 reflectionDepthHierarchy;
 };
 cbuffer DrawIndex : register(b1) { uint firstInstance; }; // Bloom blur uses this DWORD for its prefilter SRV.
 
@@ -110,6 +116,17 @@ SamplerState linearMaterialSampler : register(s4);
 SamplerState aniso2Sampler : register(s5);
 SamplerState aniso4Sampler : register(s6);
 SamplerState aniso8Sampler : register(s7);
+
+#include "irradiance_atlas.hlsli"
+
+float3 volumeDiffuse(float3 world, float3 normal) {
+    if (irradianceResources.x == noImage) return 0.0;
+    Texture2D<float4> grid = ResourceDescriptorHeap[irradianceResources.x];
+    float3 cell = (world + normal * 2.0 - irradianceOrigin.xyz) * irradianceInvSpacing.xyz;
+    float orientation = 0.74 + 0.26 * saturate(1.0 - normal.y);
+    return sampleIrradianceAtlas(grid, clampSampler, cell, irradianceResources.yzw) *
+        (irradianceOrigin.w * orientation);
+}
 
 float3 normalizeOr(float3 input, float3 fallback) {
     float squareLength = dot(input, input);

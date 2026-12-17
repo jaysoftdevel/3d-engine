@@ -25,6 +25,26 @@ float2 projectReflection(float4 clip) {
     return clip.xy / max(0.00001, clip.w) * float2(0.5, -0.5) + 0.5;
 }
 
+float reduceReflectionDepthPs(ScreenVertex input) : SV_Target {
+    Texture2D<float> depths = ResourceDescriptorHeap[reflectionDepthHierarchy.z];
+    uint width, height;
+    depths.GetDimensions(width, height);
+    int2 base = int2(input.position.xy) * 4;
+    int2 last = int2(width, height) - 1;
+    float nearest = 0.0;
+    [unroll] for (int y = 0; y < 4; ++y)
+        [unroll] for (int x = 0; x < 4; ++x)
+            nearest = max(nearest, depths.Load(int3(min(base + int2(x, y), last), 0)));
+    return nearest;
+}
+
+bool clearReflectionInterval(uint descriptor, int shift, int2 a, int2 b, float farthest) {
+    int2 cell = a >> shift;
+    if (any(cell != (b >> shift))) return false;
+    Texture2D<float> nearest = ResourceDescriptorHeap[descriptor];
+    return farthest > nearest.Load(int3(cell, 0)) + 0.000001;
+}
+
 // Screen-space intersection with the opaque depth buffer. Rays are fixed to
 // the receiver in world space so they remain stable when animation stops.
 float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, float3 world,
@@ -48,6 +68,26 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
         if (clip.w < 0.08 || travel > maxTravel) break;
         float2 uv = projectReflection(clip);
         if (reflectionBorder(uv) <= 0.001) break;
+        [branch] if (i > 1u && reflectionDepthHierarchy.x != noImage && i % 3u == 0u) {
+            // Perspective coordinates are monotonic within a ray interval.
+            // Matching tile endpoints and the nearest reversed-Z sample
+            // conservatively bound every possible blocker inside the tile.
+            float fartherTravel = min(maxTravel, travel + min(7.5, stepLength * 2.45));
+            float4 farther = origin + slope * fartherTravel;
+            float2 fartherUv = projectReflection(farther);
+            if (farther.w > 0.08 && reflectionBorder(fartherUv) > 0.001) {
+                int2 a = reflectionTexel(uv), b = reflectionTexel(fartherUv);
+                float farthest = min(clip.z / clip.w, farther.z / farther.w);
+                if (clearReflectionInterval(reflectionDepthHierarchy.y, 4, a, b, farthest) ||
+                    clearReflectionInterval(reflectionDepthHierarchy.x, 2, a, b, farthest)) {
+                    travel = fartherTravel;
+                    priorGap = -0.01;
+                    priorDepth = 0.0;
+                    i += 2u;
+                    continue;
+                }
+            }
+        }
         float sampleDepth = depth.Load(int3(reflectionTexel(uv), 0));
         if (sampleDepth <= 0.0) {
             priorGap = -0.01;
@@ -172,12 +212,12 @@ float4 sampleCityProbe(Texture2D<float4> atlas, int2 cell, float2 inverseAtlas,
     surface.rgb *= lighting;
     [branch] if (night > 0.01) {
         float2 glowUv = uv + layer * 2.0;
-        float glow;
-        [branch] if (filter <= 0.001) glow = atlas.SampleLevel(clampSampler, glowUv, 0.0).r;
-        else if (filter >= 0.999) glow = atlas.SampleLevel(clampSampler, glowUv + layer, 0.0).r;
-        else glow = lerp(atlas.SampleLevel(clampSampler, glowUv, 0.0).r,
-            atlas.SampleLevel(clampSampler, glowUv + layer, 0.0).r, filter);
-        surface.rgb += glow * night * float3(0.64, 0.38, 0.19);
+        float3 glow;
+        [branch] if (filter <= 0.001) glow = atlas.SampleLevel(clampSampler, glowUv, 0.0).rgb;
+        else if (filter >= 0.999) glow = atlas.SampleLevel(clampSampler, glowUv + layer, 0.0).rgb;
+        else glow = lerp(atlas.SampleLevel(clampSampler, glowUv, 0.0).rgb,
+            atlas.SampleLevel(clampSampler, glowUv + layer, 0.0).rgb, filter);
+        surface.rgb += glow * night * 1.28;
     }
     float horizontalCoverage = 1.0 - smoothstep(horizontal * 0.85, horizontal, max(abs(relative.x), abs(relative.z)));
     float verticalCoverage = 1.0 - smoothstep(vertical * 0.63, vertical, abs(relative.y));

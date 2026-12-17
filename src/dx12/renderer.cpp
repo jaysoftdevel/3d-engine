@@ -387,8 +387,10 @@ void Renderer::render() {
 void Renderer::waitForGpu() { impl->gpu.waitIdle(); }
 void Renderer::check() { impl->gpu.check(); }
 void Renderer::resetHistory() { resetHistory(true); }
-void Renderer::resetHistory(bool) {
+void Renderer::resetHistory(bool resetExposure) {
     impl->sceneState->temporal.valid=false;
+    impl->sceneState->occlusion.valid=false;
+    if (resetExposure) impl->sceneState->exposureValid=false;
     impl->stats.temporalHistoryValid=false;
 }
 bool Renderer::presentInterpolated(float) { return false; }

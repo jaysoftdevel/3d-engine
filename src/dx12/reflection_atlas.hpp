@@ -70,7 +70,7 @@ inline unsigned char byte(float value) {
     return static_cast<unsigned char>(std::lround(255.f*std::clamp(value,0.f,1.f)));
 }
 
-using Sample=std::array<float,5>; // premultiplied surface color, coverage and window emission
+using Sample=std::array<float,7>; // premultiplied surface color, coverage, and night emission RGB
 using Directions=std::array<Sample,angularWidth*angularHeight>;
 
 inline Directions soften(const Directions& input) {
@@ -119,8 +119,10 @@ inline Probe probeAt(V3 center,float spacing,std::span<const Box> boxes) {
     float ground=std::numeric_limits<float>::max();
     for (std::size_t n=0;n<std::min(selected,std::size_t(12));++n) {
         const auto& box=nearby[n].second->spec;
-        ground=std::min(ground,box.center.y-box.halfExtent.y);
+        if (box.halfExtent.y>=.7f && box.halfExtent.z>=.7f)
+            ground=std::min(ground,box.center.y-box.halfExtent.y);
     }
+    if (ground==std::numeric_limits<float>::max()) ground=center.y;
     center.y=ground+3.f;
     const float offset=spacing*.31f;
     const std::array offsets{V3{},V3{offset,0,0},V3{-offset,0,0},V3{0,0,offset},V3{0,0,-offset},
@@ -157,8 +159,14 @@ inline Directions bakeDirections(const Probe& probe,float reach) {
             if (!object) continue;
             const float opacity=1.f-std::clamp((closest/reach-.70f)/.30f,0.f,1.f);
             const auto color=object->spec.color;
+            const auto emission=object->spec.nightEmission;
+            const auto hit=local(probe.position+ray*closest-object->spec.center,*object);
+            // Soft vertical floor bands keep large rectilinear shells readably glazed.
+            const float floor=.5f+.5f*std::cos(hit.y*1.79f+object->spec.center.y*.11f);
+            const float windows=object->spec.litWindows*(.62f+.38f*floor);
             result[y*angularWidth+x]={color.r*opacity,color.g*opacity,color.b*opacity,
-                opacity,object->spec.litWindows*opacity};
+                opacity,(emission.r+.64f*windows)*opacity,(emission.g+.46f*windows)*opacity,
+                (emission.b+.31f*windows)*opacity};
         }
     }
     return result;
@@ -183,7 +191,7 @@ inline void writeTile(ReflectionAtlas& atlas,unsigned x,unsigned z,const Probe& 
         for (unsigned level=0;level<2;++level) {
             const auto& sample=(level==0?sharp:diffuse)[t*angularWidth+s];
             write(column,level*layerHeight+row,{byte(sample[0]),byte(sample[1]),byte(sample[2]),byte(sample[3])});
-            write(column,(2u+level)*layerHeight+row,{byte(sample[4]),0u,0u,0u});
+            write(column,(2u+level)*layerHeight+row,{byte(sample[4]),byte(sample[5]),byte(sample[6]),0u});
         }
     }
 }
@@ -200,10 +208,12 @@ inline ReflectionAtlas bakeReflectionAtlas(std::span<const ReflectionBox> geomet
     for (const auto& spec:geometry) {
         const auto c=spec.center,h=spec.halfExtent;
         const auto color=spec.color;
-        for (const auto value:{c.x,c.y,c.z,h.x,h.y,h.z,spec.yaw,color.r,color.g,color.b,spec.litWindows})
+        const auto emission=spec.nightEmission;
+        for (const auto value:{c.x,c.y,c.z,h.x,h.y,h.z,spec.yaw,color.r,color.g,color.b,spec.litWindows,
+                              emission.r,emission.g,emission.b})
             if (!std::isfinite(value)) throw std::invalid_argument("Nonfinite reflection proxy");
         if (h.x<=0.f || h.y<=0.f || h.z<=0.f || color.r<0.f || color.g<0.f || color.b<0.f ||
-            spec.litWindows<0.f || spec.litWindows>1.f)
+            spec.litWindows<0.f || spec.litWindows>1.f || emission.r<0.f || emission.g<0.f || emission.b<0.f)
             throw std::invalid_argument("Invalid reflection proxy");
         const float cosine=std::cos(spec.yaw),sine=std::sin(spec.yaw);
         const float xExtent=std::abs(cosine)*h.x+std::abs(sine)*h.z;

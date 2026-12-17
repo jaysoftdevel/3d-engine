@@ -69,10 +69,13 @@ set(_jsd_scene_includes
     "${_jsd_shader_sources}/shaders/emission_filter.inc"
     "${_jsd_shader_sources}/shaders/scene_fog.hlsli"
     "${_jsd_shader_sources}/shaders/scene_inputs.hlsli"
+    "${_jsd_shader_sources}/shaders/irradiance_atlas.hlsli"
     "${_jsd_shader_sources}/shaders/scene_lighting.hlsli"
     "${_jsd_shader_sources}/shaders/scene_materials.hlsli"
     "${_jsd_shader_sources}/shaders/scene_particles.hlsli"
     "${_jsd_shader_sources}/shaders/scene_post.hlsli"
+    "${_jsd_shader_sources}/shaders/scene_exposure.hlsli"
+    "${_jsd_shader_sources}/shaders/scene_occlusion.hlsli"
     "${_jsd_shader_sources}/shaders/scene_reflections.hlsli"
     "${_jsd_shader_sources}/shaders/scene_sky.hlsli"
     "${_jsd_shader_sources}/shaders/scene_surface.hlsli"
@@ -102,7 +105,8 @@ foreach(_entry sceneVs shadowVs solidShadowVs fullscreenVs particleVs motionVs)
     jsd_dxil(scene.hlsl ${_entry} vs_6_6)
 endforeach()
 foreach(_entry scenePs sceneMaskPs shadowPs cameraDepthPs skyPs bloomPrefilterPs bloomPs resolvePs particlePs motionPs motionMaskPs temporalPs motionResolvePs
-        reflectionSurfacePs reflectionSurfaceMaskPs screenReflectionPs compositeReflectionPs
+        reflectionSurfacePs reflectionSurfaceMaskPs screenReflectionPs compositeReflectionPs reduceReflectionDepthPs
+        luminanceTilesPs exposureMeterPs ambientOcclusionPs compositeOcclusionPs
         temporalScenePs temporalSceneMaskPs temporalReflectionSurfacePs temporalReflectionSurfaceMaskPs)
     jsd_dxil(scene.hlsl ${_entry} ps_6_6)
 endforeach()

@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.122";
+inline constexpr const char *Version = "0.5.123";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -255,6 +255,18 @@ struct SpeedEffects {
     // Zero radii keep the default lower-centre protection.
     std::array<float,4> subject{};
 };
+// XYZ grid of linear diffuse irradiance. Each horizontal XZ plane occupies
+// consecutive rows in the texture, from the lowest plane upwards.
+struct IrradianceVolume {
+    TextureId image{};
+    V3 origin{}, spacing{1,1,1};
+    std::array<unsigned,3> cells{};
+    float strength{};
+    bool active() const {
+        return image.value && strength>0.f && cells[0]>=2u && cells[1]>=2u && cells[2]>=2u &&
+            spacing.x>0.f && spacing.y>0.f && spacing.z>0.f;
+    }
+};
 struct Environment {
     V3 sunDirection{-.45f, .8f, .3f};
     Color sunColor{1, .91f, .79f, 1};
@@ -282,6 +294,7 @@ struct Environment {
     // Sky-only bodies. The moon's lit phase is determined by the sun direction.
     MoonDisc moon;
     bool explicitSunDisc=false;
+    IrradianceVolume diffuseIrradiance;
 };
 // A static, yaw-oriented proxy for off-screen reflection rays. Colors are linear.
 struct ReflectionBox {
@@ -289,6 +302,7 @@ struct ReflectionBox {
     float yaw{};
     Color color{};
     float litWindows{};
+    Color nightEmission{0,0,0,1};
 };
 // Scene-rasterized radiance, box projected inside a bounded region.
 struct ReflectionProbe {

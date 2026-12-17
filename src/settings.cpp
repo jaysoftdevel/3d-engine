@@ -189,11 +189,8 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
             s.globalIllumination=GlobalIllumination::AmbientProbe;
             note("Environment lighting selected for Direct3D 12");
         }
-        unavailable(s.ambientOcclusion,Quality::Off,"Screen-space ambient occlusion");
         unavailable(s.edgeFusion,Quality::Off,"Edge fusion");
         unavailable(s.subsurfaceScattering,Quality::Off,"Subsurface blur");
-        unavailable(s.autoExposure,false,"Automatic exposure");
-        unavailable(s.localExposure,0.f,"Local exposure");
         unavailable(s.stochasticLighting,false,"Stochastic lighting");
         unavailable(s.reservoirLighting,false,"Reservoir lighting");
         unavailable(s.worldRayShadows,false,"World-ray shadows");

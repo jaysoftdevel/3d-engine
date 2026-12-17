@@ -14,6 +14,8 @@
 #include "shaders/scene_surface.hlsli"
 #include "shaders/scene_sky.hlsli"
 #include "shaders/scene_reflections.hlsli"
+#include "shaders/scene_occlusion.hlsli"
+#include "shaders/scene_exposure.hlsli"
 #include "shaders/scene_post.hlsli"
 #include "shaders/scene_particles.hlsli"
 #include "shaders/scene_temporal.hlsli"

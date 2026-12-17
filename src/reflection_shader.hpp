@@ -20,6 +20,25 @@ uniform samplerBuffer rayGeometry;
 uniform int rayGeometryWords,worldRayVisits;
 uniform vec3 worldSun,worldSunColor;
 uniform float worldSunIntensity;
+#ifdef JSD_IRRADIANCE_ATLAS
+uniform sampler2D bakedIrradiance;
+uniform vec3 irradianceOrigin,irradianceInvSpacing,irradianceCells;
+uniform float irradianceStrength;
+vec3 volumeDiffuse(vec3 world,vec3 normal){
+ if(irradianceStrength<=0.)return vec3(0);
+ vec3 cell=(world+normal*2.-irradianceOrigin)*irradianceInvSpacing;
+ vec3 edge=min(cell,irradianceCells-1.-cell);
+ float border=clamp(min(edge.x,edge.z)*.25,0.,1.);
+ if(border<=0.)return vec3(0);
+ vec3 p=clamp(cell,vec3(0),irradianceCells-1.);
+ float layer=floor(p.y),height=irradianceCells.y*irradianceCells.z;
+ vec2 uv=vec2((p.x+.5)/irradianceCells.x,(p.z+.5+layer*irradianceCells.z)/height);
+ float next=(p.z+.5+min(layer+1.,irradianceCells.y-1.)*irradianceCells.z)/height;
+ return mix(textureLod(bakedIrradiance,uv,0.).rgb,
+     textureLod(bakedIrradiance,vec2(uv.x,next),0.).rgb,fract(p.y))*
+     (irradianceStrength*border*(.74+.26*clamp(1.-normal.y,0.,1.)));
+}
+#endif
 float viewZ(float d){return -depthTerms.y/(d*2.-1.+depthTerms.x);}
 vec3 position(vec2 uv,float d){float z=viewZ(d);vec2 n=uv*2.-1.;return vec3(-z*(n.x+projectionXY.z)/projectionXY.x,-z*(n.y+projectionXY.w)/projectionXY.y,z);}
 vec2 screenUV(vec3 q){return vec2(q.x*projectionXY.x+q.z*projectionXY.z,q.y*projectionXY.y+q.z*projectionXY.w)/-q.z*.5+.5;}
@@ -189,6 +208,9 @@ void main(){
   if(customLighting!=0){outputColor=vec4(clamp(base*(.4+.6*ao),vec3(0),vec3(60000)),1);return;}
   vec3 vw=normalize(mat3(invView)*v);
   vec3 indirect=indirectLighting(albedo.rgb,nw,vw,rough,metal,world,surface.z,coat,coatRough,indirectSpecular,true,probeSpecularOnly);
+#ifdef JSD_IRRADIANCE_ATLAS
+  indirect+=volumeDiffuse(world,nw)*albedo.rgb*((1.-metal)*surface.z);
+#endif
   vec3 result=base+indirect*ao;
   outputColor=vec4(clamp(result,vec3(0),vec3(60000)),1);return;
  }
@@ -246,10 +268,12 @@ void main(){
  outputColor=vec4(clamp(result*indirectSpecular,vec3(0),vec3(60000)),response);
 })GLSL";
 // The extra texture units hold the bounce history and the world radiance volume; a context without them skips both.
-inline std::string hybridLighting(bool extraUnits) {
+inline std::string hybridLighting(bool extraUnits,bool irradianceAtlas) {
     auto source = hybridLightingFragment;
     if (extraUnits)
         source.insert(source.find("#define BLEND_LOCAL_PROBES"), "#define JSD_EXTRA_UNITS\n");
+    if (irradianceAtlas)
+        source.insert(source.find("#define BLEND_LOCAL_PROBES"), "#define JSD_IRRADIANCE_ATLAS\n");
     return source;
 }
 }

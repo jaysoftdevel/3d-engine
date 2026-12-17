@@ -18,10 +18,13 @@ struct Frame {
     Float4 eye,sun,sunColor,sky,ground,fog,viewport;
     std::array<unsigned,4> grid{};
     Float4 depthRange;
+    Float4 irradianceOrigin,irradianceInvSpacing;
+    std::array<unsigned,4> irradianceCells{};
 };
 struct Instance {
     Mat4 model,normal;
     Float4 albedo,emission,finish,features,options,car,movement;
+    Float4 optics;
 };
 struct DamageMark { Float4 centerRadius,offsetAbrasion,travelCrumple; };
 struct Lamp { Float4 positionRadius,colorIntensity,directionCone,shape; };

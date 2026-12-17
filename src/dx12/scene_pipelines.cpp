@@ -67,7 +67,7 @@ ComPtr<ID3D12RootSignature> createRoot(Device& gpu,std::uint64_t& key) {
 
 enum class Depth { Off,Read,Write,Shadow,Sky };
 using Blend=AlphaMode;
-enum class Attachment { Color, ReflectionSurface, Motion, ReflectionSurfaceMotion, PreserveAlpha };
+enum class Attachment { Color, ReflectionSurface, Motion, ReflectionSurfaceMotion, PreserveAlpha, MultiplyColor };
 ComPtr<ID3D12PipelineState> makePipeline(SceneState& state,std::string_view name,D3D12_SHADER_BYTECODE vertex,
     D3D12_SHADER_BYTECODE pixel,DXGI_FORMAT format,Depth depth,Blend blend=Blend::Opaque,
     bool layout=false,bool twoSided=false,bool wireframe=false,Attachment attachment=Attachment::Color) {
@@ -125,7 +125,12 @@ ComPtr<ID3D12PipelineState> makePipeline(SceneState& state,std::string_view name
         for (unsigned index=1;index<desc.NumRenderTargets;++index)
             desc.BlendState.RenderTarget[index]=output;
     }
-    if (attachment==Attachment::PreserveAlpha)
+    if (attachment==Attachment::MultiplyColor) {
+        output.BlendEnable=TRUE;
+        output.SrcBlend=D3D12_BLEND_ZERO;
+        output.DestBlend=D3D12_BLEND_SRC_COLOR;
+    }
+    if (attachment==Attachment::PreserveAlpha || attachment==Attachment::MultiplyColor)
         output.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
     return state.cache.create(name,desc,state.rootKey);
 }
@@ -144,7 +149,7 @@ SceneState::SceneState(Device& device,const GraphicsSettings& settings,const Ren
     const bool warmReflections=eager || settings.reflections!=Quality::Off;
     const bool warmOpaqueMotion=eager || needsMotionPipelines(settings);
     const unsigned meshCount=settings.wireframe?16u:8u;
-    const unsigned planned=9u+meshCount*5u/2u+static_cast<unsigned>(particlePipelines.size())+
+    const unsigned planned=14u+meshCount*5u/2u+static_cast<unsigned>(particlePipelines.size())+
         (warmShadows?static_cast<unsigned>(shadowPipelines.size()):0u)+
         (warmReflections?static_cast<unsigned>(reflectionSurfacePipelines.size()):0u)+
         (warmOpaqueMotion?meshCount/2u:0u)+
@@ -180,6 +185,20 @@ SceneState::SceneState(Device& device,const GraphicsSettings& settings,const Ren
     progress();
     compositeReflection=makePipeline(*this,"screen-reflection-composite",bytecode(fullscreenVs),
         bytecode(compositeReflectionPs),hdrFormat,Depth::Off,Blend::Additive,false,false,false,Attachment::PreserveAlpha);
+    reduceReflectionDepth=makePipeline(*this,"reflection-depth-reduction",bytecode(fullscreenVs),
+        bytecode(reduceReflectionDepthPs),DXGI_FORMAT_R32_FLOAT,Depth::Off);
+    progress();
+    luminancePipeline=makePipeline(*this,"luminance-tiles",bytecode(fullscreenVs),bytecode(luminanceTilesPs),
+        hdrFormat,Depth::Off);
+    progress();
+    meterPipeline=makePipeline(*this,"exposure-meter",bytecode(fullscreenVs),bytecode(exposureMeterPs),
+        hdrFormat,Depth::Off);
+    progress();
+    traceOcclusion=makePipeline(*this,"ambient-occlusion",bytecode(fullscreenVs),bytecode(ambientOcclusionPs),
+        hdrFormat,Depth::Off);
+    progress();
+    compositeOcclusion=makePipeline(*this,"ambient-occlusion-composite",bytecode(fullscreenVs),
+        bytecode(compositeOcclusionPs),hdrFormat,Depth::Off,Blend::Opaque,false,false,false,Attachment::MultiplyColor);
     progress();
     // Opaque, alpha-mask (foliage), and both kinds of transparent material are used in normal driving.
     for (unsigned index=0;index<meshCount;++index) {
@@ -293,6 +312,9 @@ SceneState::~SceneState() {
         motionFiltered.release(gpu);
         reflectionSurface.release(gpu);
         for (auto& trace:reflections.traces) trace.release(gpu);
+        exposureTiles.release(gpu);
+        for (auto& meter:exposureMeters) meter.release(gpu);
+        for (auto& target:occlusion.targets) target.release(gpu);
     } catch (...) {}
 }
 

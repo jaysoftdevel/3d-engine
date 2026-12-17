@@ -117,11 +117,17 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     frame.displaySize={float(width),float(height),1.f/float(width),1.f/float(height)};
     const bool motionBuffer=frame.temporalResources[0]!=noIndex;
     const bool temporal=frame.temporalResources[3]!=0u;
+    const bool ambientOcclusion=frame.occlusionResources[0]!=0u && !queue.opaque.empty();
     const auto resolveWidth=temporal?state.temporal.history.front().width:targets.width;
     const auto resolveHeight=temporal?state.temporal.history.front().height:targets.height;
     // Keep the material attachment and ray budget bounded even at extreme supersampling scales.
     const bool reflections=frame.reflectionOptions[0]!=0 && !queue.opaque.empty() &&
         std::size_t(targets.width)*targets.height<=detail::reflectionSurfacePixels;
+    const bool hierarchy=reflections && frame.reflectionOptions[0]>=3u && targets.width>=960u;
+    if (!hierarchy && &targets==&state.scene) {
+        state.reflectionDepthFine.release(gpu);
+        state.reflectionDepthCoarse.release(gpu);
+    }
     auto& reflectionHistory=state.reflections;
     const bool preserveTrace=reflections && motionBuffer &&
         frame.reflectionOptions[0]>=static_cast<unsigned>(Quality::High);
@@ -166,7 +172,8 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     // alongside the opaque color and reflection surface so geometry only needs one submission.
     const bool depthPrepass=frame.sceneFeatures[1]!=0 && !queue.opaque.empty();
     const bool fusedMotion=motionBuffer && !depthPrepass;
-    const bool depthBeforeTranslucency=reflections || (frame.froxelGrid[0]!=0 && queue.lightSpriteStart!=0);
+    const bool depthBeforeTranslucency=reflections || ambientOcclusion ||
+        (frame.froxelGrid[0]!=0 && queue.lightSpriteStart!=0);
     const bool lateDepth=!depthPrepass && !depthBeforeTranslucency && frame.postLens[2]>0.f;
     if (depthPrepass) frame.sceneFeatures[0]=targets.depthSrv.index;
     const auto frameConstants=bindQueue(state,frame,queue,stats);
@@ -283,6 +290,23 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     }
     if (stats) gpu.timestamp(TimingPoint::Reflections);
     if (reflections) {
+        if (hierarchy) {
+            auto& fine=state.reflectionDepthFine;
+            auto& coarse=state.reflectionDepthCoarse;
+            fine.ensure(gpu,(targets.width+3u)/4u,(targets.height+3u)/4u,DXGI_FORMAT_R32_FLOAT);
+            coarse.ensure(gpu,(fine.width+3u)/4u,(fine.height+3u)/4u,DXGI_FORMAT_R32_FLOAT);
+            // The input is the full scene depth for the first level, then the
+            // first level when reducing to the coarser sixteen-pixel blocks.
+            frame.reflectionDepthHierarchy[2]=targets.depthSrv.index;
+            bindFrameConstants(gpu,frame);
+            drawFullscreenTarget(gpu,fine,state.reduceReflectionDepth.Get());
+            frame.reflectionDepthHierarchy[2]=fine.srv.index;
+            bindFrameConstants(gpu,frame);
+            drawFullscreenTarget(gpu,coarse,state.reduceReflectionDepth.Get());
+            frame.reflectionDepthHierarchy[0]=fine.srv.index;
+            frame.reflectionDepthHierarchy[1]=coarse.srv.index;
+            bindFrameConstants(gpu,frame);
+        }
         gpu.transition(targets.hdr.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         drawFullscreenTarget(gpu,reflectionHistory.traces[reflectionHistory.slot],state.traceReflection.Get());
         gpu.transition(targets.hdr.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -292,15 +316,42 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
         commands->DrawInstanced(3,1,0,0);
         commands->OMSetRenderTargets(1,&color,FALSE,&depthRead);
         if (stats) {
-            stats->drawCalls+=2;
-            stats->postPasses+=2;
-            stats->screenReflectionPasses=2;
+            const unsigned passes=hierarchy?4u:2u;
+            stats->drawCalls+=passes;
+            stats->postPasses+=passes;
+            stats->screenReflectionPasses=passes;
         }
     }
     if (&targets==&state.scene) {
         reflectionHistory.valid=preserveTrace;
         reflectionHistory.reprojection=frame.temporalOptions;
     }
+    if (ambientOcclusion) {
+        auto& occlusion=state.occlusion;
+        const unsigned w=std::min(960u,(targets.width+1u)/2u),h=std::min(540u,(targets.height+1u)/2u);
+        const auto& previous=occlusion.targets[occlusion.slot];
+        if (occlusion.valid && motionBuffer && state.temporal.valid && previous.width==w && previous.height==h) {
+            frame.occlusionResources[2]=previous.srv.index;
+            frame.occlusionReprojection=occlusion.jitter;
+        }
+        occlusion.slot=1u-occlusion.slot;
+        auto& current=occlusion.targets[occlusion.slot];
+        current.ensure(gpu,w,h);
+        frame.occlusionResources[1]=current.srv.index;
+        bindFrameConstants(gpu,frame);
+        drawFullscreenTarget(gpu,current,state.traceOcclusion.Get());
+        commands->OMSetRenderTargets(1,&color,FALSE,nullptr);
+        viewport(commands,0,0,static_cast<int>(targets.width),static_cast<int>(targets.height));
+        commands->SetPipelineState(state.compositeOcclusion.Get());
+        commands->DrawInstanced(3,1,0,0);
+        commands->OMSetRenderTargets(1,&color,FALSE,&depthRead);
+        occlusion.valid=motionBuffer;
+        occlusion.jitter=frame.temporalOptions;
+        if (stats) {
+            stats->drawCalls+=2;
+            stats->postPasses+=2;
+        }
+    } else if (&targets==&state.scene) state.occlusion.valid=false;
     if (stats) gpu.timestamp(TimingPoint::Transparency);
     renderBatches(state,queue.transparent,ScenePass::Color,stats);
     if (stats) gpu.timestamp(TimingPoint::Particles);
@@ -348,6 +399,25 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
             ++stats->postPasses;
         }
     }
+    if (frame.exposureResources[2]!=0u) {
+        state.exposureTiles.ensure(gpu,12,8);
+        const auto next=1u-state.exposureSlot;
+        auto& meter=state.exposureMeters[next];
+        meter.ensure(gpu,1,1);
+        if (state.exposureValid) frame.exposureResources[0]=state.exposureMeters[state.exposureSlot].srv.index;
+        frame.exposureResources[1]=state.exposureTiles.srv.index;
+        bindFrameConstants(gpu,frame);
+        drawFullscreenTarget(gpu,state.exposureTiles,state.luminancePipeline.Get());
+        drawFullscreenTarget(gpu,meter,state.meterPipeline.Get());
+        frame.exposureResources[0]=meter.srv.index;
+        bindFrameConstants(gpu,frame);
+        state.exposureSlot=next;
+        state.exposureValid=true;
+        if (stats) {
+            stats->drawCalls+=2;
+            stats->postPasses+=2;
+        }
+    } else if (&targets==&state.scene) state.exposureValid=false;
     if (frame.resources[3]!=noIndex) {
         drawFullscreenTarget(gpu,state.bloomPrefilterTarget,state.bloomPrefilter.Get());
         commands->SetGraphicsRoot32BitConstant(1,state.bloomPrefilterTarget.srv.index,0);

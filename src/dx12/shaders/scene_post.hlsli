@@ -184,12 +184,13 @@ float4 bloomPrefilterPs(ScreenVertex input) : SV_Target {
     float2 scale = sourceSize.xy / targetSize;
     float2 begin = floor(input.position.xy) * scale;
     float3 energy = 0.0;
+    float exposure = effectiveExposure();
     // Apply the nonlinear threshold before downsampling so even the smallest lamps retain their halo.
     [branch] if (all(sourceSize.xy == targetSize * 2.0)) {
         int2 origin = int2(begin);
         [unroll] for (int y = 0; y < 2; ++y) {
             [unroll] for (int x = 0; x < 2; ++x)
-                energy += bloomHighlight(image.Load(int3(origin + int2(x, y), 0)).rgb, outputOptions.x, bloomOptions.x);
+                energy += bloomHighlight(image.Load(int3(origin + int2(x, y), 0)).rgb, exposure, bloomOptions.x);
         }
         return float4(energy * 0.25, 0.0);
     }
@@ -200,7 +201,7 @@ float4 bloomPrefilterPs(ScreenVertex input) : SV_Target {
         float weightY = min(end.y, y + 1.0) - max(begin.y, float(y));
         [loop] for (int x = first.x; x < last.x; ++x) {
             float weightX = min(end.x, x + 1.0) - max(begin.x, float(x));
-            energy += bloomHighlight(image.Load(int3(x, y, 0)).rgb, outputOptions.x, bloomOptions.x) * (weightX * weightY);
+            energy += bloomHighlight(image.Load(int3(x, y, 0)).rgb, exposure, bloomOptions.x) * (weightX * weightY);
         }
     }
     return float4(energy / (scale.x * scale.y), 0.0);
@@ -276,6 +277,7 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
     float2 uv = input.uv;
     float2 footprint = abs(float2(ddx(uv.x), ddy(uv.y)));
     float3 color = resolveHdr(image, uv, footprint);
+    float exposure = effectiveExposure();
     if (displayModes.y != 0 || displayModes.z != 0 || displayModes.w != 0) {
         float2 p = sourceSize.zw;
         float3 left = image.SampleLevel(clampSampler, uv - float2(p.x, 0), 0).rgb;
@@ -284,8 +286,8 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
         float3 below = image.SampleLevel(clampSampler, uv + float2(0, p.y), 0).rgb;
         if (displayModes.z != 0 || displayModes.w != 0) {
             float3 average = (left + right + above + below) * 0.25;
-            float localBrightness = dot(average, float3(0.2126, 0.7152, 0.0722)) * outputOptions.x;
-            float centerBrightness = dot(color, float3(0.2126, 0.7152, 0.0722)) * outputOptions.x;
+            float localBrightness = dot(average, exposureLuma) * exposure;
+            float centerBrightness = dot(color, exposureLuma) * exposure;
             float brightSpike = max(0.0, centerBrightness - localBrightness) / max(0.05, centerBrightness);
             float sharpening = bloomOptions.w * 0.88 * smoothstep(0.028, 0.18, localBrightness) *
                 (1.0 - smoothstep(0.25, 0.66, brightSpike));
@@ -334,6 +336,6 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
     float vignette = saturate(bloomOptions.z * smoothstep(0.26, 0.70, length(uv - 0.5)));
     vignette = saturate(vignette + speedEdge * effects.x * 0.7);
     return float4(sceneToDisplay(color * (1.0 - vignette), int(displayModes.x),
-        outputOptions.x, outputOptions.y, outputOptions.z, outputOptions.w), 1.0);
+        exposure * localExposureAt(uv, color, exposure), outputOptions.y, outputOptions.z, outputOptions.w), 1.0);
 }
 

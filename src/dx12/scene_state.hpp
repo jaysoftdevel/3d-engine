@@ -111,6 +111,12 @@ struct ReflectionHistory {
     unsigned slot{};
     bool valid{};
 };
+struct OcclusionHistory {
+    std::array<ColorTarget,2> targets;
+    Float4 jitter;
+    unsigned slot{};
+    bool valid{};
+};
 
 struct SceneState {
     Device& gpu;
@@ -119,7 +125,12 @@ struct SceneState {
     SceneTargets scene,preview;
     SunTarget sun,sunFar;
     ColorTarget bloomPrefilterTarget,bloomTarget,motionFiltered;
-    ColorTarget reflectionSurface;
+    ColorTarget exposureTiles;
+    std::array<ColorTarget,2> exposureMeters;
+    unsigned exposureSlot{};
+    bool exposureValid{};
+    OcclusionHistory occlusion;
+    ColorTarget reflectionSurface,reflectionDepthFine,reflectionDepthCoarse;
     ReflectionHistory reflections;
     FroxelTarget froxels;
     ComPtr<ID3D12RootSignature> root;
@@ -132,7 +143,8 @@ struct SceneState {
     FrameScratch scratch;
     TemporalState temporal;
     ComPtr<ID3D12PipelineState> temporalResolve,motionResolve;
-    ComPtr<ID3D12PipelineState> traceReflection,compositeReflection;
+    ComPtr<ID3D12PipelineState> traceReflection,compositeReflection,reduceReflectionDepth;
+    ComPtr<ID3D12PipelineState> luminancePipeline,meterPipeline,traceOcclusion,compositeOcclusion;
     std::array<ComPtr<ID3D12PipelineState>,8> motionPipelines;
     std::array<ComPtr<ID3D12PipelineState>,8> opaqueMotionPipelines;
     std::array<ComPtr<ID3D12PipelineState>,4> reflectiveMotionPipelines;

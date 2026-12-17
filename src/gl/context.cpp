@@ -116,7 +116,8 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup)
     }
     schedule(aoProgram,settings().ambientOcclusion>=Quality::Medium,shader::fullscreen, shader::aoFragment);
     schedule(aoBlurProgram,settings().ambientOcclusion>=Quality::Medium,shader::fullscreen, shader::aoBlur);
-    schedule(lightingProgram,!minimalFrame(),shader::fullscreen, shader::hybridLighting(caps.maxFragmentTextureUnits >= 18));
+    schedule(lightingProgram,!minimalFrame(),shader::fullscreen,
+        shader::hybridLighting(caps.maxFragmentTextureUnits>=18,caps.maxFragmentTextureUnits>=19));
     schedule(dofProgram,settings().depthOfField!=Quality::Off ||
         (warmup==ShaderWarmup::Driving && !minimalFrame()),shader::fullscreen,shader::dofFragment);
     schedule(tonemapProgram,true,shader::tonemapVertex, shader::tonemapFragment);

@@ -3,10 +3,12 @@ cbuffer Frame : register(b0) {
     float4 eye, sun, sunColor, sky, ground, fog, viewport;
     uint4 lightGrid;
     float4 depthRange;
+    float4 irradianceOrigin, irradianceInvSpacing;
+    uint4 irradianceCells;
 };
 cbuffer Instance : register(b1) {
     float4x4 model, normalModel;
-    float4 albedo, emission, finish, features, options, car, movement;
+    float4 albedo, emission, finish, features, options, car, movement, optics;
 };
 cbuffer Resolve : register(b2) {
     float4 sourceSize, tone, style, speedOptions, protectedSubject;
@@ -26,6 +28,7 @@ struct Lamp { float4 positionRadius, colorIntensity, directionCone, shape; };
 StructuredBuffer<Lamp> lamps : register(t8);
 StructuredBuffer<uint2> tileRanges : register(t9);
 StructuredBuffer<uint> tileLights : register(t10);
+Texture2D<float4> irradianceGrid : register(t11);
 SamplerState materialSampler : register(s0);
 SamplerState linearClamp : register(s1);
 SamplerComparisonState shadowSampler : register(s2);
@@ -147,12 +150,17 @@ float3 skyRadiance(float3 direction) {
     float3 horizonTint=lerp(ground.rgb,sky.rgb,smoothstep(-.30,.26,direction.y));
     return lerp(horizonTint,upper,smoothstep(-.18,.52,direction.y));
 }
-float3 lightResponse(float3 base,float3 normal,float3 towardEye,float3 towardLight,float rough,float metal,float wrap) {
+float3 lightResponse(float3 base,float3 normal,float3 coatNormal,float3 towardEye,float3 towardLight,
+                     float rough,float metal,float coat,float coatRough) {
+    float wrap=finish.w;
     float diffuse=saturate((dot(normal,towardLight)+wrap)/(1.0+wrap));
     float3 halfway=safeNormalize(towardEye+towardLight,normal);
     float gloss=pow(saturate(dot(normal,halfway)),lerp(104.0,3.0,rough));
     float3 f0=lerp(float3(.04,.04,.04),base,metal);
-    return diffuse*(base*(1.0-metal)*.76+f0*gloss*lerp(2.2,.3,rough));
+    float fresnel=coat*(.04+.96*pow(1.0-saturate(dot(halfway,towardEye)),5.0));
+    float lobe=pow(saturate(dot(coatNormal,halfway)),lerp(340.0,7.0,coatRough));
+    return diffuse*((base*(1.0-metal)*.76+f0*gloss*lerp(2.2,.3,rough))*(1.0-fresnel)+
+        fresnel*lobe*lerp(9.0,1.3,coatRough));
 }
 float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     if (car.y>0.5) {
@@ -160,8 +168,9 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
         float coverage=1.0-smoothstep(car.y>1.5?.03:.24,.99,radius);
         return float4(input.color.rgb,input.color.a*coverage*coverage);
     }
-    float3 normal=safeNormalize(input.normal,float3(0,1,0));
-    if (!front) normal=-normal;
+    float3 geometric=safeNormalize(input.normal,float3(0,1,0));
+    if (!front) geometric=-geometric;
+    float3 normal=geometric;
     float2 uv=coordinates(input,normal);
     float2 du=ddx(uv), dv=ddy(uv);
     float4 base=baseMap.SampleGrad(materialSampler,uv,du,dv)*input.color;
@@ -187,8 +196,13 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     float3 view=safeNormalize(-fromEye,normal);
     float3 nx=ddx(normal),ny=ddy(normal);
     float variance=min(.16,.20*(dot(nx,nx)+dot(ny,ny)));
-    float smoothness=finish.z;
-    float rough=sqrt(saturate(pow(clamp(finish.x*orm.g*(1.0-.45*smoothness),.095,1.0),2.0)+variance));
+    float drainage=lerp(.74,1.0,smoothstep(.45,.96,abs(geometric.y)));
+    float wet=saturate(finish.z*lerp(1.0,orm.a*drainage,optics.z));
+    float coat=max(optics.x,wet*.68);
+    float coatRough=sqrt(saturate(optics.y*optics.y+variance*.32));
+    float3 coatNormal=safeNormalize(lerp(normal,geometric,max(optics.x*.60,wet*.66)),normal);
+    float rough=sqrt(saturate(pow(clamp(finish.x*orm.g*(1.0-.47*wet),.095,1.0),2.0)+variance));
+    color*=1.0-wet*.20;
     [loop] for (uint j=0;j<(uint)car.x;++j) {
         DamageMark mark=damageMarks[j];
         float3 relative=input.local-mark.centerRadius.xyz;
@@ -196,12 +210,20 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
         float abrasion=saturate(1.0-distance2)*mark.offsetAbrasion.w;
         color=lerp(color,color*.47+float3(.025,.027,.028),abrasion);
         rough=lerp(rough,.9,abrasion);
+        coat*=1.0-.82*abrasion;
     }
     float metal=saturate(finish.y*orm.b);
-    float3 lit=color*lerp(ground.rgb,sky.rgb,normal.y*.5+.5)*sky.a*orm.r;
+    float3 ambient=lerp(ground.rgb,sky.rgb,normal.y*.5+.5)*sky.a;
+    if (irradianceOrigin.w>0.0) {
+        float3 cell=(input.world+normal*2.0-irradianceOrigin.xyz)*irradianceInvSpacing.xyz;
+        ambient+=sampleIrradianceAtlas(irradianceGrid,linearClamp,cell,irradianceCells.xyz)*
+            (irradianceOrigin.w*(.74+.26*saturate(1.0-normal.y)));
+    }
+    float3 lit=color*ambient*orm.r*(1.0-metal);
     float nDotSun=saturate(dot(normal,sun.xyz));
     if (sun.w>0 && nDotSun+.15>0)
-        lit+=lightResponse(color,normal,view,sun.xyz,rough,metal,finish.w)*sunColor.rgb*sun.w*shadow(input,normal,nDotSun);
+        lit+=lightResponse(color,normal,coatNormal,view,sun.xyz,rough,metal,coat,coatRough)*
+            sunColor.rgb*sun.w*shadow(input,normal,nDotSun);
     if (lightGrid.x!=0u) {
         uint2 coordinate=min((uint2)input.clip.xy/lightGrid.z,lightGrid.xy-1u);
         uint slice=min((uint)log2(max(1.0,input.viewDepth)),lightGrid.w-1u);
@@ -217,20 +239,17 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
             float fade=saturate(1.0-square/(extent*extent));
             float weight=fade*fade/max(lamp.shape.w*lamp.shape.w,square);
             if (lamp.shape.z<.5) weight=fade*fade;
-            if (lamp.shape.y>.5) {
-                float c=dot(-ray,lamp.directionCone.xyz);
-                weight*=smoothstep(lamp.directionCone.w,lamp.shape.x,c);
-                // Keep low beams primarily on pavement beneath the optical axis.
-                if (lamp.shape.y>1.5) weight*=1.0-smoothstep(-.018,.012,-ray.y);
-            }
+            weight*=lightAngularWeight((int)lamp.shape.y,-ray,lamp.directionCone.xyz,lamp.shape.x,lamp.directionCone.w);
             local+=lamp.colorIntensity.rgb*(lamp.colorIntensity.w*weight)*
-                lightResponse(color,normal,view,ray,rough,metal,finish.w);
+                lightResponse(color,normal,coatNormal,view,ray,rough,metal,coat,coatRough);
         }
         lit+=local/(1.0+max(max(local.r,local.g),local.b)*.075);
     }
     float grazing=pow(1.0-saturate(dot(normal,view)),5.0);
-    lit+=skyRadiance(reflect(-view,normal))*lerp(float3(.04,.04,.04),color,metal)*
-        (0.25+grazing)*(1.0-rough)*(.25+.75*smoothness);
+    float3 f0=lerp(float3(.04,.04,.04),color,metal);
+    float coatF=coat*(.04+.96*grazing);
+    lit+=skyRadiance(reflect(-view,normal))*(f0+(1.0-f0)*grazing)*(1.0-.70*rough)*(1.0-coatF);
+    lit+=skyRadiance(reflect(-view,coatNormal))*coatF*(1.0-.55*coatRough);
     float3 emitted=emission.rgb;
     if (any(emitted>0)) {
         float footprint=emission.w>0.5?distantEmissionScale(dot(fromEye,fromEye),
@@ -248,7 +267,7 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     float fogDistance=max(0.0,distance-18.0);
     float fogAlpha=1.0-exp(-fogDistance*fog.w*exp(-max(0.0,input.world.y)*depthRange.w));
     lit=lerp(lit,fog.rgb,saturate(fogAlpha));
-    float opacity=features.x>1.5?saturate(base.a+grazing*.16):1.0;
+    float opacity=features.x>1.5?saturate(base.a+grazing*optics.w):1.0;
     return float4(min(lit,128.0),opacity);
 }
 
@@ -266,18 +285,7 @@ float4 skyPs(Screen input) : SV_Target {
     return float4(skyRadiance(direction)+sunColor.rgb*sun.w*disc*.8,1);
 }
 float3 toneMap(float3 value) {
-    value=max(0.0,value*tone.x);
-    if (tone.y<.5) value=(value*(2.51*value+.03))/(value*(2.43*value+.59)+.14);
-    else if (tone.y<1.5) value=value/(1.0+value);
-    else if (tone.y<2.5) value=1.0-exp(-value*.90);
-    else {
-        float3 x=max(0.0,value-.004);
-        value=(x*(6.2*x+.5))/(x*(6.2*x+1.7)+.06);
-    }
-    float gray=dot(value,float3(.2126,.7152,.0722));
-    value=lerp(float3(gray,gray,gray),value,style.x);
-    value=saturate((value-.5)*style.y+.5);
-    return pow(value,1.0/2.2);
+    return sceneToDisplay(value,(int)tone.y,tone.x,style.y,style.x,speedOptions.z);
 }
 float luma(float3 c) { return dot(c,float3(.299,.587,.114)); }
 float3 radiance(float2 uv) { return hdrImage.SampleLevel(linearClamp,uv,0).rgb; }
