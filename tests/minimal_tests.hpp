@@ -17,8 +17,10 @@ void compactSurfaceDepthTests(Check check,rf::gfx::Renderer& renderer) {
     const auto render=[&](AlphaMode mode,float opacity) {
         renderer.begin({{0,0,0},{0,0,1},56.f,.08f},environment);
         Material backdrop,front;
-        backdrop.emissive={3,0,0,1};
-        front.emissive={0,3,0,1};
+        // Keep the sentinels below the display gamut shoulder. Bright
+        // monochromatic HDR highlights are intentionally desaturated.
+        backdrop.emissive={.68f,0,0,1};
+        front.emissive={0,.68f,0,1};
         front.alphaMode=mode;
         front.albedo.a=opacity;
         renderer.primitive(Primitive::Box,{{0,0,6},{7,7,.2f}},backdrop);
@@ -33,8 +35,9 @@ void compactSurfaceDepthTests(Check check,rf::gfx::Renderer& renderer) {
     const auto leaves=render(AlphaMode::Mask,1.f);
     const auto glass=render(AlphaMode::Blend,.45f);
     const auto solid=render(AlphaMode::Opaque,0.f);
-    check(holes[0]>180 && holes[1]<5 && leaves[1]>180 && leaves[0]<5 &&
-        glass[0]>50 && glass[1]>50 && solid[1]>180 && solid[0]<5,
+    check(holes[0]>180 && holes[0]-holes[1]>120 && leaves[1]>180 && leaves[1]-leaves[0]>120 &&
+        glass[0]>leaves[0]+45 && glass[0]<holes[0]-25 && glass[1]>holes[1]+60 &&
+        std::abs(solid[0]-leaves[0])<=4 && std::abs(solid[1]-leaves[1])<=4,
         "compact opaque depth leaves cutouts open and preserves blended glass coverage");
     renderer.setSettings(original);
 }

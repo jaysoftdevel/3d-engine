@@ -52,13 +52,19 @@ The summary includes the version tag, stage durations and the sizes of binaries,
 
 ## Native Direct3D 12
 
-JSD Game Engine 0.5.119 and Apex Relay 0.0.34 use the native Direct3D 12 runtime on Windows. The engine selects a hardware adapter through DXGI. It requires feature level `12_0` or later, Shader Model `6.6` or later, and Resource Binding Tier 3. Install a current driver from your GPU vendor. The renderer enables enhanced barriers and variable-rate shading where supported. Windowed and borderless fullscreen modes render at the physical pixel dimensions reported by Windows.
+The default Windows build uses the native Direct3D 12 runtime. The engine selects a hardware adapter through DXGI. It requires feature level `12_0` or later, Shader Model `6.6` or later, and Resource Binding Tier 3. Install a current driver from your GPU vendor. The renderer enables enhanced barriers and variable-rate shading where supported. Windowed and borderless fullscreen modes render at the physical pixel dimensions reported by Windows.
 
 Windows 10 and 11 x64 builds target the Windows 10 API level. Use Windows 10 build 18363.1350 or later. Builds 19041 and 19042 require revision 789 or later for the Agility loader. DXGI selects a high-performance adapter when the preference interface is available and otherwise enumerates adapters through the base factory. Present tearing, enhanced barriers, and variable-rate shading depend on runtime support. [Microsoft Agility SDK requirements](https://devblogs.microsoft.com/directx/gettingstarted-dx12agility/)
 
 `run.bat --gpu-info` shows the selected GPU, Windows build, active driver path, shader model, and supported features. `run.bat --verify-renderer` checks the native renderer using a hardware-backed offscreen target. The offscreen target has no SDL window or swap chain.
 
 For a Windows 10 release, configure Agility SDK 1.621.0 and DXC with Shader Model `6.10` support. Set `JSD_D3D12_AGILITY_ROOT` to the extracted SDK or install it in the Windows NuGet package cache before configuring. CMake stages the runtime beside executables when Agility is configured. The Windows system runtime is used when the SDK is absent. [DirectX Agility SDK](https://devblogs.microsoft.com/directx/directx12agility/)
+
+## Native Direct3D 11
+
+Configure a separate build directory with `-DJSD_NATIVE_D3D11=ON` for hardware that supports Direct3D 11 feature level `11_0` or higher. Within Apex Relay use `build.bat --dx11`. The engine uses system Direct3D 11, DXGI and the Shader Model 5 compiler. Its compatibility renderer uses a linear HDR scene, one sun shadow map, tiled lights, FXAA and a native-resolution UI.
+
+Run `ctest -C Release --test-dir BUILD_DIR` with `JSD_BUILD_TESTS` enabled. The `graphics` test uses a hardware offscreen device and checks texture uploads, depth stability and GPU timing.
 
 ## Apex Relay release verification
 

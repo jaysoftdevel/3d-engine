@@ -1,0 +1,479 @@
+#include "renderer_internal.hpp"
+#include "../texture_blocks.hpp"
+#include "../texture_filter.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <tuple>
+
+namespace rf::gfx {
+namespace {
+constexpr std::size_t MiB=1024u*1024u;
+
+void validate(std::span<const Vertex> vertices,std::span<const unsigned> indices) {
+    if (vertices.empty() || vertices.size()>3000000u || indices.size()>3000000u ||
+        (indices.empty()?vertices.size():indices.size())%3u ||
+        std::ranges::any_of(indices,[&](unsigned index) { return index>=vertices.size(); }))
+        throw std::invalid_argument("Invalid Direct3D 11 triangle geometry");
+}
+
+dx11::Mesh meshInfo(std::span<const Vertex> vertices,std::span<const unsigned> indices) {
+    validate(vertices,indices);
+    V3 low=vertices.front().p,high=low;
+    for (const auto& vertex:vertices) {
+        const auto p=vertex.p;
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            throw std::invalid_argument("Nonfinite Direct3D 11 mesh position");
+        low={std::min(low.x,p.x),std::min(low.y,p.y),std::min(low.z,p.z)};
+        high={std::max(high.x,p.x),std::max(high.y,p.y),std::max(high.z,p.z)};
+    }
+    dx11::Mesh mesh;
+    mesh.center=(low+high)*.5f;
+    mesh.half=(high-low)*.5f;
+    mesh.count=unsigned(indices.empty()?vertices.size():indices.size());
+    mesh.bytes=vertices.size_bytes()+indices.size_bytes();
+    return mesh;
+}
+
+void observeMesh(SceneObserver* observer,MeshId id,std::span<const Vertex> vertices,std::span<const unsigned> indices) {
+    if (!observer) return;
+    if (indices.empty()) observer->meshCreated(id,vertices);
+    else {
+        std::vector<Vertex> expanded;
+        expanded.reserve(indices.size());
+        for (auto index:indices) expanded.push_back(vertices[index]);
+        observer->meshCreated(id,expanded);
+    }
+}
+
+PreparedMipChain buildMips(int width,int height,std::span<const unsigned char> rgba,bool srgb) {
+    if (width<=0 || height<=0 || width>4096 || height>4096 ||
+        rgba.size()!=std::size_t(width)*std::size_t(height)*4u)
+        throw std::invalid_argument("Invalid Direct3D 11 texture");
+    PreparedMipChain mips;
+    mips.emplace_back(rgba.begin(),rgba.end());
+    while (width>1 || height>1) {
+        const int nextW=std::max(1,width/2),nextH=std::max(1,height/2);
+        mips.push_back(detail::resizeRgba(mips.back(),width,height,nextW,nextH,srgb));
+        width=nextW;
+        height=nextH;
+    }
+    return mips;
+}
+
+int mipForEdge(const dx11::Texture& map,int edge) {
+    int level=0;
+    for (int w=map.width,h=map.height;std::max(w,h)>edge;++level) {
+        w=std::max(1,w/2);
+        h=std::max(1,h/2);
+    }
+    return level;
+}
+
+bool compressed(DXGI_FORMAT format) {
+    return format==DXGI_FORMAT_BC1_UNORM || format==DXGI_FORMAT_BC1_UNORM_SRGB ||
+        format==DXGI_FORMAT_BC5_UNORM || format==DXGI_FORMAT_BC7_UNORM || format==DXGI_FORMAT_BC7_UNORM_SRGB;
+}
+int blockBytes(DXGI_FORMAT format) {
+    return format==DXGI_FORMAT_BC1_UNORM || format==DXGI_FORMAT_BC1_UNORM_SRGB?8:16;
+}
+
+DXGI_FORMAT textureFormat(bool srgb,TextureBlocks blocks) {
+    switch (blocks) {
+    case TextureBlocks::BC1: return srgb?DXGI_FORMAT_BC1_UNORM_SRGB:DXGI_FORMAT_BC1_UNORM;
+    case TextureBlocks::BC5Normal: return DXGI_FORMAT_BC5_UNORM;
+    case TextureBlocks::BC7: return srgb?DXGI_FORMAT_BC7_UNORM_SRGB:DXGI_FORMAT_BC7_UNORM;
+    default: return srgb?DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:dx11::outputFormat;
+    }
+}
+
+void writeMesh(dx11::Device& gpu,dx11::Mesh& mesh,std::span<const Vertex> vertices,std::span<const unsigned> indices) {
+    mesh.vertices=gpu.buffer(UINT(vertices.size_bytes()),D3D11_BIND_VERTEX_BUFFER,D3D11_USAGE_IMMUTABLE,vertices.data());
+    if (!indices.empty())
+        mesh.indices=gpu.buffer(UINT(indices.size_bytes()),D3D11_BIND_INDEX_BUFFER,D3D11_USAGE_IMMUTABLE,indices.data());
+}
+
+int textureTarget(const GraphicsSettings& settings,const dx11::Texture& map,int edge) {
+    return std::min(map.coarse,mipForEdge(map,std::min(textureEdgeLimit(settings.textureQuality),std::max(32,edge))));
+}
+
+std::size_t textureBytes(const dx11::Texture& map,int firstMip) {
+    std::size_t bytes=0;
+    for (std::size_t i=std::size_t(firstMip);i<map.mips.size();++i) bytes+=map.mips[i].size();
+    return bytes;
+}
+}
+
+void Renderer::Impl::upload(dx11::Mesh& mesh) {
+    if (mesh.vertices) return;
+    writeMesh(gpu,mesh,mesh.source,mesh.sourceIndices);
+    stagedMeshBytes+=mesh.bytes;
+}
+
+MeshId Renderer::createMesh(std::span<const Vertex> vertices) {
+    auto mesh=meshInfo(vertices,{});
+    const auto indexed=indexTriangleSoup(vertices);
+    if (indexed.vertices.size()*sizeof(Vertex)+indexed.indices.size()*sizeof(unsigned)<vertices.size_bytes())
+        writeMesh(impl->gpu,mesh,indexed.vertices,indexed.indices);
+    else writeMesh(impl->gpu,mesh,vertices,{});
+    const MeshId id{impl->nextMesh++};
+    impl->meshes.emplace(id.value,std::move(mesh));
+    observeMesh(impl->observer,id,vertices,{});
+    return id;
+}
+MeshId Renderer::createIndexedMesh(std::span<const Vertex> vertices,std::span<const unsigned> indices) {
+    if (indices.empty()) throw std::invalid_argument("Triangle indices required");
+    auto mesh=meshInfo(vertices,indices);
+    writeMesh(impl->gpu,mesh,vertices,indices);
+    const MeshId id{impl->nextMesh++};
+    impl->meshes.emplace(id.value,std::move(mesh));
+    observeMesh(impl->observer,id,vertices,indices);
+    return id;
+}
+MeshId Renderer::stageMesh(std::vector<Vertex> vertices) { return stageIndexedMesh(std::move(vertices),{}); }
+MeshId Renderer::stageIndexedMesh(std::vector<Vertex> vertices,std::vector<unsigned> indices) {
+    auto mesh=meshInfo(vertices,indices);
+    if (mesh.bytes>3u*MiB) throw std::invalid_argument("Divide staged meshes into batches of at most 3 MiB");
+    const MeshId id{impl->nextMesh++};
+    observeMesh(impl->observer,id,vertices,indices);
+    mesh.source=std::move(vertices);
+    mesh.sourceIndices=std::move(indices);
+    impl->meshes.emplace(id.value,std::move(mesh));
+    return id;
+}
+bool Renderer::requestMesh(MeshId id,float distance) {
+    auto& i=*impl;
+    const auto found=i.meshes.find(id.value);
+    if (found==i.meshes.end()) return false;
+    if (!std::isfinite(distance) || distance<0.f) throw std::invalid_argument("Invalid Direct3D 11 mesh distance");
+    auto& mesh=found->second;
+    mesh.lastUse=i.streamFrame;
+    if (mesh.vertices) return true;
+    if (!std::isfinite(mesh.distance)) i.meshRequests.push_back(id.value);
+    mesh.distance=std::min(mesh.distance,distance);
+    return false;
+}
+bool Renderer::meshResident(MeshId id) const {
+    const auto found=impl->meshes.find(id.value);
+    return found!=impl->meshes.end() && bool(found->second.vertices);
+}
+void Renderer::preloadMeshes(std::span<const MeshId> meshes) {
+    if (impl->observer && impl->observer->recordOnly) return;
+    for (const auto id:meshes) {
+        auto& mesh=impl->meshes.at(id.value);
+        impl->upload(mesh);
+        mesh.lastUse=impl->streamFrame;
+    }
+}
+void Renderer::updateMesh(MeshId id,std::span<const Vertex> vertices) {
+    auto updated=meshInfo(vertices,{});
+    auto& mesh=impl->meshes.at(id.value);
+    updated.dynamicCapacity=std::max(mesh.dynamicCapacity,vertices.size_bytes());
+    if (mesh.dynamicCapacity<vertices.size_bytes())
+        updated.vertices=impl->gpu.buffer(UINT(updated.dynamicCapacity),D3D11_BIND_VERTEX_BUFFER,D3D11_USAGE_DYNAMIC);
+    else updated.vertices=mesh.vertices;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    auto& context=impl->gpu.context();
+    dx11::require(context.Map(updated.vertices.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&mapped),"Map changing Direct3D 11 mesh");
+    std::memcpy(mapped.pData,vertices.data(),vertices.size_bytes());
+    context.Unmap(updated.vertices.Get(),0);
+    if (!mesh.source.empty() && mesh.vertices) impl->stagedMeshBytes-=mesh.bytes;
+    mesh=std::move(updated);
+    observeMesh(impl->observer,id,vertices,{});
+}
+void Renderer::destroyMesh(MeshId id) {
+    const auto found=impl->meshes.find(id.value);
+    if (found==impl->meshes.end()) return;
+    if (found->second.vertices && !found->second.source.empty())
+        impl->stagedMeshBytes-=found->second.bytes;
+    impl->meshes.erase(found);
+}
+MeshId Renderer::createLodMesh(std::span<const Vertex> vertices,float) { return createMesh(vertices); }
+
+void Renderer::Impl::upload(dx11::Texture& map,int firstMip) {
+    const bool bc=compressed(map.format);
+    const auto w=std::max(1,map.width>>firstMip),h=std::max(1,map.height>>firstMip);
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width=UINT(w);
+    desc.Height=UINT(h);
+    desc.MipLevels=UINT(map.mips.size()-std::size_t(firstMip));
+    desc.ArraySize=1u;
+    desc.Format=bc?map.format:DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    desc.SampleDesc.Count=1u;
+    desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags=map.atlas?0u:UINT(D3D11_RESOURCE_MISC_RESOURCE_CLAMP);
+    std::array<D3D11_SUBRESOURCE_DATA,16> initial{};
+    for (unsigned level=0;level<desc.MipLevels;++level) {
+        const int pitchWidth=std::max(1,w>>level);
+        const auto pitch=UINT(bc?(pitchWidth+3)/4*blockBytes(map.format):pitchWidth*4);
+        initial[level]={map.mips[std::size_t(firstMip)+level].data(),pitch,0};
+    }
+    dx11::ComPtr<ID3D11Texture2D> texture;
+    dx11::require(gpu.gpu().CreateTexture2D(&desc,initial.data(),texture.GetAddressOf()),"Upload Direct3D 11 mip chain");
+    D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
+    viewDesc.Format=map.format;
+    viewDesc.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
+    viewDesc.Texture2D.MipLevels=desc.MipLevels;
+    dx11::ComPtr<ID3D11ShaderResourceView> view,uiView;
+    dx11::require(gpu.gpu().CreateShaderResourceView(texture.Get(),&viewDesc,view.GetAddressOf()),"Create Direct3D 11 texture view");
+    if (map.format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+        viewDesc.Format=dx11::outputFormat;
+        dx11::require(gpu.gpu().CreateShaderResourceView(texture.Get(),&viewDesc,uiView.GetAddressOf()),"Create Direct3D 11 image view");
+    }
+    map.data=std::move(texture);
+    map.view=std::move(view);
+    map.uiView=std::move(uiView);
+    map.resident=firstMip;
+    map.bytes=textureBytes(map,firstMip);
+}
+
+TextureId Renderer::Impl::addTexture(dx11::ComPtr<ID3D11Texture2D> data,int width,int height,DXGI_FORMAT format) {
+    dx11::Texture map;
+    map.width=width;
+    map.height=height;
+    map.data=std::move(data);
+    map.format=format;
+    dx11::require(gpu.gpu().CreateShaderResourceView(map.data.Get(),nullptr,map.view.GetAddressOf()),"Create rendered image view");
+    const TextureId id{nextTexture++};
+    textures.emplace(id.value,std::move(map));
+    return id;
+}
+
+TextureId Renderer::createTexture(int width,int height,std::span<const unsigned char> rgba,bool srgb) {
+    dx11::Texture map;
+    map.width=width;
+    map.height=height;
+    map.format=textureFormat(srgb,TextureBlocks::None);
+    map.mips=buildMips(width,height,rgba,srgb);
+    impl->upload(map,0);
+    map.mips.clear();
+    const TextureId id{impl->nextTexture++};
+    if (impl->observer) impl->observer->textureCreated(id,width,height,rgba,srgb);
+    impl->textures.emplace(id.value,std::move(map));
+    return id;
+}
+TextureId Renderer::createUiAtlas(int width,int height) {
+    if (width<=0 || height<=0 || width>8192 || height>8192) throw std::invalid_argument("Invalid Direct3D 11 atlas size");
+    dx11::Texture map;
+    map.width=width;
+    map.height=height;
+    map.atlas=true;
+    map.mips.emplace_back(std::size_t(width)*std::size_t(height)*4u,0);
+    impl->upload(map,0);
+    map.mips.clear();
+    const TextureId id{impl->nextTexture++};
+    impl->textures.emplace(id.value,std::move(map));
+    return id;
+}
+void Renderer::uploadUiRegion(TextureId id,int x,int y,int width,int height,std::span<const unsigned char> rgba) {
+    auto& map=impl->textures.at(id.value);
+    if (!map.atlas || x<0 || y<0 || width<=0 || height<=0 || width>map.width-x || height>map.height-y ||
+        rgba.size()!=std::size_t(width)*std::size_t(height)*4u)
+        throw std::invalid_argument("Invalid Direct3D 11 atlas region");
+    const D3D11_BOX box{UINT(x),UINT(y),0,UINT(x+width),UINT(y+height),1};
+    impl->gpu.context().UpdateSubresource(map.data.Get(),0,&box,rgba.data(),UINT(width)*4u,0);
+}
+TextureId Renderer::stageTexture(int w,int h,std::span<const unsigned char> pixels,bool srgb,bool bc,int coarse) {
+    return stageTexture(w,h,pixels,srgb,bc?TextureBlocks::BC1:TextureBlocks::None,coarse);
+}
+TextureId Renderer::stageTexture(int w,int h,std::span<const unsigned char> pixels,bool srgb,TextureBlocks bc,int coarse) {
+    return stageTextureMips(w,h,buildMips(w,h,pixels,srgb),srgb,bc,coarse);
+}
+TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain raw,bool srgb,bool bc,int coarse,PreparedMipChain packed) {
+    return stageTextureMips(w,h,std::move(raw),srgb,bc?TextureBlocks::BC1:TextureBlocks::None,coarse,std::move(packed));
+}
+TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain raw,bool srgb,TextureBlocks bc,int coarse,
+                                    PreparedMipChain packed) {
+    detail::validateTextureMipChain(w,h,raw,srgb,bc,coarse,packed);
+    auto& i=*impl;
+    bc=detail::compatibleTextureBlocks(bc,raw,packed);
+    dx11::Texture map;
+    map.width=w;
+    map.height=h;
+    map.coarse=mipForEdge(map,std::min(coarse,textureEdgeLimit(TextureQuality::Lowest)));
+    if (bc!=TextureBlocks::None) {
+        const int topW=std::max(1,w>>map.coarse),topH=std::max(1,h>>map.coarse);
+        if (topW%4 || topH%4 || !std::has_single_bit(unsigned(w)) || !std::has_single_bit(unsigned(h)))
+            bc=TextureBlocks::None;
+    }
+    const TextureId id{i.nextTexture++};
+    if (i.observer) {
+        if (raw.empty()) {
+            const auto pixels=detail::decompressPreparedBc7(w,h,packed.front());
+            i.observer->textureCreated(id,w,h,pixels,srgb);
+        } else i.observer->textureCreated(id,w,h,raw.front(),srgb);
+    }
+    if (bc==TextureBlocks::None) {
+        if (raw.empty()) raw=detail::decompressPreparedBc7Mips(w,h,packed);
+        map.mips=std::move(raw);
+    } else if (!packed.empty()) map.mips=std::move(packed);
+    else {
+        map.mips.reserve(raw.size());
+        for (const auto& mip:raw) {
+            map.mips.push_back(compressTextureBlocks(bc,w,h,mip));
+            w=std::max(1,w/2);
+            h=std::max(1,h/2);
+        }
+    }
+    map.format=textureFormat(srgb,bc);
+    map.normalXY=bc==TextureBlocks::BC5Normal;
+    map.wanted=map.coarse;
+    i.upload(map,map.coarse);
+    i.stagedTextureBytes+=map.bytes;
+    i.textures.emplace(id.value,std::move(map));
+    return id;
+}
+VirtualTextureId Renderer::stageVirtualTexture(int,std::array<PreparedMipChain,3>&&) { return {}; }
+void Renderer::destroyVirtualTexture(VirtualTextureId) {}
+void Renderer::prepareTexture(TextureId,int,float,TexturePriority) {
+    // All staged levels already have the exact row layout consumed by CreateTexture2D.
+}
+void Renderer::requestTexture(TextureId id,int edge,float distance) {
+    requestTexture(id,edge,distance,TexturePriority::Visible);
+}
+void Renderer::requestTexture(TextureId id,int edge,float distance,TexturePriority priority) {
+    const auto found=impl->textures.find(id.value);
+    if (found==impl->textures.end() || found->second.mips.empty()) return;
+    if (!std::isfinite(distance) || distance<0.f) throw std::invalid_argument("Invalid Direct3D 11 texture distance");
+    auto& map=found->second;
+    const int goal=textureTarget(impl->report.effective,map,edge);
+    map.lastUse=impl->streamFrame;
+    if (goal>=map.resident) return;
+    if (!std::isfinite(map.distance)) impl->textureRequests.push_back(id.value);
+    map.wanted=std::min(map.wanted,goal);
+    map.visible|=priority==TexturePriority::Visible;
+    map.distance=std::min(map.distance,distance);
+}
+bool Renderer::textureMipReady(TextureId id,int edge) const {
+    const auto found=impl->textures.find(id.value);
+    if (found==impl->textures.end() || found->second.mips.empty()) return true;
+    const auto& map=found->second;
+    return map.resident<=textureTarget(impl->report.effective,map,edge);
+}
+void Renderer::destroyTexture(TextureId id) {
+    const auto it=impl->textures.find(id.value);
+    if (it==impl->textures.end()) return;
+    if (!it->second.mips.empty()) impl->stagedTextureBytes-=it->second.bytes;
+    impl->textures.erase(it);
+}
+std::pair<int,int> Renderer::textureDimensions(TextureId id) const {
+    const auto it=impl->textures.find(id.value);
+    return it==impl->textures.end()?std::pair{0,0}:std::pair{it->second.width,it->second.height};
+}
+EnvironmentId Renderer::createEnvironment(int w,int h,std::span<const float> rgb) {
+    return createEnvironment(w,h,rgb,48.f);
+}
+EnvironmentId Renderer::createEnvironment(int w,int h,std::span<const float> rgb,float) {
+    if (w<=0 || h<=0 || rgb.size()!=std::size_t(w)*std::size_t(h)*3u)
+        throw std::invalid_argument("Invalid environment image");
+    return {impl->nextEnvironment++};
+}
+void Renderer::destroyEnvironment(EnvironmentId) {}
+
+void Renderer::preloadSceneResources() {
+    if (!impl->observer || !impl->observer->recordOnly) impl->stream(true);
+}
+
+void Renderer::Impl::stream(bool preload) {
+    const auto started=std::chrono::steady_clock::now();
+    for (const auto& draw:draws) {
+        if (const auto mesh=meshes.find(draw.mesh.value);mesh!=meshes.end()) mesh->second.lastUse=streamFrame;
+        const auto& m=draw.material;
+        for (const auto id:{m.albedoTexture,m.normalTexture,m.ormTexture,m.emissiveTexture})
+            if (const auto map=textures.find(id.value);map!=textures.end()) map->second.lastUse=streamFrame;
+    }
+    const std::size_t meshBudget=(preload?34u:6u)*MiB, mipBudget=(preload?22u:4u)*MiB;
+    std::size_t meshUploads=0,mipUploads=0,prefetchUploads=0;
+    std::erase_if(meshRequests,[&](unsigned id) { return !meshes.contains(id); });
+    std::ranges::sort(meshRequests,[&](unsigned a,unsigned b) { return meshes.at(a).distance<meshes.at(b).distance; });
+    unsigned allocations=0;
+    for (const auto id:meshRequests) {
+        auto& mesh=meshes.at(id);
+        mesh.distance=std::numeric_limits<float>::infinity();
+        if (mesh.vertices) continue;
+        if (allocations>=(preload?256u:28u) || mesh.bytes>meshBudget-meshUploads) {
+            ++stats.pendingStreamedMeshes;
+            continue;
+        }
+        upload(mesh);
+        ++allocations;
+        meshUploads+=mesh.bytes;
+    }
+    meshRequests.clear();
+    stats.meshStreamingCpuMilliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+    std::erase_if(textureRequests,[&](unsigned id) { return !textures.contains(id); });
+    std::ranges::sort(textureRequests,[&](unsigned a,unsigned b) {
+        const auto& x=textures.at(a); const auto& y=textures.at(b);
+        return std::tuple{!x.visible,x.distance,a}<std::tuple{!y.visible,y.distance,b};
+    });
+    for (const auto id:textureRequests) {
+        auto& map=textures.at(id);
+        const auto remaining=mipBudget-std::min(mipBudget,mipUploads);
+        const auto slot=map.visible?remaining:std::min(remaining,mipBudget/4u-prefetchUploads);
+        const auto preferred=preload?map.wanted:std::max(map.resident-2,map.wanted);
+        int goal=preferred;
+        while (goal<map.resident && textureBytes(map,goal)>slot) ++goal;
+        // A visible final mip can exceed the ordinary budget on its own.
+        // Promote one level as the first upload rather than leaving it pending indefinitely.
+        if (goal==map.resident && map.visible && !mipUploads && preferred<map.resident) goal=map.resident-1;
+        if (goal<map.resident) {
+            const auto bytes=textureBytes(map,goal);
+            const auto previous=map.resident;
+            stagedTextureBytes-=map.bytes;
+            upload(map,goal);
+            stagedTextureBytes+=map.bytes;
+            if (!preload) {
+                map.reveal.promote(previous-goal);
+                gpu.context().SetResourceMinLOD(map.data.Get(),map.reveal.minLod());
+            } else map.reveal={};
+            mipUploads+=bytes;
+            if (!map.visible) prefetchUploads+=bytes;
+        }
+        if (map.resident>map.wanted) {
+            if (map.visible) ++stats.pendingVisibleTextures;
+            else ++stats.pendingLookAheadTextures;
+        }
+        map.wanted=map.coarse;
+        map.visible=false;
+        map.distance=std::numeric_limits<float>::infinity();
+    }
+    textureRequests.clear();
+    const auto memory=std::size_t(gpu.adapterInfo().dedicatedBytes);
+    const auto meshLimit=std::clamp(memory/4u,192u*MiB,480u*MiB);
+    if (stagedMeshBytes>meshLimit) {
+        for (auto& [id,mesh]:meshes) {
+            if (stagedMeshBytes<=meshLimit) break;
+            if (!mesh.vertices || mesh.source.empty() || streamFrame-mesh.lastUse<60u) continue;
+            mesh.vertices.Reset();
+            mesh.indices.Reset();
+            stagedMeshBytes-=mesh.bytes;
+        }
+    }
+    const auto textureLimit=std::clamp(memory/7u,128u*MiB,384u*MiB);
+    unsigned retired=0;
+    for (auto& [id,map]:textures) {
+        if (map.mips.empty()) continue;
+        if (map.reveal.advance(preload?1.f:std::min(.06f,environment.deltaSeconds)))
+            gpu.context().SetResourceMinLOD(map.data.Get(),map.reveal.minLod());
+        if (stagedTextureBytes>textureLimit && retired<8u && map.resident<map.coarse && streamFrame-map.lastUse>180u) {
+            stagedTextureBytes-=map.bytes;
+            upload(map,map.coarse);
+            stagedTextureBytes+=map.bytes;
+            map.reveal={};
+            ++retired;
+        }
+    }
+    stats.streamedMeshBytes=stagedMeshBytes;
+    stats.meshUploadBytes+=meshUploads;
+    stats.mipUploadBytes+=mipUploads;
+    stats.lookAheadMipUploadBytes+=prefetchUploads;
+    stats.textureBytes=unsigned(std::min(stagedTextureBytes,std::size_t(std::numeric_limits<unsigned>::max())));
+    stats.resourceStreamingCpuMilliseconds=std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-started).count();
+    ++streamFrame;
+}
+}

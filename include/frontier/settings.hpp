@@ -123,6 +123,7 @@ struct Capabilities {
     // The engine has no mesh-shader path; the culling/draw path uses compute and indirect draws instead.
     bool meshShaders = false;
     bool nativeDirect3D12 = false;
+    bool nativeDirect3D11 = false;
     bool enhancedBarriers = false, variableRateShading = false;
     unsigned shaderModel{};
 };

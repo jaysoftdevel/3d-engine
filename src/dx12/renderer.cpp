@@ -1,4 +1,5 @@
 #include "scene_state.hpp"
+#include "resource_state.hpp"
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
@@ -132,7 +133,8 @@ void Renderer::beginUi(Color background) {
 }
 void Renderer::submit(const Draw& draw) {
     auto& i=*impl;
-    if (!i.meshes.contains(draw.mesh.value)) throw std::invalid_argument("Unknown mesh handle");
+    if (!i.meshes.contains(draw.mesh.value) && !dx12::assets(i).meshes.contains(draw.mesh.value))
+        throw std::invalid_argument("Unknown mesh handle");
     const auto& material=draw.material;
     for (const auto texture:{material.albedoTexture,material.normalTexture,material.ormTexture,material.emissiveTexture})
         if (texture.value && !i.textures.contains(texture.value)) throw std::invalid_argument("Unknown material texture");

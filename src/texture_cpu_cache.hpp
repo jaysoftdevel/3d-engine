@@ -24,7 +24,7 @@ class PreparedTextureCache {
         bool discarded{};
     };
     static constexpr std::size_t byteLimit=64u*1024u*1024u;
-    static constexpr unsigned jobLimit=12u,entryLimit=48u;
+    static constexpr unsigned jobLimit=20u,entryLimit=64u;
     static constexpr std::uint64_t retainFrames=180u;
     std::map<Key,Entry> entries_;
     std::size_t bytes_=0;
@@ -57,7 +57,10 @@ public:
             if (victim==entries_.end()) return;
             erase(victim);
         }
-        if (!workers_) workers_=std::make_unique<Jobs>(availableHardwareThreads()>=6u?2u:1u);
+        if (!workers_) {
+            const auto threads=availableHardwareThreads();
+            workers_=std::make_unique<Jobs>(threads>=8u?3u:threads>=4u?2u:1u);
+        }
         auto result=workers_->submit(std::forward<Task>(task));
         entries_.emplace(key,Entry{std::move(result),{},bytes,frame,distance});
         bytes_+=bytes;

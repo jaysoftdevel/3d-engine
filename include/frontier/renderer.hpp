@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.119";
+inline constexpr const char *Version = "0.5.121";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -605,8 +605,13 @@ class Renderer {
     void resetHistory(bool invalidateProbes);
     bool reloadMaterialShaders(const std::string &vertex, const std::string &fragment, std::string &error);
     void begin(const Camera &, const Environment &environment = {});
+    // Service the queued scene's visible mip and mesh requests in a loading
+    // slice. Does not draw, present, or advance temporal rendering history.
+    void preloadSceneResources();
     // Start a screen UI frame with a display-space clear color and skip the 3D pipeline.
     void beginUi(Color background);
+    // A requested staged mesh can be submitted before its upload. A draw
+    // whose mesh is still absent after streaming is skipped for this frame.
     void submit(const Draw &);
     void lines(std::span<const LineSegment> segments,const Mat4& transform=Mat4::identity());
     void primitive(Primitive, const Transform &, const Material &material = {});

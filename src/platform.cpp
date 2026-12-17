@@ -115,6 +115,7 @@ const char* graphicsPathName(GraphicsPath path) noexcept {
     case GraphicsPath::MesaSoftware: return "Mesa software";
     case GraphicsPath::OffscreenEgl: return "Surfaceless EGL";
     case GraphicsPath::Direct3D12: return "Native Direct3D 12";
+    case GraphicsPath::Direct3D11: return "Native Direct3D 11";
     }
     return "System OpenGL";
 }

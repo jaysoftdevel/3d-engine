@@ -1,6 +1,10 @@
 #include "frontier/platform.hpp"
 #include "jsd/filesystem.hpp"
+#ifdef JSD_NATIVE_D3D11
+#include "dx11/device.hpp"
+#else
 #include "dx12/device.hpp"
+#endif
 #include "dx12/windows_version.hpp"
 
 #include <algorithm>
@@ -13,6 +17,11 @@ extern "C" HWND jsdNativeWindowHandle(SDL_Window*);
 
 namespace rf {
 namespace {
+#ifdef JSD_NATIVE_D3D11
+constexpr auto nativePath=GraphicsPath::Direct3D11;
+#else
+constexpr auto nativePath=GraphicsPath::Direct3D12;
+#endif
 bool containsIgnoringCase(std::string_view text,std::string_view token) noexcept {
     const auto lower=[](char c) { return c>='A' && c<='Z'?char(c-'A'+'a'):c; };
     return std::search(text.begin(),text.end(),token.begin(),token.end(),
@@ -45,6 +54,7 @@ const char* graphicsPathName(GraphicsPath path) noexcept {
     case GraphicsPath::MesaSoftware: return "Mesa software";
     case GraphicsPath::OffscreenEgl: return "Surfaceless EGL";
     case GraphicsPath::Direct3D12: return "Native Direct3D 12";
+    case GraphicsPath::Direct3D11: return "Native Direct3D 11";
     }
     return "Unknown graphics path";
 }
@@ -78,16 +88,16 @@ bool GraphicsDriver::isSoftware() const noexcept {
 
 Platform::Platform(bool headless,int w,int h,bool fullscreen,const std::string& title,
                    const std::filesystem::path& direct3d12Driver,DesktopRendering)
-    : offscreen(headless),graphicsPath_(GraphicsPath::Direct3D12),width(w),height(h) {
+    : offscreen(headless),graphicsPath_(nativePath),width(w),height(h) {
     if (!direct3d12Driver.empty())
-        throw std::invalid_argument("Windows uses the native Direct3D 12 system runtime");
-    if (w<=0 || h<=0) throw std::invalid_argument("Invalid Direct3D 12 output size");
+        throw std::invalid_argument("Windows uses the native Direct3D system runtime");
+    if (w<=0 || h<=0) throw std::invalid_argument("Invalid Direct3D output size");
     try {
         SDL_SetMainReady();
         if (headless) {
             if (SDL_Init(vl::sdl::events)<0) throw std::runtime_error(SDL_GetError());
             sdlSubsystem_=vl::sdl::events;
-            d3d12_=std::make_unique<gfx::dx12::Device>(nullptr,w,h,true);
+            nativeDevice_=std::make_unique<NativeGraphicsDevice>(nullptr,w,h,true);
             return;
         }
         SDL_SetHintWithPriority("SDL_WINDOWS_DPI_AWARENESS","permonitorv2",vl::sdl::overrideHint);
@@ -102,7 +112,7 @@ Platform::Platform(bool headless,int w,int h,bool fullscreen,const std::string& 
         if (!hwnd) throw std::runtime_error(std::string("Could not identify the native Windows window: ")+SDL_GetError());
         SDL_SetWindowMinimumSize(window,960,540);
         dimensions();
-        d3d12_=std::make_unique<gfx::dx12::Device>(hwnd,width,height,false);
+        nativeDevice_=std::make_unique<NativeGraphicsDevice>(hwnd,width,height,false);
         SDL_ShowWindow(window);
     } catch (...) {
         closeWindow();
@@ -117,7 +127,7 @@ Platform::Platform(bool headless,int w,int h,bool fullscreen,const std::string& 
 
 Platform::~Platform() { closeWindow(); }
 void Platform::closeWindow() noexcept {
-    d3d12_.reset();
+    nativeDevice_.reset();
     if (window) {
         SDL_DestroyWindow(window);
         window=nullptr;
@@ -127,16 +137,17 @@ void Platform::closeWindow() noexcept {
         sdlSubsystem_=0;
     }
 }
-gfx::dx12::Device& Platform::direct3DDevice() const {
-    if (!d3d12_) throw std::runtime_error("No native Direct3D 12 device");
-    return *d3d12_;
+NativeGraphicsDevice& Platform::direct3DDevice() const {
+    if (!nativeDevice_) throw std::runtime_error("No native Direct3D device");
+    return *nativeDevice_;
 }
 GraphicsDriver Platform::graphicsDriver() const {
     const auto adapter=direct3DDevice().adapterInfo();
-    const unsigned level=adapter.d3d12FeatureLevel;
-    auto version=std::string("Direct3D 12 (feature level ")+std::to_string(level>>12u)+
+    const unsigned level=adapter.d3d11FeatureLevel?adapter.d3d11FeatureLevel:adapter.d3d12FeatureLevel;
+    auto version=std::string(graphicsPathName(graphicsPath_))+" (feature level "+std::to_string(level>>12u)+
         '_'+std::to_string(level>>8u&15u);
-    if (adapter.d3d12ShaderModel)
+    if (adapter.d3d11FeatureLevel) version+=", Shader Model 5.0";
+    else if (adapter.d3d12ShaderModel)
         version+=", Shader Model "+std::to_string(adapter.d3d12ShaderModel>>4u)+
             "."+std::to_string(adapter.d3d12ShaderModel&15u);
     version+=')';

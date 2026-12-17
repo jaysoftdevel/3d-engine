@@ -1,0 +1,6 @@
+#pragma once
+namespace rf::gfx::dx11 {
+inline constexpr char shaderSource[]=R"JSD_HLSL(
+@JSD_DX11_HLSL@
+)JSD_HLSL";
+}

@@ -354,6 +354,38 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
     if (s.tessellationBackend == TessellationBackend::Automatic)
         s.tessellationBackend =
             c.hardwareTessellation ? TessellationBackend::Hardware : TessellationBackend::Mesh;
+    if (c.nativeDirect3D11) {
+        const auto limit = [&](auto& value, auto fallback, const char* feature) {
+            if (value==fallback) return;
+            value=fallback;
+            note(std::string(feature)+" adjusted for the Direct3D 11 renderer");
+        };
+        if (s.antiAliasing!=AntiAliasing::Off) limit(s.antiAliasing,AntiAliasing::FXAA,"Anti-aliasing");
+        if (s.upscaler!=Upscaler::Off) limit(s.upscaler,Upscaler::Off,"Temporal and spatial reconstruction");
+        if (s.renderScale>1.f) limit(s.renderScale,1.f,"Render scale");
+        if (s.textureQuality==TextureQuality::Ultra) limit(s.textureQuality,TextureQuality::High,"Texture quality");
+        if (s.shadows>Quality::Medium) limit(s.shadows,Quality::Medium,"Sun shadow range and resolution");
+        if (s.bloom>Quality::Low) limit(s.bloom,Quality::Low,"Bloom quality");
+        if (s.globalIllumination!=GlobalIllumination::Off)
+            limit(s.globalIllumination,GlobalIllumination::Off,"Global illumination");
+        limit(s.reflections,Quality::Off,"Screen-space reflections");
+        limit(s.ambientOcclusion,Quality::Off,"Ambient occlusion");
+        limit(s.volumetricFog,Quality::Off,"Volumetric fog");
+        limit(s.depthOfField,Quality::Off,"Depth of field");
+        limit(s.motionBlur,Quality::Off,"Velocity-buffer motion blur");
+        limit(s.edgeFusion,Quality::Off,"Edge fusion");
+        limit(s.subsurfaceScattering,Quality::Off,"Subsurface blur");
+        limit(s.autoExposure,false,"Auto exposure");
+        limit(s.localExposure,0.f,"Local exposure");
+        limit(s.stochasticLighting,false,"Stochastic lighting");
+        limit(s.reservoirLighting,false,"Reservoir lighting");
+        limit(s.denoiser,Denoiser::Basic,"Lighting denoiser");
+        limit(s.visibilityBuffer,false,"Visibility buffer");
+        limit(s.pagedShadows,false,"Paged shadows");
+        limit(s.worldRayReflections,false,"World-ray reflections");
+        limit(s.worldRayShadows,false,"World-ray shadows");
+        limit(s.screenSpaceRefraction,false,"Screen-space refraction");
+    }
     return r;
 }
 namespace {

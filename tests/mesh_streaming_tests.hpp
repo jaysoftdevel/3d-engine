@@ -25,9 +25,12 @@ void meshStreamingBudgetTests(Renderer& renderer,Check check) {
     renderer.requestMesh(first,1.f);
     renderer.requestMesh(large,2.f);
     renderer.requestMesh(small,3.f);
+    renderer.submit({small,{},Material{{.8f,.17f,.09f,1.f}}});
     renderer.end();
     check(renderer.statistics().pendingStreamedMeshes==1 && renderer.statistics().meshUploadBytes<=budget,
           "mesh streaming fills spare budget behind a non-fitting request");
+    check(renderer.statistics().triangles==triangles,
+          "the staged mesh renders in the frame that uploads it");
 
     renderer.begin(camera);
     const bool ready=renderer.requestMesh(small,3.f);

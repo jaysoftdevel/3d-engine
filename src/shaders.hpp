@@ -296,6 +296,16 @@ inline constexpr char emissionFilter[] =
 ;
 #undef JSD_EMISSION_TEXT
 
+inline constexpr char isotropicEmission[] = R"GLSL(
+vec4 footprintSample(sampler2D image, vec2 uv, vec2 dx, vec2 dy, float footprint) {
+    if (footprint<=1.) return textureGrad(image,uv,dx,dy);
+    vec2 resolution=vec2(textureSize(image,0));
+    vec2 x=dx*resolution, y=dy*resolution;
+    float width=footprint*sqrt(max(dot(x,x),dot(y,y)));
+    return textureLod(image,uv,log2(max(.001,width)));
+}
+)GLSL";
+
 inline const std::string minimalFragment = std::string(R"GLSL(#version 460 core
 in vec3 N,P;in vec4 tint;in vec2 texcoord;flat in ivec2 panelDamage;
 uniform vec3 eye,sun,sunColor,skyColor,groundColor,emissive;uniform float sunIntensity,ambientIntensity,viewDistance,storm,fogDensity,roughness,metallic,textureScale,alphaCutoff,normalScale;
@@ -310,7 +320,7 @@ uniform int alphaMode;
 uniform float compactClearcoat;
 uniform int filterDistantEmission;
 layout(location=0)out vec4 color;
-)GLSL") + emissionFilter + grazingTransmission + lighting::reflectance + lighting::emitterShape + lighting::lightClusters + lighting::layerFog + R"GLSL(
+)GLSL") + emissionFilter + isotropicEmission + grazingTransmission + lighting::reflectance + lighting::emitterShape + lighting::lightClusters + lighting::layerFog + R"GLSL(
 vec3 safe(vec3 v,vec3 fallback){float d=dot(v,v);return d>1e-12?v*inversesqrt(d):fallback;}
 vec2 mapUV(){vec3 n=abs(N);return textureScale*(textureProjection==0?texcoord:n.y>=n.x&&n.y>=n.z?P.xz:n.x>=n.z?P.zy:P.xy);}
 vec3 shade(vec3 base,vec3 n,vec3 v,vec3 l,vec3 highlight,float pr,float pm,float wrap){
@@ -346,7 +356,7 @@ vec3 e=emissive*surfaceEmission();
 if(hasEmissive!=0){
  vec3 delta=P-eye;
  float footprint=filterDistantEmission!=0?distantEmissionScale(dot(delta,delta)):1.;
- e*=textureGrad(emissiveMap,uv,dFdx(uv)*footprint,dFdy(uv)*footprint).rgb;
+ e*=footprintSample(emissiveMap,uv,dFdx(uv),dFdy(uv),footprint).rgb;
 }
 lit+=e;
 if(compactClearcoat>0.){
@@ -387,7 +397,7 @@ layout(location=0)out vec4 color;layout(location=1)out float reveal;vec4 normal,
 #else
 layout(location=0)out vec4 color;layout(location=1)out vec4 normal;layout(location=2)out vec4 surface;layout(location=3)out vec4 motion;layout(location=4)out vec4 albedo;layout(location=5)out vec4 direct;layout(location=6)out vec4 reservoir;
 #endif
-)GLSL") + emissionFilter + grazingTransmission + lighting::refractedBackground + lighting::layerFog + R"GLSL(
+)GLSL") + emissionFilter + isotropicEmission + grazingTransmission + lighting::refractedBackground + lighting::layerFog + R"GLSL(
 vec3 safeNormal(vec3 a,vec3 fallback){float len=dot(a,a);return len>1e-12?a*inversesqrt(len):fallback;}
 vec3 brdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal){vec3 h=safeNormal(v+l,n);float nl=clamp(dot(n,l),0.,1.),nv=clamp(dot(n,v),.001,1.),nh=clamp(dot(n,h),0.,1.),vh=clamp(dot(v,h),0.,1.);float a=r*r,a2=a*a,d=nh*nh*(a2-1.)+1.,D=a2/max(3.14159265*d*d,1.e-10),k=(r+1.)*(r+1.)/8.;float G=nv/(nv*(1.-k)+k)*nl/max(nl*(1.-k)+k,.001);vec3 f0=mix(vec3(.04),base,metal),F=f0+(1.-f0)*pow(1.-vh,5.);return ((1.-F)*(1.-metal)*base/3.14159265+D*G*F/max(4.*nv*nl,.001))*nl;}
 vec3 environmentDirection(vec3 d){float c=cos(-environmentRotation),s=sin(-environmentRotation);return vec3(c*d.x+s*d.z,d.y,-s*d.x+c*d.z);}
@@ -460,18 +470,19 @@ void sampleRelief() {
 vec4 mappedFiltered(sampler2D map,float footprint){
  if(textureProjection==0){
   if(interiorDepth>0.||parallaxDepthMetres>0.||footprint>1.)
-   return textureGrad(map,roomUV,dFdx(texcoord)*(textureScale*footprint),dFdy(texcoord)*(textureScale*footprint));
+   return footprintSample(map,roomUV,dFdx(texcoord)*textureScale,dFdy(texcoord)*textureScale,footprint);
   return texture(map,texcoord*textureScale);
  }
  vec3 w=weights(normalize(N));
- vec3 p=P*textureScale,dx=dFdx(p)*footprint,dy=dFdy(p)*footprint;
+ vec3 p=P*textureScale,dx=dFdx(p),dy=dFdy(p);
  if(lowestTextures!=0||max(w.x,max(w.y,w.z))>.998){
-  if(w.y>=w.x&&w.y>=w.z)return textureGrad(map,p.xz,dx.xz,dy.xz);
-  if(w.x>=w.z)return textureGrad(map,p.zy,dx.zy,dy.zy);
-  return textureGrad(map,p.xy,dx.xy,dy.xy);
+  if(w.y>=w.x&&w.y>=w.z)return footprintSample(map,p.xz,dx.xz,dy.xz,footprint);
+  if(w.x>=w.z)return footprintSample(map,p.zy,dx.zy,dy.zy,footprint);
+  return footprintSample(map,p.xy,dx.xy,dy.xy,footprint);
  }
- return textureGrad(map,p.zy,dx.zy,dy.zy)*w.x+textureGrad(map,p.xz,dx.xz,dy.xz)*w.y+
-        textureGrad(map,p.xy,dx.xy,dy.xy)*w.z;
+ return footprintSample(map,p.zy,dx.zy,dy.zy,footprint)*w.x+
+        footprintSample(map,p.xz,dx.xz,dy.xz,footprint)*w.y+
+        footprintSample(map,p.xy,dx.xy,dy.xy,footprint)*w.z;
 }
 vec4 mapped(sampler2D map){return mappedFiltered(map,1.);}
 )GLSL" + virtualTextureCode + proceduralSurfaceCode + lighting::shadows + lighting::probes + lighting::ambient + lighting::surfaceFlags + lighting::reflectance + lighting::layers + lighting::emitterShape + lighting::lightClusters + lighting::direct + panelScratches + R"GLSL(

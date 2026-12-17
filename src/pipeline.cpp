@@ -40,6 +40,7 @@ void Renderer::Impl::pipeline() {
     allocate();
     streamVirtualTextures();
     streamResources();
+    ++streamingFrame;
     if (timeUploads) stats.resourceStreamingCpuMilliseconds=
         std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-uploadsStarted).count();
     finishProfile(ProfilePass::Upload,timeUploads);

@@ -165,9 +165,15 @@ void textureReadAheadTest(Renderer& renderer,Check check) {
     const auto mesh=renderer.stageMesh(makeBox());
     check(!renderer.meshResident(mesh),"A staged mesh can be inspected without scheduling an upload");
     renderer.begin(camera);
-    renderer.requestMesh(mesh,400.f);
-    renderer.end();
-    check(renderer.meshResident(mesh),"The mesh query reports completed uploads");
+    renderer.requestTexture(limited,128,6.f);
+    renderer.requestTexture(fine,1024,1000.f,TexturePriority::LookAhead);
+    renderer.preloadMeshes(std::span(&mesh,1u));
+    check(renderer.meshResident(mesh) && !renderer.textureMipReady(limited,128),
+          "immediate mesh warming leaves scene textures queued");
+    renderer.preloadSceneResources();
+    check(renderer.textureMipReady(limited,128) && !renderer.textureMipReady(fine,1024) &&
+          renderer.statistics().pendingVisibleTextures==0u && renderer.statistics().lookAheadMipUploadBytes==0u,
+          "a loading slice completes visible texture work before optional read-ahead");
     for (unsigned frame=0;frame<192u;++frame) {
         renderer.begin(camera);
         renderer.end();

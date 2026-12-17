@@ -11,10 +11,16 @@
 namespace rf {
 #ifdef _WIN32
 namespace gfx::dx12 { class Device; }
+namespace gfx::dx11 { class Device; }
+#ifdef JSD_NATIVE_D3D11
+using NativeGraphicsDevice=gfx::dx11::Device;
+#else
+using NativeGraphicsDevice=gfx::dx12::Device;
+#endif
 #endif
 inline constexpr int desktopOpenGLMajor=4,desktopOpenGLMinor=6;
 std::filesystem::path executableDirectory();
-enum class GraphicsPath { System, MesaDirect3D12, MesaSoftware, OffscreenEgl, Direct3D12 };
+enum class GraphicsPath { System, MesaDirect3D12, MesaSoftware, OffscreenEgl, Direct3D12, Direct3D11 };
 const char* graphicsPathName(GraphicsPath) noexcept;
 struct GraphicsDriver {
     std::string renderer;
@@ -38,13 +44,14 @@ struct GraphicsAdapter {
     unsigned d3d12ShaderModel{}; // Runtime value encoded as major/minor nibbles.
     unsigned d3d12ResourceBindingTier{};
     bool d3d12EnhancedBarriers{};
+    unsigned d3d11FeatureLevel{};
 };
 
 enum class DesktopRendering { Automatic, RequireHardware, PreferNative };
 
 class Platform {
 #ifdef _WIN32
-    std::unique_ptr<gfx::dx12::Device> d3d12_;
+    std::unique_ptr<NativeGraphicsDevice> nativeDevice_;
     bool vsync_=true;
     std::uint32_t sdlSubsystem_{};
 #else
@@ -79,7 +86,7 @@ class Platform {
     Platform &operator=(const Platform &) = delete;
     void *resolve(const char *name) const;
 #ifdef _WIN32
-    gfx::dx12::Device& direct3DDevice() const;
+    NativeGraphicsDevice& direct3DDevice() const;
 #endif
     GraphicsDriver graphicsDriver() const;
     // Enumerate adapters even when context creation failed. A context can identify the active adapter.

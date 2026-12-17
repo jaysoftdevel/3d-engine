@@ -622,6 +622,7 @@ struct Renderer::Impl {
     std::vector<unsigned> meshRequests, textureRequests;
     std::vector<std::pair<float,unsigned>> meshRequestPriorities;
     detail::TextureQueues textureRequestQueues;
+    unsigned streamingFrame{};
     detail::PreparedTextureCache<std::vector<unsigned char>> preparedTextures;
     std::size_t streamedMeshBytes=0;
     bool bc1=false, bc1Srgb=false;
@@ -657,7 +658,7 @@ struct Renderer::Impl {
     void beginVirtualFeedback();
     void endVirtualFeedback();
     void bindVirtualMaterial(unsigned,const Material&);
-    void streamResources(bool preloadMeshes=false);
+    void streamResources(bool preloadMeshes=false,bool preloadView=false);
     void refreshStreamTexture(GpuTexture&);
     void uploadMip(GpuTexture&,int level,std::span<const unsigned char> decoded={});
     void publishMip(GpuTexture&,int level);

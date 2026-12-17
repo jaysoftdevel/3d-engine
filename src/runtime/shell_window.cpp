@@ -1,7 +1,9 @@
 #include <iterator>
 #include <jsd/game_shell.hpp>
 #include <jsd/detail/shell_font.hpp>
-#ifdef _WIN32
+#ifdef JSD_NATIVE_D3D11
+#include "../dx11/overlay.hpp"
+#elif defined(_WIN32)
 #include "../dx12/overlay.hpp"
 #else
 #include <frontier/detail/gl.hpp>
@@ -13,6 +15,11 @@
 #include <string>
 
 namespace jsd::shell {
+#ifdef JSD_NATIVE_D3D11
+namespace win_gpu=rf::gfx::dx11;
+#elif defined(_WIN32)
+namespace win_gpu=rf::gfx::dx12;
+#endif
 
 const std::array<std::uint8_t, detail::atlasWidth * detail::atlasHeight>& detail::fontAtlas() {
     static const auto atlas=[] {
@@ -152,9 +159,9 @@ struct Window::Impl final : Canvas {
     rf::Platform& platform;
     std::string title, lastPhase;
 #ifdef _WIN32
-    std::unique_ptr<rf::gfx::dx12::Overlay> overlay;
-    std::unique_ptr<rf::gfx::dx12::OverlayBitmap> atlasBitmap,filmBitmap;
-    std::vector<rf::gfx::dx12::OverlayVertex> nativeVertices;
+    std::unique_ptr<win_gpu::Overlay> overlay;
+    std::unique_ptr<win_gpu::OverlayBitmap> atlasBitmap,filmBitmap;
+    std::vector<win_gpu::OverlayVertex> nativeVertices;
     int filmWidth{},filmHeight{};
 #else
     GL gl;
@@ -173,15 +180,15 @@ struct Window::Impl final : Canvas {
 #ifdef _WIN32
     void initialize() {
         auto& gpu=platform.direct3DDevice();
-        overlay=std::make_unique<rf::gfx::dx12::Overlay>(gpu);
-        atlasBitmap=std::make_unique<rf::gfx::dx12::OverlayBitmap>(gpu);
-        filmBitmap=std::make_unique<rf::gfx::dx12::OverlayBitmap>(gpu);
+        overlay=std::make_unique<win_gpu::Overlay>(gpu);
+        atlasBitmap=std::make_unique<win_gpu::OverlayBitmap>(gpu);
+        filmBitmap=std::make_unique<win_gpu::OverlayBitmap>(gpu);
         atlasBitmap->update(detail::atlasWidth,detail::atlasHeight,DXGI_FORMAT_R8_UNORM,detail::fontAtlas());
     }
 
     void uploadFilm(const StartupFrame& frame) {
         if (filmFrame==frame.index && filmWidth==frame.width && filmHeight==frame.height) return;
-        filmBitmap->update(frame.width,frame.height,rf::gfx::dx12::outputFormat,frame.rgba);
+        filmBitmap->update(frame.width,frame.height,win_gpu::outputFormat,frame.rgba);
         filmFrame=frame.index;
         filmWidth=frame.width;
         filmHeight=frame.height;

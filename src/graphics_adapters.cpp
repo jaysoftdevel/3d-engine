@@ -1,11 +1,13 @@
 #include "frontier/platform.hpp"
 
-#ifdef _WIN32
+#ifdef JSD_NATIVE_D3D11
+#include "dx11/device.hpp"
+#elif defined(_WIN32)
 #include "dx12/adapter_enumeration.hpp"
 #endif
 
 namespace rf {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(JSD_NATIVE_D3D11)
 namespace {
 std::string adapterName(const wchar_t* name) {
     const int size=WideCharToMultiByte(CP_UTF8,0,name,-1,nullptr,0,nullptr,nullptr);
@@ -24,6 +26,13 @@ std::uint64_t adapterId(const LUID& luid) {
 #endif
 
 std::vector<GraphicsAdapter> Platform::graphicsAdapters(const Platform* current) {
+#ifdef JSD_NATIVE_D3D11
+    try {
+        return gfx::dx11::adapters(current?&current->direct3DDevice().adapterInfo():nullptr);
+    } catch (const std::runtime_error&) {
+        return {};
+    }
+#else
     std::vector<GraphicsAdapter> result;
 #ifdef _WIN32
     namespace dx12=gfx::dx12;
@@ -57,5 +66,6 @@ std::vector<GraphicsAdapter> Platform::graphicsAdapters(const Platform* current)
     (void)current;
 #endif
     return result;
+#endif
 }
 }

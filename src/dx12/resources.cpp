@@ -10,12 +10,21 @@ namespace rf::gfx {
 
 using namespace dx12;
 
-void Renderer::Impl::streamResources(bool preloadMeshes) {
+void Renderer::preloadSceneResources() {
+    auto& i=*impl;
+    if (i.observer && i.observer->recordOnly) return;
+    i.streamResources(false,true);
+    i.gpu.submit(false);
+}
+
+void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     auto& a=assets(*this);
     if (observer && observer->recordOnly) {
         a.meshRequests.clear();
-        a.textureRequests.clear();
-        ++a.frame;
+        if (!preloadMeshes) {
+            a.textureRequests.clear();
+            ++a.frame;
+        }
         return;
     }
 
@@ -31,7 +40,8 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             found->second.requestedFrame=a.frame;
     const bool copyPressure=gpu.recentQueueWait();
     const float uploadInterval=copyPressure?1.f/60.f:environment.deltaSeconds;
-    const auto uploadBudget=preloadMeshes?meshLimit:detail::uploadBudgetForFrame(meshBudget,uploadInterval);
+    const auto uploadBudget=preloadMeshes?meshLimit:preloadView?meshBudget*3u:
+        detail::uploadBudgetForFrame(meshBudget,uploadInterval);
     std::size_t meshBytes=0;
     auto& disposableMeshes=a.disposableMeshes;
     disposableMeshes.clear();
@@ -60,7 +70,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         if (stats.meshUploadBytes>=uploadBudget) break;
         // The byte budget alone admits many small committed-resource allocations in a driving
         // frame. Keep making progress on eligible requests even if the driver or scan was slow.
-        if (!preloadMeshes && uploadedMeshes>=2u &&
+        if (!preloadMeshes && !preloadView && uploadedMeshes>=2u &&
             (uploadedMeshes>=meshAllocationsPerFrame || Clock::now()>=meshDeadline)) break;
         auto& source=a.meshes.at(id);
         const auto bytes=source.bytes();
@@ -94,10 +104,15 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         --stats.pendingStreamedMeshes;
     }
     stats.streamedMeshBytes=meshBytes;
-    a.meshRequests.clear();
+    if (preloadMeshes) {
+        std::erase_if(a.meshRequests,[&](unsigned id) { return meshes.contains(id); });
+    } else a.meshRequests.clear();
     if (profiling) stats.meshStreamingCpuMilliseconds+=
         std::chrono::duration<double,std::milli>(Clock::now()-meshStarted).count();
 
+    // Preserve the texture queue and frame stamp across an immediate mesh
+    // warm-up, including car parts requested during city submission.
+    if (preloadMeshes) return;
     a.preparedTextures.collect(a.frame);
     stats.texturePreparedRamBytes=a.preparedTextures.bytes();
     stats.texturePreparedPending=a.preparedTextures.pending();
@@ -119,7 +134,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             pending->requestedFrame=a.frame;
         // Turning the camera or renewing a sparse forecast need not discard rows
         // already submitted. Noncurrent partial textures never consume bandwidth.
-        if (a.frame-pending->requestedFrame>12u) cancelPending(pending);
+        if (a.frame-pending->requestedFrame>30u) cancelPending(pending);
     }
     const auto reduceTexture=[&](unsigned id,TextureMipSource& source,int top) {
         auto& current=textures.at(id);
@@ -140,7 +155,8 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             for (auto& pending:a.pendingTextures)
                 if (pending && pending->id==id) cancelPending(pending);
             reduceTexture(id,source,allowed);
-        } else if (!preloadMeshes && source.mipReveal.advance(environment.deltaSeconds)) {
+        } else if (source.mipReveal.advance(preloadView && source.demand.frame==a.frame &&
+            source.demand.priority==TexturePriority::Visible?.18f:environment.deltaSeconds)) {
             updateTextureViews(gpu,textures.at(id),source,source.mipReveal.minLod());
         }
         if (source.residentTop<base) {
@@ -157,7 +173,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         const auto found=a.textures.find(id);
         return found==a.textures.end()?nullptr:&found->second.demand;
     },resident);
-    const auto burstDeadline=!preloadMeshes && a.textureRequestQueues[0].size()>=detail::textureBurstBacklog?
+    const auto burstDeadline=!preloadView && a.textureRequestQueues[0].size()>=detail::textureBurstBacklog?
         Clock::now()+detail::textureBurstCpuTime:Clock::time_point{};
     bool burst=false;
     const auto missedDeadline=[&] { return burst && (Clock::now()>=burstDeadline || gpu.recentQueueWait()); };
@@ -174,8 +190,11 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         auto& pending=locatePending();
         const auto detailFor=[&](int level,std::size_t bytes) { return level<base?bytes:0u; };
         const auto publish=[&](ComPtr<ID3D12Resource> resource,int top,std::size_t added) {
-            auto reveal=source.mipReveal;
-            reveal.promote(source.residentTop-top);
+            auto reveal=detail::MipReveal{};
+            if (!preloadView) {
+                reveal=source.mipReveal;
+                reveal.promote(source.residentTop-top);
+            }
             publishTexture(gpu,textures.at(id),std::move(resource),source,top,reveal.minLod());
             source.mipReveal=reveal;
             source.residentTop=top;
@@ -187,7 +206,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             const auto& nextMip=source.levels[static_cast<std::size_t>(newTop)];
             auto uploadBytes=nextMip.data.size();
             auto added=detailFor(newTop,uploadBytes);
-            const unsigned allocationLimit=lane==0u?24u:8u;
+            const unsigned allocationLimit=preloadView?48u:lane==0u?24u:8u;
             if (!continuing && allocations[lane]>=allocationLimit) break;
             if (!continuing && uploadBytes<=budget) {
                 // Promote a complete group with one allocation, one tail copy and one publication.
@@ -253,9 +272,13 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             }
             auto& build=*pending;
             const auto copy=build.copy;
-            const auto rows=static_cast<UINT>(std::min<std::size_t>(copy.rows-build.copiedRows,budget/copy.rowBytes));
-            if (!rows) break;
             const auto* prepared=a.preparedTextures.get(id,newTop,a.frame);
+            const auto remainingRows=copy.rows-build.copiedRows;
+            auto rows=static_cast<UINT>(std::min<std::size_t>(remainingRows,budget/copy.rowBytes));
+            if (prepared && rows>1u && rows<remainingRows &&
+                copy.layout.Footprint.RowPitch%D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT!=0u)
+                rows-=rows%2u; // Keep the next slice aligned to the prepared upload buffer.
+            if (!rows) break;
             const bool prepacked=copyRows(gpu,nextMip,*build.resource.Get(),0,copy,build.copiedRows,rows,
                 blockCompressed(source),prepared);
             const auto bytes=std::size_t(rows)*copy.rowBytes;
@@ -294,7 +317,8 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             streamTexture(id,lane,budget);
         }
     };
-    detail::shareTextureBudget(a.textureRequestQueues,detail::uploadBudgetForFrame(textureBudget,uploadInterval),
+    if (preloadView) streamLane(0u,textureBudget*6u);
+    else detail::shareTextureBudget(a.textureRequestQueues,detail::uploadBudgetForFrame(textureBudget,uploadInterval),
         stats,streamLane);
     if (burstDeadline!=Clock::time_point{}) {
         burst=true;

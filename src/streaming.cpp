@@ -18,6 +18,7 @@ constexpr std::size_t mipBudget=512u*1024u;
 constexpr std::size_t idleTextureDetailLimit=96u*1024u*1024u;
 constexpr unsigned textureIdleFrames=160;
 constexpr unsigned textureMinLod=0x813A;
+constexpr std::size_t smallDecodeBytes=64u*1024u;
 
 bool cpuDecodableBc7(const PreparedMipChain& prepared) {
     for (const auto& mip:prepared)
@@ -63,18 +64,19 @@ MeshId Renderer::stageIndexedMesh(std::vector<Vertex> vertices,std::vector<unsig
 
 bool Renderer::requestMesh(MeshId id,float distanceMetres) {
     auto& i=*impl;
+    const bool resident=i.meshes.contains(id.value);
     if (auto it=i.stagedMeshes.find(id.value);it!=i.stagedMeshes.end()) {
         if (!std::isfinite(distanceMetres) || distanceMetres<0.f)
             throw std::invalid_argument("Invalid mesh streaming distance");
         auto& source=it->second;
-        if (!source.requested || source.requestedFrame!=i.frameIndex) {
+        if (!source.requested || source.requestedFrame!=i.streamingFrame) {
             source.requested=true;
-            source.requestedFrame=i.frameIndex;
+            source.requestedFrame=i.streamingFrame;
             source.distance=distanceMetres;
-            i.meshRequests.push_back(id.value);
+            if (!resident) i.meshRequests.push_back(id.value);
         } else source.distance=std::min(distanceMetres,source.distance);
     }
-    return i.meshes.contains(id.value);
+    return resident;
 }
 bool Renderer::meshResident(MeshId id) const {
     return impl->meshes.contains(id.value);
@@ -86,6 +88,13 @@ void Renderer::preloadMeshes(std::span<const MeshId> meshes) {
     bool ready=true;
     for (const auto mesh:meshes) ready=requestMesh(mesh,0.f) && ready;
     if (!ready) i.streamResources(true);
+}
+
+void Renderer::preloadSceneResources() {
+    auto& i=*impl;
+    if (i.observer && i.observer->recordOnly) return;
+    i.streamResources(false,true);
+    ++i.streamingFrame;
 }
 
 TextureId Renderer::stageTexture(int w,int h,std::span<const unsigned char> rgba,bool srgb,bool compress,int coarseEdge) {
@@ -184,8 +193,8 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres,T
         throw std::invalid_argument("Invalid texture streaming distance");
     auto& t=found->second;
     const int level=i.textureMip(t,std::max(edgePixels,32));
-    t.lastRequested=i.frameIndex;
-    if (t.demand.request(std::uint64_t(i.frameIndex)+1u,level,t.residentMip,distanceMetres,priority))
+    t.lastRequested=i.streamingFrame;
+    if (t.demand.request(std::uint64_t(i.streamingFrame)+1u,level,t.residentMip,distanceMetres,priority))
         i.textureRequests.push_back(id.value);
     if (t.softwareBc7) prepareTexture(id,edgePixels,distanceMetres,priority);
 }
@@ -199,7 +208,9 @@ void Renderer::prepareTexture(TextureId id,int edgePixels,float distanceMetres,T
     const int goal=std::max(texture.residentMip-2,i.textureMip(texture,std::max(edgePixels,32)));
     for (int level=texture.residentMip-1;level>=goal;--level) {
         const auto& mip=texture.mips[level];
-        i.preparedTextures.stage(id.value,level,std::uint64_t(i.frameIndex)+1u,uploadedMipBytes(texture,mip),
+        const auto bytes=uploadedMipBytes(texture,mip);
+        if (bytes<=smallDecodeBytes) continue;
+        i.preparedTextures.stage(id.value,level,std::uint64_t(i.streamingFrame)+1u,bytes,
             distanceMetres,priority==TexturePriority::Visible,[width=mip.width,height=mip.height,blocks=mip.softwareBlocks] {
                 return detail::decompressPreparedBc7(width,height,*blocks);
             });
@@ -314,9 +325,10 @@ void Renderer::Impl::refreshStreamTexture(GpuTexture& t) {
         gl.TexParameterf(GL_TEXTURE_2D,0x84FE,settings().anisotropy);
 }
 
-void Renderer::Impl::streamResources(bool preloadMeshes) {
+void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     if (!stagedMeshes.empty()) {
-        const auto uploadBudget=preloadMeshes?meshLimit:detail::uploadBudgetForFrame(meshBudget,environment.deltaSeconds);
+        const auto uploadBudget=preloadMeshes?meshLimit:preloadView?meshBudget*3u:
+            detail::uploadBudgetForFrame(meshBudget,environment.deltaSeconds);
         const auto retireMesh=[&](auto gpu,const StreamMesh& source) {
             destroy(gpu->second);
             meshes.erase(gpu);
@@ -343,7 +355,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
                 if (!foundInactive) {
                     for (const auto cached:residentStreamedMeshes) {
                         const auto& entry=stagedMeshes.at(cached);
-                        if (entry.requestedFrame!=frameIndex) {
+                        if (entry.requestedFrame!=streamingFrame) {
                             inactive.push_back(cached);
                             inactiveBytes+=entry.bytes();
                         }
@@ -351,7 +363,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
                     std::sort(inactive.begin(),inactive.end(),[&](unsigned a,unsigned b) {
                         const auto& x=stagedMeshes.at(a);
                         const auto& y=stagedMeshes.at(b);
-                        const auto ageX=frameIndex-x.requestedFrame, ageY=frameIndex-y.requestedFrame;
+                        const auto ageX=streamingFrame-x.requestedFrame, ageY=streamingFrame-y.requestedFrame;
                         if (ageX!=ageY) return ageX<ageY;
                         return x.distance==y.distance?a>b:x.distance<y.distance;
                     });
@@ -378,13 +390,17 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         }
         stats.streamedMeshBytes=streamedMeshBytes;
     }
-    if (!preloadMeshes) for (auto& [id,t]:textures) {
+    // Mesh-only warming can happen in the middle of scene submission.
+    if (preloadMeshes) return;
+    const auto requestFrame=std::uint64_t(streamingFrame)+1u;
+    for (auto& [id,t]:textures) {
         (void)id;
-        if (!t.mipReveal.advance(environment.deltaSeconds)) continue;
+        const bool loadingMip=preloadView && t.demand.frame==requestFrame &&
+            t.demand.priority==TexturePriority::Visible;
+        if (!t.mipReveal.advance(loadingMip?.18f:environment.deltaSeconds)) continue;
         gl.BindTexture(GL_TEXTURE_2D,t.object);
         gl.TexParameterf(GL_TEXTURE_2D,textureMinLod,t.mipReveal.minLod());
     }
-    const auto requestFrame=std::uint64_t(frameIndex)+1u;
     preparedTextures.collect(requestFrame);
     stats.texturePreparedRamBytes=preparedTextures.bytes();
     stats.texturePreparedPending=preparedTextures.pending();
@@ -394,7 +410,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
         return found==textures.end()?nullptr:&found->second.demand;
     },resident);
     using Clock=std::chrono::steady_clock;
-    const auto burstDeadline=!preloadMeshes && textureRequestQueues[0].size()>=detail::textureBurstBacklog?
+    const auto burstDeadline=!preloadView && textureRequestQueues[0].size()>=detail::textureBurstBacklog?
         Clock::now()+detail::textureBurstCpuTime:Clock::time_point{};
     bool burst=false;
     const auto missedDeadline=[&] { return burst && Clock::now()>=burstDeadline; };
@@ -408,18 +424,24 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
             for (int level=t.residentMip-1;level>=desired && !missedDeadline();--level) {
                 const auto remaining=finish-stats.mipUploadBytes;
                 const auto* prepared=t.softwareBc7?preparedTextures.get(entry.second,level,requestFrame):nullptr;
+                // Large facade levels wait for the worker while drawing the
+                // resident tail. Decode small levels within the frame budget.
+                if (t.softwareBc7 && !prepared && !preloadView &&
+                    uploadedMipBytes(t,t.mips[level])>smallDecodeBytes) break;
                 const auto pixels=prepared?std::span<const unsigned char>(*prepared):std::span<const unsigned char>{};
                 if (t.pendingMip<0 && uploadedMipBytes(t,t.mips[level])<=remaining) uploadMip(t,level,pixels);
                 else if (!uploadMipPart(t,level,remaining,pixels)) break;
             }
             if (t.residentMip<previousMip) {
-                t.mipReveal.promote(previousMip-t.residentMip);
+                if (preloadView) t.mipReveal={};
+                else t.mipReveal.promote(previousMip-t.residentMip);
                 gl.BindTexture(GL_TEXTURE_2D,t.object);
                 gl.TexParameterf(GL_TEXTURE_2D,textureMinLod,t.mipReveal.minLod());
             }
         }
     };
-    detail::shareTextureBudget(textureRequestQueues,detail::uploadBudgetForFrame(mipBudget,environment.deltaSeconds),
+    if (preloadView) streamLane(0u,mipBudget*12u);
+    else detail::shareTextureBudget(textureRequestQueues,detail::uploadBudgetForFrame(mipBudget,environment.deltaSeconds),
         stats,streamLane);
     if (burstDeadline!=Clock::time_point{}) {
         burst=true;
@@ -427,13 +449,13 @@ void Renderer::Impl::streamResources(bool preloadMeshes) {
     }
     detail::countPendingTextures(textureRequestQueues,requestFrame,stats,
         [&](unsigned id)->auto& { return textures.at(id).demand; },resident);
-    if (frameIndex%32u==0) {
+    if (streamingFrame%32u==0) {
         struct IdleTexture { GpuTexture* texture; std::size_t bytes; unsigned age; };
         std::vector<IdleTexture> idle;
         std::size_t idleBytes=0;
         for (auto& [id,t]:textures) {
             (void)id;
-            const auto age=frameIndex-t.lastRequested;
+            const auto age=streamingFrame-t.lastRequested;
             if (t.mips.empty() || age<=textureIdleFrames) continue;
             const int coarse=textureMip(t,t.coarseEdge);
             std::size_t detailBytes=0;

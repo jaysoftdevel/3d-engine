@@ -20,16 +20,19 @@ float3 triplanarWeights(float3 normal) {
 float4 sampleMapFiltered(Texture2D<float4> image, SceneVertex v, Instance d, float3 normal, float2 roomUv,
     float footprint) {
     float scale = d.mapping.x;
+    // Use isotropic mip filtering for tiny bright panes. A narrow anisotropic
+    // tap can retain a subpixel light when a facade is viewed at a steep angle.
+    uint flags = footprint > 1.0 ? d.modes.w & ~(7u << 5u) : d.modes.w;
     if (d.modes.y == 0)
-        return materialSample(image, roomUv, ddx(v.uv) * (scale * footprint), ddy(v.uv) * (scale * footprint), d.modes.w);
+        return materialSample(image, roomUv, ddx(v.uv) * (scale * footprint), ddy(v.uv) * (scale * footprint), flags);
     float3 weights = triplanarWeights(normal);
     float4 sum = 0;
     // Explicit gradients let short-circuiting the two small weights remain well-defined at an axis seam.
     float3 dx = ddx(v.world) * (scale * footprint), dy = ddy(v.world) * (scale * footprint);
     float3 p = v.world * scale;
-    if (weights.x > 0.0) sum += weights.x * materialSample(image, p.zy, dx.zy, dy.zy, d.modes.w);
-    if (weights.y > 0.0) sum += weights.y * materialSample(image, p.xz, dx.xz, dy.xz, d.modes.w);
-    if (weights.z > 0.0) sum += weights.z * materialSample(image, p.xy, dx.xy, dy.xy, d.modes.w);
+    if (weights.x > 0.0) sum += weights.x * materialSample(image, p.zy, dx.zy, dy.zy, flags);
+    if (weights.y > 0.0) sum += weights.y * materialSample(image, p.xz, dx.xz, dy.xz, flags);
+    if (weights.z > 0.0) sum += weights.z * materialSample(image, p.xy, dx.xy, dy.xy, flags);
     return sum;
 }
 
