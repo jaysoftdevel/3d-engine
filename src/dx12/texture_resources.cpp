@@ -35,7 +35,7 @@ static D3D12_RESOURCE_DESC textureDescription(const Mip& mip,DXGI_FORMAT format,
     description.SampleDesc.Count=1;
     return description;
 }
-ComPtr<ID3D12Resource> newTexture(Device& gpu,const TextureMipSource& source,int top) {
+ComPtr<ID3D12Resource> newTexture(Device& gpu,const TextureMipSource& source,int top,D3D12_RESOURCE_STATES state) {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type=D3D12_HEAP_TYPE_DEFAULT;
     heap.CreationNodeMask=heap.VisibleNodeMask=1;
@@ -43,7 +43,7 @@ ComPtr<ID3D12Resource> newTexture(Device& gpu,const TextureMipSource& source,int
         static_cast<UINT16>(source.levels.size()-static_cast<std::size_t>(top)));
     ComPtr<ID3D12Resource> resource;
     require(gpu.device()->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&description,
-        D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(resource.GetAddressOf())),"Allocate texture");
+        state,nullptr,IID_PPV_ARGS(resource.GetAddressOf())),"Allocate texture");
     return resource;
 }
 
@@ -434,10 +434,15 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres,T
     auto& source=it->second;
     const int cap=std::min(impl->caps.maxTextureSize,textureEdgeLimit(impl->report.effective.textureQuality));
     const int next=mipForEdge(source,std::min(cap,std::max(32,edgePixels)));
-    if (source.demand.request(a.frame,next,source.residentTop,distanceMetres,priority)) {
+    const bool promote=priority==TexturePriority::Visible &&
+        (source.demand.frame!=a.frame || source.demand.priority==TexturePriority::LookAhead ||
+         next<source.demand.level || distanceMetres<source.demand.distance);
+    if (source.demand.request(a.frame,next,source.residentTop,distanceMetres,priority))
         a.textureRequests.push_back(id.value);
-        if (priority==TexturePriority::Visible) prepareTexture(id,edgePixels,distanceMetres,priority);
-    }
+    // A speculative request may already own the queue slot. Promote its CPU
+    // job as soon as the material is visible without adding a duplicate copy.
+    if (promote && source.demand.waiting(source.residentTop))
+        prepareTexture(id,edgePixels,source.demand.distance,priority);
 }
 void Renderer::prepareTexture(TextureId id,int edgePixels,float distanceMetres,TexturePriority priority) {
     auto& a=assets(*impl);
@@ -471,6 +476,20 @@ bool Renderer::textureMipReady(TextureId id,int edgePixels) const {
     const int cap=std::min(i.caps.maxTextureSize,textureEdgeLimit(i.report.effective.textureQuality));
     const int top=mipForEdge(it->second,std::min(cap,std::max(32,edgePixels)));
     return it->second.residentTop<=top;
+}
+ResourceFootprint Renderer::textureFootprint(TextureId id) const {
+    const auto& i=*impl;
+    const auto found=i.textures.find(id.value);
+    if (found==i.textures.end()) return {};
+    const auto resident=found->second.bytes;
+    if (i.resourceState) {
+        const auto& staged=i.resourceState->textures;
+        if (const auto mip=staged.find(id.value);mip!=staged.end() && mip->second.staged) {
+            const int cap=std::min(i.caps.maxTextureSize,textureEdgeLimit(i.report.effective.textureQuality));
+            return {resident,tailBytes(mip->second,mipForEdge(mip->second,cap))};
+        }
+    }
+    return {resident,resident};
 }
 void Renderer::destroyTexture(TextureId id) {
     auto& a=assets(*impl);

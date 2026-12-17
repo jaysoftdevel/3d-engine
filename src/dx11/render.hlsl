@@ -5,10 +5,11 @@ cbuffer Frame : register(b0) {
     float4 depthRange;
     float4 irradianceOrigin, irradianceInvSpacing;
     uint4 irradianceCells;
+    float4 horizonLight,horizonDirection;
 };
 cbuffer Instance : register(b1) {
     float4x4 model, normalModel;
-    float4 albedo, emission, finish, features, options, car, movement, optics;
+    float4 albedo, emission, finish, features, options, car, movement, optics, weather;
 };
 cbuffer Resolve : register(b2) {
     float4 sourceSize, tone, style, speedOptions, protectedSubject;
@@ -148,7 +149,8 @@ float3 skyRadiance(float3 direction) {
     float horizon=saturate(direction.y*.75+.38);
     float3 upper=sky.rgb*lerp(.64,1.25,horizon);
     float3 horizonTint=lerp(ground.rgb,sky.rgb,smoothstep(-.30,.26,direction.y));
-    return lerp(horizonTint,upper,smoothstep(-.18,.52,direction.y));
+    return lerp(horizonTint,upper,smoothstep(-.18,.52,direction.y)) +
+        horizonRadiance(direction,horizonDirection.xyz,horizonLight.rgb);
 }
 float3 lightResponse(float3 base,float3 normal,float3 coatNormal,float3 towardEye,float3 towardLight,
                      float rough,float metal,float coat,float coatRough) {
@@ -195,14 +197,28 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     float distance=length(fromEye);
     float3 view=safeNormalize(-fromEye,normal);
     float3 nx=ddx(normal),ny=ddy(normal);
-    float variance=min(.16,.20*(dot(nx,nx)+dot(ny,ny)));
+    float roughSpan=abs(ddx(orm.g))+abs(ddy(orm.g));
+    float variance=min(.16,.20*(dot(nx,nx)+dot(ny,ny))+.30*roughSpan*roughSpan*finish.x*finish.x);
+    float dryRough=finish.x*orm.g;
     float drainage=lerp(.74,1.0,smoothstep(.45,.96,abs(geometric.y)));
+    if (weather.x>.5 && features.x<.5) {
+        orm.a = pavementRetention(orm.a, input.color.a);
+        dryRough = clamp(dryRough * (1.0 - 0.115 * smoothstep(0.71,0.95,input.color.a) *
+            (1.0-smoothstep(0.975,1.0,input.color.a))), 0.06, 1.0);
+        base.a = 1.0;
+    }
     float wet=saturate(finish.z*lerp(1.0,orm.a*drainage,optics.z));
-    float coat=max(optics.x,wet*.68);
-    float coatRough=sqrt(saturate(optics.y*optics.y+variance*.32));
-    float3 coatNormal=safeNormalize(lerp(normal,geometric,max(optics.x*.60,wet*.66)),normal);
-    float rough=sqrt(saturate(pow(clamp(finish.x*orm.g*(1.0-.47*wet),.095,1.0),2.0)+variance));
-    color*=1.0-wet*.20;
+    WaterFilm film={0.0,wet*.20,max(optics.x,wet*.68),optics.y};
+    bool pavedFilm=weather.x>.5 && finish.z>.001;
+    if (pavedFilm) film=layeredWater(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y);
+    float coat=film.coat;
+    float coatRough=sqrt(saturate(film.roughness*film.roughness+variance*(.32-.22*film.pooling)));
+    float leveling=pavedFilm?max(wet*.46,film.pooling*.91):max(optics.x*.60,wet*.66);
+    float3 coatNormal=safeNormalize(lerp(normal,geometric,leveling),normal);
+    if (pavedFilm) coatNormal=safeNormalize(coatNormal-rainFilmSlope(input.world,eye.w,
+        max(length(ddx(input.world)),length(ddy(input.world)))*viewport.w,film.pooling*horizonLight.w),coatNormal);
+    float rough=sqrt(saturate(pow(clamp(dryRough*(1.0-.47*wet),.095,1.0),2.0)+variance));
+    color*=1.0-film.darkening;
     [loop] for (uint j=0;j<(uint)car.x;++j) {
         DamageMark mark=damageMarks[j];
         float3 relative=input.local-mark.centerRadius.xyz;
@@ -213,7 +229,8 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
         coat*=1.0-.82*abrasion;
     }
     float metal=saturate(finish.y*orm.b);
-    float3 ambient=lerp(ground.rgb,sky.rgb,normal.y*.5+.5)*sky.a;
+    float skySide=dot(normal.xz,sun.xz)*saturate(sun.w);
+    float3 ambient=lerp(ground.rgb,sky.rgb,saturate(normal.y*.5+.5+.135*skySide))*sky.a;
     if (irradianceOrigin.w>0.0) {
         float3 cell=(input.world+normal*2.0-irradianceOrigin.xyz)*irradianceInvSpacing.xyz;
         ambient+=sampleIrradianceAtlas(irradianceGrid,linearClamp,cell,irradianceCells.xyz)*
@@ -304,11 +321,17 @@ float4 resolvePs(Screen input) : SV_Target {
             radiance(uv-radial*shift*3.0))*.2;
     }
     if (tone.w>0.0) {
-        float3 bloom=0.0;
+        float3 bloom=bloomHighlight(center,tone.x,tone.z)*.30;
         const float2 axes[4]={float2(1,1),float2(-1,1),float2(1,-1),float2(-1,-1)};
         [unroll] for (uint i=0;i<4;++i)
-            bloom+=max(0.0,radiance(uv+axes[i]*sourceSize.xy*4.0)-tone.z);
-        center+=bloom*(tone.w*.25);
+            bloom+=bloomHighlight(radiance(uv+axes[i]*sourceSize.xy*3.25),tone.x,tone.z)*.175;
+        if (speedOptions.w>=3.0) {
+            float2 wing=float2(8.0,1.3)*sourceSize.xy;
+            float3 glare=bloomHighlight(radiance(uv+wing),tone.x,tone.z)+
+                bloomHighlight(radiance(uv-wing),tone.x,tone.z);
+            bloom=bloom*.91+glare*.045;
+        }
+        center+=bloom*tone.w;
     }
     float3 result=toneMap(center);
     if (style.z>.5) {

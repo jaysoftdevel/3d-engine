@@ -76,7 +76,7 @@ cbuffer Frame : register(b0) {
     float4 temporalOptions;    // current jitter UV, history weight, camera near plane
     uint4 temporalResources;
     uint4 froxelGrid;           // XY columns, depth slices, integration SRV
-    float4 froxelOptions;       // range, logarithmic near scale, region count, unused
+    float4 froxelOptions;       // range, logarithmic near scale, region count, urban scattering strength
     uint4 reflectionOptions;   // ray quality, trace width, trace height, previous trace SRV
     float4 reflectionReprojection; // previous jitter UV
     float4 postLens;           // focus depth, circle scale, maximum blur radius, near / far
@@ -84,7 +84,7 @@ cbuffer Frame : register(b0) {
     float4 postMotion;        // shutter fraction, radius in 1080p pixels, tap limit, reserved
     column_major float4x4 sunFarViewProjection;
     float4 sunFarShadow;
-    uint4 shadowResources;     // far sun depth SRV
+    uint4 shadowResources;     // far sun depth SRV, near penumbra quality
     uint4 localReflectionResources; // atlas SRV and grid dimensions
     float4 localReflectionGrid;    // world XZ origin, spacing and minimum probe height
     float4 localReflectionHeight;  // encoded height range
@@ -97,6 +97,8 @@ cbuffer Frame : register(b0) {
     uint4 exposureResources, occlusionResources;
     float4 occlusionReprojection;
     uint4 reflectionDepthHierarchy;
+    float4 horizonLight, horizonDirection;
+    float4 cloudLayer;
 };
 cbuffer DrawIndex : register(b1) { uint firstInstance; }; // Bloom blur uses this DWORD for its prefilter SRV.
 

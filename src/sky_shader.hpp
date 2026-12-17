@@ -1,7 +1,10 @@
 #pragma once
+#include "surface_weather_shader.hpp"
+#include <string>
 namespace rf::gfx::shader {
-inline constexpr char skyDome[]=R"GLSL(
+inline const std::string skyDome=std::string(surfaceWeather)+R"GLSL(
 uniform vec3 skyColor,sun,sunColor;
+uniform vec3 horizonGlowDirection,horizonGlowColor;
 uniform float turbidity,coverage,environmentRotation,skyImageWeight,solarIntensity,solarAngularRadius;
 uniform sampler2D skyEquirect;
 uniform int atmosphereEnabled,explicitSunDisc;
@@ -49,6 +52,7 @@ vec3 skyDomeColor(vec3 direction,vec3 flatSky){
   color=mix(color,image,skyImageWeight);
  }
  if(explicitSunDisc!=0)color+=solarDiscColor(direction);
+ color+=horizonRadiance(direction,horizonGlowDirection,horizonGlowColor);
  return color;
 }
 )GLSL";

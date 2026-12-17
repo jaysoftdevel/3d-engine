@@ -161,6 +161,12 @@ bool Renderer::meshResident(MeshId id) const {
     const auto found=impl->meshes.find(id.value);
     return found!=impl->meshes.end() && bool(found->second.vertices);
 }
+ResourceFootprint Renderer::meshFootprint(MeshId id) const {
+    const auto found=impl->meshes.find(id.value);
+    if (found==impl->meshes.end()) return {};
+    const auto& mesh=found->second;
+    return {mesh.vertices?mesh.bytes:0u,mesh.bytes};
+}
 void Renderer::preloadMeshes(std::span<const MeshId> meshes) {
     if (impl->observer && impl->observer->recordOnly) return;
     for (const auto id:meshes) {
@@ -354,6 +360,14 @@ bool Renderer::textureMipReady(TextureId id,int edge) const {
     const auto& map=found->second;
     return map.resident<=textureTarget(impl->report.effective,map,edge);
 }
+ResourceFootprint Renderer::textureFootprint(TextureId id) const {
+    const auto found=impl->textures.find(id.value);
+    if (found==impl->textures.end()) return {};
+    const auto& map=found->second;
+    if (map.mips.empty()) return {map.bytes,map.bytes};
+    const auto top=textureTarget(impl->report.effective,map,textureEdgeLimit(impl->report.effective.textureQuality));
+    return {map.bytes,textureBytes(map,top)};
+}
 void Renderer::destroyTexture(TextureId id) {
     const auto it=impl->textures.find(id.value);
     if (it==impl->textures.end()) return;
@@ -413,7 +427,11 @@ void Renderer::Impl::stream(bool preload) {
     for (const auto id:textureRequests) {
         auto& map=textures.at(id);
         const auto remaining=mipBudget-std::min(mipBudget,mipUploads);
-        const auto slot=map.visible?remaining:std::min(remaining,mipBudget/4u-prefetchUploads);
+        // Let predictions take idle bandwidth after visible requests have
+        // been serviced. Never steal the reserve from a waiting visible map.
+        const auto forecastBudget=stats.pendingVisibleTextures?mipBudget/4u:mipBudget;
+        const auto spare=forecastBudget-std::min(forecastBudget,prefetchUploads);
+        const auto slot=map.visible?remaining:std::min(remaining,spare);
         const auto preferred=preload?map.wanted:std::max(map.resident-2,map.wanted);
         int goal=preferred;
         while (goal<map.resident && textureBytes(map,goal)>slot) ++goal;

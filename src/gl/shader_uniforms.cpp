@@ -91,6 +91,8 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
         0.f:environment.fogDensity);
     integer(p, "shadowQuality", int(settings().shadows));
     scalar(p, "windTime", environment.atmosphere.time);
+    scalar(p, "rainIntensity", std::clamp(environment.rainIntensity,0.f,1.f));
+    scalar(p, "rainFilmTime", environment.atmosphere.time);
     vector(p, "windVector", environment.atmosphere.wind);
     scalar(p, "waveStep", environment.deltaSeconds);
     integer(p, "giMode", int(settings().globalIllumination));
@@ -211,6 +213,7 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
     scalar(p,"detailCellsPerMetre",lowest?0.f:m.detail.cellsPerMetre);
     vector(p,"detailStrength",{m.detail.color,m.detail.relief,m.detail.roughness});
     scalar(p,"wetnessVariation",m.wetnessVariation);
+    integer(p,"surfaceWaterFilm",m.surfaceWaterFilm);
     scalar(p,"indirectSpecular",m.indirectSpecular);
     integer(p,"probeReflectionsOnly",m.probeReflectionsOnly);
     scalar(p,"interiorDepth",settings().textureQuality==TextureQuality::Lowest?0.f:m.interiorDepthMetres);

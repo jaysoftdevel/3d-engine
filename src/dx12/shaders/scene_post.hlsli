@@ -116,7 +116,10 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
     }
     float3 shutterColor = lerp(sum / total, revealed / max(0.001, revealedWeight),
         min(0.16, 0.42 * revealedWeight / shutterWeight));
-    return float4(lerp(center.rgb, shutterColor, smoothstep(0.75, 2.8, span)), center.a);
+    float peak = max(center.r, max(center.g, center.b));
+    float streak = max(shutterColor.r, max(shutterColor.g, shutterColor.b));
+    float core = smoothstep(0.8, 2.4, peak) * smoothstep(0.16, 0.67, (peak - streak) / max(0.08, peak));
+    return float4(lerp(center.rgb, shutterColor, smoothstep(0.75, 2.8, span) * (1.0 - 0.56 * core)), center.a);
 }
 
 float lensViewDepth(Texture2D<float> depth, int2 size, float2 uv) {
@@ -125,41 +128,57 @@ float lensViewDepth(Texture2D<float> depth, int2 size, float2 uv) {
     return postLensRange.x / max(0.000001, lerp(postLens.w, 1.0, deviceDepth));
 }
 
+float lensCircle(float distance, float scale) {
+    return clamp((1.0 - postLens.x / max(distance, postLensRange.x)) * scale, -postLens.z, postLens.z);
+}
+
 float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
     [branch] if (postLens.z <= 0.0 || sceneFeatures.x == noImage) return sharp;
     Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
     uint width, height;
     depth.GetDimensions(width, height);
     int2 size = int2(width, height);
+    int2 colorSize = int2(sourceSize.xy);
     float distance = lensViewDepth(depth, size, uv);
     float scale = postLens.y * (postLensRange.z > 0.0 ? displaySize.y : 1.0);
-    float signedCircle = clamp((1.0 - postLens.x / max(distance, postLensRange.x)) * scale, -postLens.z, postLens.z);
-    float radius = abs(signedCircle);
-    [branch] if (radius < 0.52) return sharp;
+    float circle = lensCircle(distance, scale);
+    float radius = abs(circle);
+    [branch] if (radius < 0.58) return sharp;
     uint count = uint(postLensRange.y);
+    float refinement = smoothstep(1.2, 3.1, radius);
     float3 sum = sharp;
     float weight = 1.0;
-    float edge = max(0.04, distance * 0.021);
+    float edge = max(0.042, distance * 0.018);
     float2 direction = float2(0.91, 0.414608);
     [loop] for (uint tap = 0; tap < count; ++tap) {
-        float ring = sqrt((float(tap) + 0.5) / float(count));
+        bool inner = tap < 8u;
+        if (!inner && refinement <= 0.0) break;
+        // The small kernel retains its sample pattern when the second tier fades in.
+        float ring = inner ? sqrt((float(tap) + 0.5) * 0.125) :
+            sqrt((float(tap - 8u) + 0.5) / float(max(1u, count - 8u)));
         float2 sampleUv = saturate(uv + direction * radius * ring * displaySize.zw);
         direction = float2(-0.73737 * direction.x - 0.67549 * direction.y,
                             0.67549 * direction.x - 0.73737 * direction.y);
-        float tapDepth = lensViewDepth(depth, size, sampleUv), delta = tapDepth - distance;
-        float tapCircle = clamp((1.0 - postLens.x / max(tapDepth, postLensRange.x)) * scale, -postLens.z, postLens.z);
-        float overlap = smoothstep(radius * ring * 0.42, max(0.54, radius * ring * 0.87), abs(tapCircle));
-        float compatible = smoothstep(-edge * 1.35, -edge * 0.24, delta) *
-            (1.0 - 0.68 * smoothstep(edge, edge * 4.0, delta));
-        float sampleWeight = overlap * compatible * float(tapCircle * signedCircle > 0.0) * (1.0 - 0.34 * ring);
+        float tapDepth = lensViewDepth(depth, size, sampleUv);
+        float delta = tapDepth - distance;
+        float tapCircle = lensCircle(tapDepth, scale);
+        float sharedFocus = circle > 0.0 ? tapCircle : -tapCircle;
+        float overlap = smoothstep(radius * ring * 0.38, max(0.58, radius * ring * 0.86), sharedFocus);
+        // Reject foreground silhouettes from the background gather and avoid
+        // carrying distant highlights into the sharply focused car and road.
+        float nearGate = smoothstep(-edge * 1.6, -edge * 0.29, delta);
+        float farGate = 1.0 - 0.82 * smoothstep(edge * 1.20, edge * 6.0, delta);
+        float sampleWeight = overlap * nearGate * farGate * (1.0 - 0.28 * ring) *
+            (inner ? 1.0 : refinement);
         if (sampleWeight < 0.003) continue;
-        int2 pixel = clamp(int2(sampleUv * sourceSize.xy), 0, int2(sourceSize.xy) - 1);
-        float3 rgb = lerp(image.Load(int3(pixel, 0)).rgb, image.SampleLevel(clampSampler, sampleUv, 0).rgb,
-            (1.0 - smoothstep(edge * 0.35, edge * 1.9, abs(delta))) * overlap);
+        int2 pixel = clamp(int2(sampleUv * colorSize), 0, colorSize - 1);
+        float3 rgb = image.Load(int3(pixel, 0)).rgb;
+        if (abs(delta) < edge * 0.61 && sharedFocus > 0.82)
+            rgb = lerp(rgb, image.SampleLevel(clampSampler, sampleUv, 0).rgb, overlap * 0.55);
         sum += rgb * sampleWeight;
         weight += sampleWeight;
     }
-    return lerp(sharp, sum / weight, smoothstep(0.52, 1.14, radius));
+    return lerp(sharp, sum / weight, smoothstep(0.58, 1.40, radius));
 }
 
 #define JSD_BLOOM_RGB float3
@@ -169,6 +188,7 @@ float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
 #define JSD_BLOOM_SAMPLE(uv) image.SampleLevel(clampSampler, uv, 0).rgb
 #define JSD_BLOOM_TEXT(...) __VA_ARGS__
 #define JSD_BLOOM_SCATTER_TEXT(...) __VA_ARGS__
+#include "bloom_threshold.inc"
 #include "bloom_optics.inc"
 #undef JSD_BLOOM_SCATTER_TEXT
 #undef JSD_BLOOM_TEXT

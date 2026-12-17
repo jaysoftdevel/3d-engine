@@ -82,6 +82,20 @@ bool Renderer::meshResident(MeshId id) const {
     return impl->meshes.contains(id.value);
 }
 
+ResourceFootprint Renderer::meshFootprint(MeshId id) const {
+    const auto& i=*impl;
+    if (const auto found=i.meshes.find(id.value);found!=i.meshes.end()) {
+        const auto payload=[](const GpuMesh& mesh) {
+            return std::size_t(mesh.uniqueVertices)*sizeof(Vertex)+(mesh.ibo?std::size_t(mesh.count)*sizeof(unsigned):0u);
+        };
+        std::size_t bytes=payload(found->second);
+        for (const auto& lod:found->second.lods) bytes+=payload(lod);
+        return {bytes,bytes};
+    }
+    const auto source=i.stagedMeshes.find(id.value);
+    return source==i.stagedMeshes.end()?ResourceFootprint{}:ResourceFootprint{0u,source->second.bytes()};
+}
+
 void Renderer::preloadMeshes(std::span<const MeshId> meshes) {
     auto& i=*impl;
     if (i.observer && i.observer->recordOnly) return;
@@ -221,6 +235,29 @@ bool Renderer::textureMipReady(TextureId id,int edgePixels) const {
     const auto found=i.textures.find(id.value);
     return found==i.textures.end() || found->second.mips.empty() ||
         found->second.residentMip<=i.textureMip(found->second,std::max(edgePixels,32));
+}
+
+ResourceFootprint Renderer::textureFootprint(TextureId id) const {
+    const auto& i=*impl;
+    const auto found=i.textures.find(id.value);
+    if (found==i.textures.end()) return {};
+    const auto& t=found->second;
+    if (t.mips.empty()) {
+        std::size_t bytes=0;
+        if (t.object) {
+            for (int w=t.uploadedWidth,h=t.uploadedHeight;w>0 && h>0;) {
+                bytes+=std::size_t(w)*h*4u;
+                if (t.screenImage || (w==1 && h==1)) break;
+                w=std::max(1,w/2); h=std::max(1,h/2);
+            }
+        }
+        return {bytes,bytes};
+    }
+    std::size_t target=0;
+    const auto top=i.textureMip(t,textureEdgeLimit(i.settings().textureQuality));
+    for (std::size_t level=static_cast<std::size_t>(top);level<t.mips.size();++level)
+        target+=uploadedMipBytes(t,t.mips[level]);
+    return {t.residentBytes,target};
 }
 
 void Renderer::Impl::uploadMip(GpuTexture& t,int level,std::span<const unsigned char> decoded) {

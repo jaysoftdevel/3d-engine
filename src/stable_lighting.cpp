@@ -61,7 +61,10 @@ void main(){
    float divergence=length(previousColor-old)/max(.035,length(old));
    float agreement=1.-smoothstep(.15,.55,divergence);
    float velocity=length(mv.xy*vec2(textureSize(current,0)));
-   float weight=historyWeight*agreement/(1.+.13*velocity)*(1.-.77*reactive);
+   // Fast-moving shop lights may still be inside a high-contrast neighborhood.
+   float change=length(previousColor-temporalEncode(filtered))/max(.055,length(previousColor));
+   float trailing=smoothstep(.22,.85,change)*smoothstep(.75,5.5,velocity);
+   float weight=historyWeight*agreement*(1.-.76*trailing)/(1.+.13*velocity)*(1.-.77*reactive);
    filtered=temporalDecode(mix(temporalEncode(filtered),old,weight));
   }
  }

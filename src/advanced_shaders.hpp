@@ -126,7 +126,11 @@ void main() {
     }
     vec3 shutterColor=mix(result/weightSum,revealed/max(.001,revealedWeight),
         min(.16,.42*revealedWeight/shutterWeight));
-    color.rgb=mix(color.rgb,shutterColor,smoothstep(.75,2.8,span));
+    // Keep an emissive core on small moving lamps and reflective signs.
+    float peak=max(color.r,max(color.g,color.b));
+    float streak=max(shutterColor.r,max(shutterColor.g,shutterColor.b));
+    float core=smoothstep(.8,2.4,peak)*smoothstep(.16,.67,(peak-streak)/max(.08,peak));
+    color.rgb=mix(color.rgb,shutterColor,smoothstep(.75,2.8,span)*(1.-.56*core));
 })GLSL";
 inline const std::string taa = std::string(R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;
@@ -193,10 +197,17 @@ void main(){
   low=min(low,tap);high=max(high,tap);mean+=tap/9.;square+=tap*tap/9.;
  }
  vec3 spread=sqrt(max(vec3(0),square-mean*mean))*1.65+vec3(.006,.004,.004);
- vec3 bounded=temporalClip(temporalEncode(oldColor/coverage),max(low,mean-spread),min(high,mean+spread));
+ vec3 previous=temporalEncode(oldColor/coverage);
+ vec3 bounded=temporalClip(previous,min(center,max(low,mean-spread)),max(center,min(high,mean+spread)));
+ // A clipped bright trail must not be re-used at the trailing edge of a pan.
+ // Preserve converged street markings when the reprojected colour agrees.
+ float correction=abs(previous.x-bounded.x)/max(.045,max(center.x,bounded.x));
+ float agreement=1.-smoothstep(.14,.62,correction);
+ float movingEdge=smoothstep(.72,5.,motionPixels)*smoothstep(.09,.31,high.x-low.x);
+ agreement*=1.-.50*movingEdge*smoothstep(.08,.38,abs(previous.x-center.x));
  // Color is bilinearly reconstructed. Any reactive tap invalidates the combined history sample.
  float reactive=step(.001,texture(surfaceMap,uv).a);
- float blend=weight*sqrt(coverage)*(1.-reactive)/(1.+motionPixels*.065);
+ float blend=weight*sqrt(coverage)*(1.-reactive)*agreement/(1.+motionPixels*.051);
  color.rgb=temporalDecode(mix(center,bounded,blend));
 })GLSL";
 inline const char *upscale = R"GLSL(#version 460 core
@@ -278,6 +289,7 @@ void main(){
 #define JSD_BLOOM_TEXT(...) JSD_BLOOM_STRING(__VA_ARGS__)
 #define JSD_BLOOM_SCATTER_TEXT(...) JSD_BLOOM_STRING(__VA_ARGS__)
 inline constexpr char bloomOptics[] =
+#include "dx12/shaders/bloom_threshold.inc"
 #include "dx12/shaders/bloom_optics.inc"
 ;
 #undef JSD_BLOOM_SCATTER_TEXT

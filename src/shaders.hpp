@@ -636,6 +636,11 @@ variance*=min(1.,normalScale*normalScale);
 float r=clamp(sqrt(pow(roughness*orm.g,2.)+variance*.52),.06,1.),metal=clamp(metallic*orm.b,0.,1.);
 if(surfaceKind!=0)proceduralSurface(base,n,r,metal);
 applyMicroDetail(base,n,r);
+if(surfaceWaterFilm!=0 && alphaMode==0){
+ orm.a=pavementRetention(orm.a,tint.a);
+ r=clamp(r*(1.-.115*smoothstep(.71,.95,tint.a)*(1.-smoothstep(.975,1.,tint.a))),.06,1.);
+ baseColor.a=1.;
+}
 materialLayers(base,r,metal,n,orm.a,variance);
 coatAmount*=1.-.91*panelWear(panelDamage,L,base,r,metal,baseColor.a);
 float tread=treadDecal(geometricNormal);

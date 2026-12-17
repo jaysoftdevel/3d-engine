@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.123";
+inline constexpr const char *Version = "0.5.129";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -86,6 +86,7 @@ struct Material {
     MaterialDetail detail{};
     // Weight of the optional water-retention mask in the alpha channel of the ORM map.
     float wetnessVariation = 0;
+    bool surfaceWaterFilm = false;
     // Moving props can keep sun and contact shadows without invalidating cached spot shadows.
     bool castLocalShadow = true;
     // Blended glass can grow more reflective and opaque at grazing angles.
@@ -295,6 +296,11 @@ struct Environment {
     MoonDisc moon;
     bool explicitSunDisc=false;
     IrradianceVolume diffuseIrradiance;
+    // Broad directional illumination scattered by the lower atmosphere.
+    V3 horizonGlowDirection{0,0,1};
+    Color horizonGlow{0,0,0,1};
+    float rainIntensity{};
+    float exposureKey=.17f;
 };
 // A static, yaw-oriented proxy for off-screen reflection rays. Colors are linear.
 struct ReflectionBox {
@@ -410,7 +416,7 @@ struct ProceduralScatter {
     std::array<AABB,2> exclusions{};
 };
 
-enum class ParticleStyle { Dust, Steam, Spark, Sand, Light, Chip, WaterDrop, WaterMist, Smoke };
+enum class ParticleStyle { Dust, Steam, Spark, Sand, Light, Chip, WaterDrop, WaterMist, Smoke, Rain };
 // Ballistic motion from the submitted position and velocity, evaluated on the GPU.
 struct ParticleFlight {
     V3 wind{}, surfaceNormal{};
@@ -422,6 +428,10 @@ struct ParticleSprite {
     float size = .1f, rotation = 0, stretch = 0, softness = .3f, age = 0;
     ParticleStyle style = ParticleStyle::Dust;
     std::optional<ParticleFlight> flight;
+};
+struct ResourceFootprint {
+    // Payload sizes. Driver residency, padding and heap overhead are reported separately.
+    std::size_t readyBytes{}, targetBytes{};
 };
 struct Statistics {
     // Beam-aligned sources submitted to the optical pass before depth rejection.
@@ -470,6 +480,10 @@ struct Statistics {
     std::size_t lookAheadMipUploadBytes = 0;
     std::size_t texturePreparedRamBytes = 0, texturePreparedUploadBytes = 0;
     unsigned texturePreparedPending = 0;
+    std::size_t streamMeshLimitBytes = 0, streamMipLimitBytes = 0, refinedMipBytes = 0;
+    std::size_t copyMipUploadBytes = 0, copyMipInFlightBytes = 0;
+    unsigned copyMipInFlightTextures = 0, copyMipPublished = 0;
+    bool textureCopyQueueReady = false;
     unsigned pendingVisibleTextures = 0, pendingLookAheadTextures = 0, oldestTextureRequestFrames = 0;
     unsigned virtualPages = 0, virtualPageRequests = 0, virtualPageUploads = 0;
     std::size_t virtualTextureBytes = 0;
@@ -554,6 +568,8 @@ class Renderer {
     bool requestMesh(MeshId mesh,float distanceMetres);
     // Checks whether the mesh can be drawn without changing its upload priority.
     bool meshResident(MeshId mesh) const;
+    ResourceFootprint meshFootprint(MeshId) const;
+    ResourceFootprint textureFootprint(TextureId) const;
     // Prime the requested meshes at a loading boundary, within the normal residency limit.
     // Call after begin() and before submitting the scene that will use them.
     void preloadMeshes(std::span<const MeshId> meshes);

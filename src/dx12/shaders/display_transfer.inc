@@ -31,6 +31,16 @@ float displayTone(float value, int curve) {
     return max(0.0, fitted);
 }
 
+float displayContrast(float value, float contrast) {
+    const float pivot = 0.18;
+    float tone = clamp(value, 0.0, 1.0);
+    // Both branches meet at middle gray with the requested slope. The
+    // toe and shoulder preserve gamut room for colored lights at either end.
+    if (tone <= pivot) return tone / (1.0 + (contrast - 1.0) * (1.0 - tone / pivot));
+    float distance = (tone - pivot) / (1.0 - pivot);
+    return pivot + (1.0 - pivot) * contrast * distance / (1.0 + (contrast - 1.0) * distance);
+}
+
 JSD_DISPLAY_RGB sceneToDisplay(JSD_DISPLAY_RGB radiance, int curve, float exposure,
                                float contrast, float saturation, float temperature) {
     const JSD_DISPLAY_RGB displayLuminance = JSD_DISPLAY_RGB(0.2126, 0.7152, 0.0722);
@@ -38,7 +48,7 @@ JSD_DISPLAY_RGB sceneToDisplay(JSD_DISPLAY_RGB radiance, int curve, float exposu
     JSD_DISPLAY_RGB exposed = max(radiance, 0.0) * balance * (exposure / dot(balance, displayLuminance));
     float light = dot(exposed, displayLuminance);
     float tone = displayTone(light, curve);
-    float gray = clamp((tone - 0.18) * contrast + 0.18, 0.0, 1.0);
+    float gray = displayContrast(tone, contrast);
     JSD_DISPLAY_RGB chroma = (exposed - light) * (tone / max(0.00001, light) * saturation);
     float upper = max(chroma.r, max(chroma.g, chroma.b)) / max(0.00001, 1.0 - gray);
     float lower = -min(chroma.r, min(chroma.g, chroma.b)) / max(0.00001, gray);

@@ -1,5 +1,6 @@
 #include "resource_state.hpp"
 #include "../stream_request_order.hpp"
+#include "../streaming_budget.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -29,6 +30,24 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     }
 
     using Clock=std::chrono::steady_clock;
+    const auto sample=gpu.updateMemoryStatistics(stats);
+    if (sample!=a.memorySampleId) {
+        // Avoid spending the same free space again in every frame between
+        // DXGI samples. Each sample grants one cache size until refreshed.
+        a.memorySampleId=sample;
+        a.meshBytesAtMemorySample=a.residentMeshBytes;
+        a.mipBytesAtMemorySample=a.refinedMipBytes;
+    }
+    const auto limits=detail::streamingBudget(caps.dedicatedVideoMemoryBytes,stats.gpuMemoryBudgetBytes,
+        stats.gpuMemoryUsageBytes,a.meshBytesAtMemorySample,a.mipBytesAtMemorySample);
+    const auto meshLimit=limits.meshes;
+    const auto textureBudget=limits.directMipUpload;
+    stats.streamMeshLimitBytes=meshLimit;
+    stats.streamMipLimitBytes=limits.textureDetail;
+    // Create the queue during preload when available, before the first
+    // high-speed read-ahead request has to use it.
+    if (limits.copyMipUpload) a.copyQueue.initialize(*gpu.device());
+    stats.textureCopyQueueReady=a.copyQueue.ready();
     const bool profiling=report.effective.gpuProfiling;
     const double queueBefore=profiling?gpu.queueWaitMilliseconds():0.;
     const auto meshStarted=(!preloadMeshes || profiling)?Clock::now():Clock::time_point{};
@@ -40,6 +59,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             found->second.requestedFrame=a.frame;
     const bool copyPressure=gpu.recentQueueWait();
     const float uploadInterval=copyPressure?1.f/60.f:environment.deltaSeconds;
+    const auto meshBudget=copyPressure?detail::StreamingBudget{}.meshUpload:limits.meshUpload;
     const auto uploadBudget=preloadMeshes?meshLimit:preloadView?meshBudget*3u:
         detail::uploadBudgetForFrame(meshBudget,uploadInterval);
     std::size_t meshBytes=0;
@@ -103,7 +123,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         ++uploadedMeshes;
         --stats.pendingStreamedMeshes;
     }
-    stats.streamedMeshBytes=meshBytes;
+    a.residentMeshBytes=stats.streamedMeshBytes=meshBytes;
     if (preloadMeshes) {
         std::erase_if(a.meshRequests,[&](unsigned id) { return meshes.contains(id); });
     } else a.meshRequests.clear();
@@ -124,6 +144,28 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         gpu.retire(std::move(pending->resource));
         pending.reset();
     };
+    // On a loading boundary finish outstanding copies before priming the new view.
+    if (preloadView) a.copyQueue.wait();
+    a.copyQueue.collect(a.completedCopies);
+    for (auto& finished:a.completedCopies) {
+        a.copyingTextures.erase(finished.id);
+        const auto found=a.textures.find(finished.id);
+        if (found==a.textures.end()) continue;
+        auto& source=found->second;
+        if (source.residentTop!=finished.oldTop || finished.top<mipForEdge(source,cap) ||
+            a.frame-source.demand.frame>30u) continue;
+        // COPY work has finished and the replacement is back in COMMON.
+        // Join the existing low mips in the direct list before any draw sees it.
+        gpu.transition(finished.texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
+        auto& current=textures.at(finished.id);
+        copyMipTail(gpu,current,*finished.texture.Get(),finished.oldTop,finished.top,static_cast<int>(source.levels.size()));
+        if (preloadView) source.mipReveal={};
+        else source.mipReveal.promote(finished.oldTop-finished.top);
+        publishTexture(gpu,current,std::move(finished.texture),source,finished.top,source.mipReveal.minLod());
+        source.residentTop=finished.top;
+        ++stats.copyMipPublished;
+    }
+    a.completedCopies.clear();
     for (auto& pending:a.pendingTextures) if (pending) {
         const auto found=a.textures.find(pending->id);
         if (found==a.textures.end() || mipForEdge(found->second,cap)>pending->top) {
@@ -163,7 +205,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             textureDetail+=tailBytes(source,source.residentTop)-tailBytes(source,base);
             // Look-ahead mips must survive the travel time to the texture.
             // Keep inactive refinements until another request needs their space.
-            if (source.demand.frame!=a.frame &&
+            if (source.demand.frame!=a.frame && !a.copyingTextures.contains(id) &&
                 std::ranges::none_of(a.pendingTextures,[&](const auto& pending) { return pending && pending->id==id; }))
                 disposableTextures.push_back(id);
         }
@@ -173,6 +215,12 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         const auto found=a.textures.find(id);
         return found==a.textures.end()?nullptr:&found->second.demand;
     },resident);
+    const bool useCopyQueue=!preloadView && limits.copyMipUpload && stats.textureCopyQueueReady &&
+        !a.textureRequestQueues[1].empty();
+    // Temporary destinations also consume local memory. Leave room during
+    // synchronous promotions for copies submitted on previous frames.
+    const auto detailLimit=limits.textureDetail-
+        std::min(limits.textureDetail,a.copyQueue.pendingTextureBytes());
     const auto burstDeadline=!preloadView && a.textureRequestQueues[0].size()>=detail::textureBurstBacklog?
         Clock::now()+detail::textureBurstCpuTime:Clock::time_point{};
     bool burst=false;
@@ -180,6 +228,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     std::array<unsigned,2> allocations{};
     const auto streamTexture=[&](unsigned id,unsigned lane,std::size_t& budget) {
         auto& source=a.textures.at(id);
+        if (a.copyingTextures.contains(id)) return;
         const auto goal=desiredTop(source);
         const auto base=coarseTop(source,cap);
         const auto locatePending=[&]() -> std::optional<TextureBuild>& {
@@ -205,6 +254,11 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             int newTop=source.residentTop-1;
             const auto& nextMip=source.levels[static_cast<std::size_t>(newTop)];
             auto uploadBytes=nextMip.data.size();
+            // Give the CPU worker and copy queue a chance to deliver larger
+            // predicted mips. Aged requests and visible textures can still
+            // progress directly when the preparation queue is occupied.
+            if (!continuing && useCopyQueue && lane==1u && uploadBytes>=256u*1024u && source.demand.age(a.frame)<12u)
+                break;
             auto added=detailFor(newTop,uploadBytes);
             const unsigned allocationLimit=preloadView?48u:lane==0u?24u:8u;
             if (!continuing && allocations[lane]>=allocationLimit) break;
@@ -324,6 +378,55 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         burst=true;
         streamLane(0u,detail::textureBurstAllowance(a.textureRequestQueues,textureBudget,stats));
     }
+    if (useCopyQueue) {
+        const auto started=Clock::now();
+        constexpr auto inFlightLimit=60u*detail::streamMiB;
+        auto pending=a.copyQueue.pendingTextureBytes();
+        // Background transfers share memory bandwidth with rendering.
+        auto budget=copyPressure?std::min(limits.copyMipUpload,8u*detail::streamMiB):limits.copyMipUpload;
+        unsigned promotions=0;
+        for (const auto& entry:a.textureRequestQueues[1]) {
+            if (promotions>=6u || budget<16u*1024u || pending>=inFlightLimit ||
+                (promotions && Clock::now()-started>=std::chrono::microseconds(650))) break;
+            const auto id=entry.second;
+            auto& source=a.textures.at(id);
+            if (a.copyingTextures.contains(id) || std::ranges::any_of(a.pendingTextures,[&](const auto& build) {
+                return build && build->id==id;
+            })) continue;
+            const int oldTop=source.residentTop;
+            int top=oldTop;
+            std::size_t bytes=0;
+            std::array<const PreparedTextureUpload*,D3D12_REQ_MIP_LEVELS> ready{};
+            for (int level=oldTop-1;level>=desiredTop(source);--level) {
+                const auto amount=source.levels[static_cast<std::size_t>(level)].data.size();
+                const auto* upload=a.preparedTextures.get(id,level,a.frame);
+                if (!upload || amount>budget-bytes) break;
+                ready[static_cast<std::size_t>(oldTop-level-1)]=upload;
+                bytes+=amount;
+                top=level;
+            }
+            if (top==oldTop) continue;
+            const auto size=tailBytes(source,top);
+            if (size>inFlightLimit-pending || textureDetail+pending+size>limits.textureDetail) continue;
+            if (!a.copyQueue.begin()) break;
+            const auto count=static_cast<std::size_t>(oldTop-top);
+            std::reverse(ready.begin(),ready.begin()+static_cast<std::ptrdiff_t>(count));
+            auto texture=newTexture(gpu,source,top,D3D12_RESOURCE_STATE_COMMON);
+            a.copyingTextures.insert(id);
+            a.copyQueue.record({id,top,oldTop,bytes,size,std::move(texture)},std::span(ready).first(count));
+            pending+=size;
+            budget-=bytes;
+            stats.copyMipUploadBytes+=bytes;
+            ++promotions;
+        }
+        a.copyQueue.submit();
+        stats.mipUploadBytes+=stats.copyMipUploadBytes;
+        stats.lookAheadMipUploadBytes+=stats.copyMipUploadBytes;
+        stats.texturePreparedUploadBytes+=stats.copyMipUploadBytes;
+    }
+    stats.copyMipInFlightBytes=a.copyQueue.pendingBytes();
+    stats.copyMipInFlightTextures=a.copyQueue.pendingTextures();
+    a.refinedMipBytes=stats.refinedMipBytes=textureDetail;
     detail::countPendingTextures(a.textureRequestQueues,a.frame,stats,
         [&](unsigned id)->auto& { return a.textures.at(id).demand; },resident);
     a.textureRequests.clear();

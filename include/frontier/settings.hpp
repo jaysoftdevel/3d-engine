@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <filesystem>
 #include <iosfwd>
 #include <string>
@@ -126,6 +127,7 @@ struct Capabilities {
     bool nativeDirect3D11 = false;
     bool enhancedBarriers = false, variableRateShading = false;
     unsigned shaderModel{};
+    std::uint64_t dedicatedVideoMemoryBytes{};
 };
 struct SettingsReport {
     GraphicsSettings requested, effective;

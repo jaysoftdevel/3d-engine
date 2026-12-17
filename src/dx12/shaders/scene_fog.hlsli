@@ -74,7 +74,14 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
     float2 lightPixel = uv * sourceSize.xy;
     float viewDepthPerMetre = mul(viewProjection, float4(ray, 0.0)).w;
 
-    float3 skyTint = aerialFogColor();
+    float3 skyTint = aerialRayColor(ray);
+    // Sample city bounce at two depths per ray and interpolate for the froxels.
+    float3 nearbyGlow = 0.0, farGlow = 0.0;
+    [branch] if (froxelOptions.w > 0.0) {
+        float3 ambientNormal = float3(0, -1, 0);
+        nearbyGlow = volumeDiffuse(eyeTime.xyz + ray * 22.0, ambientNormal);
+        farGlow = volumeDiffuse(eyeTime.xyz + ray * (froxelOptions.x * 0.68), ambientNormal);
+    }
     float sunPhase = scatterPhase(dot(ray, sunDirection.xyz), 0.35);
     float3 sunScatter = sunColorIntensity.rgb * sunColorIntensity.a * (0.055 * sunPhase);
     float3 inverseRay = lerp(-1.0, 1.0, step(0, ray)) / max(abs(ray), 0.000001);
@@ -102,7 +109,11 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
         float densityLog = eyeDensityLog + rayDensityLogSlope * distanceMetres;
         float airDensity = relativeAirDensity(densityLog);
         float extinction = aerial.x * meanAirDensity(previousDensityLog, densityLog, previousAirDensity, airDensity);
-        float3 fogColor = skyTint * extinction;
+        float cityWeight = smoothstep(22.0, froxelOptions.x * 0.68, sampleDistance);
+        float3 cityGlow = min(0.24, lerp(nearbyGlow, farGlow, cityWeight)) * froxelOptions.w;
+        cityGlow *= (1.0 - smoothstep(20.0, 108.0, world.y - aerial.y)) *
+            (1.0 - smoothstep(froxelOptions.x * 0.70, froxelOptions.x, sampleDistance));
+        float3 fogColor = (skyTint + cityGlow) * extinction;
         float3 scatteredColor = aerialColor.rgb * extinction;
         float3 glow = 0.0;
         float weightedPhase = extinction * 0.38;
@@ -127,7 +138,10 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
             float cellTransmission = exp(-extinction * lengthMetres);
             float g = clamp(weightedPhase / extinction, -0.6, 0.6);
             uint2 lights = lightClusterRange(lightPixel, sampleDistance * viewDepthPerMetre);
-            float3 incident = sunScatter * fogSunVisibility(world) + 0.18 * fogLocalLights(lights, world, ray, g);
+            float3 local = fogLocalLights(lights, world, ray, g);
+            // Compress overlapping emitters while preserving their hue and beam shape.
+            local /= 1.0 + dot(local, float3(0.2126, 0.7152, 0.0722)) * 0.15;
+            float3 incident = sunScatter * fogSunVisibility(world) + 0.18 * local;
             scatter += transmission * (1.0 - cellTransmission) *
                 ((fogColor + scatteredColor * incident + glow) / extinction);
             transmission *= cellTransmission;

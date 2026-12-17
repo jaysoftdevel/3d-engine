@@ -122,15 +122,21 @@ float4 skyPs(ScreenVertex input) : SV_Target {
         color += filteredStars(starRay) * atmosphere.w * horizonVisibility * (1.0 - 0.88 * saturate(atmosphere.y));
     }
     color = lunarDisc(color, ray);
-    float cloudOpacity = 0;
+    float3 glow = horizonRadiance(ray,horizonDirection.xyz,horizonLight.rgb);
+    color += glow;
     if (atmosphere.z > 0 && ray.y > 0.01) {
-        float3 p = float3(ray.xz / (0.28 + ray.y), 0) * 3.9 + float3(eyeTime.w * 0.014, 0, 0);
-        float clouds = valueNoise(p) * 0.59 + valueNoise(p * 2.07) * 0.26 + valueNoise(p * 4.13) * 0.15;
-        float coverage = smoothstep(0.91 - atmosphere.z * 0.56, 1.01 - atmosphere.z * 0.45, clouds);
+        float2 intersection = eyeTime.xz + ray.xz * max(16.0, cloudLayer.x - eyeTime.y) / (0.17 + ray.y);
+        float3 p = float3((intersection - cloudLayer.zw * eyeTime.w * 0.62) * 0.0061, 0.27);
+        float clouds = valueNoise(p) * 0.59 + valueNoise(p * 2.07 + 3.1) * 0.26 + valueNoise(p * 4.13) * 0.15;
+        float threshold = 0.78 - atmosphere.z * 0.42;
+        float coverage = smoothstep(threshold, threshold + 0.17, clouds);
+        float thickness = smoothstep(threshold + 0.01, threshold + 0.29, clouds);
         float receivingSun = saturate(sunColorIntensity.a / 2.87);
-        float3 tint = lerp(horizon * (0.71 - atmosphere.y * 0.23), sunColorIntensity.rgb * 0.51,
-            0.29 * sunlight * receivingSun);
-        cloudOpacity = coverage * smoothstep(0.02, 0.17, ray.y);
+        float forwardLight = pow(sunlight, 6.0) * (0.23 * receivingSun + 0.31 * twilight);
+        float3 ambient = horizon * lerp(0.93, 0.51, thickness) + glow * lerp(1.23, 0.71, thickness);
+        float3 rim = lerp(sunColorIntensity.rgb, float3(1.0, 0.39, 0.17), twilight);
+        float3 tint = ambient + rim * forwardLight * (1.0 - thickness * 0.69);
+        float cloudOpacity = coverage * smoothstep(0.014, 0.132, ray.y) * lerp(0.68, 0.96, saturate(cloudLayer.y / 130.0));
         color = lerp(color, tint, cloudOpacity * (1.0 - panorama.y * 0.61));
     }
     if (froxelGrid.x != 0) {

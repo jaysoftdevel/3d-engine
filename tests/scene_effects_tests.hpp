@@ -135,6 +135,33 @@ void sceneEffectsGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     settings.volumetricFog=Quality::Off;
     renderer.setSettings(settings);
 
+    ParticleSprite rain;
+    rain.position={0,2,1};
+    rain.velocity={0,-13.f,0};
+    rain.size=.085f;
+    rain.stretch=.56f;
+    rain.softness=.19f;
+    rain.color={.72f,.81f,.94f,.82f};
+    rain.style=ParticleStyle::Rain;
+    auto stillAir=mist;
+    stillAir.aerial={};
+    const auto rainStreak=[&](bool lit,bool hidden) {
+        renderer.begin({{0,2,-4},{0,0,1},58,.08f},stillAir);
+        if (hidden) renderer.submit({mesh,{{0,2,.22f},{4,4,.18f}},dark});
+        if (lit) {
+            auto lamp=spotLightLumens({0,2,2.3f},{0,0,-1},310.f,9.f,.34f,.88f);
+            lamp.fogScattering=1.f;
+            renderer.light(lamp);
+        }
+        renderer.particles(std::span(&rain,1));
+        renderer.end();
+        renderer.check();
+        return atCenter(renderer.captureRgba());
+    };
+    const int unlitRain=rainStreak(false,false);
+    check(rainStreak(true,false)>unlitRain+16 && rainStreak(true,true)<=unlitRain+3,
+        "nearby fixtures light rain streaks and opaque road geometry still hides them");
+
     settings.reflections=Quality::Off;
     settings.stochasticLighting=true;
     settings.directLightSamples=12;

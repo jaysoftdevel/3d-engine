@@ -174,14 +174,15 @@ float emitterCoverage(vec2 footprint,float support){
  vec2 average=(emitterIntegral(point+halfPixel)-emitterIntegral(point-halfPixel))/(2.*halfPixel);
  return max(0.,average.x*average.y);
 }
-vec3 smokeIncident(vec3 ray) {
+vec3 particleIncident(vec3 ray,uint limit,float asymmetry) {
  ivec4 grid=ivec4(smokeGrid);
+ if(grid.x<=0 || grid.y<=0 || grid.w<=0)return vec3(0);
  ivec2 tile=min(ivec2(gl_FragCoord.xy)>>grid.z,grid.xy-1);
  float normalizedDepth=max(linearDepth,smokeGridDepth.x)/smokeGridDepth.x;
  int slice=min(int(log2(normalizedDepth)*smokeGridDepth.y),grid.w-1);
  uvec2 range=texelFetch(smokeLightRanges,(slice*grid.y+tile.y)*grid.x+tile.x).xy;
  vec3 result=vec3(0);
- for(uint j=0u;j<min(32u,range.y);++j){
+ for(uint j=0u;j<min(limit,range.y);++j){
   int base=int(texelFetch(smokeLightIndices,int(range.x+j)).r)*6;
   vec4 source=texelFetch(smokeLights,base);
   vec3 delta=source.xyz-world;
@@ -197,7 +198,7 @@ vec3 smokeIncident(vec3 ray) {
    vec4 cone=texelFetch(smokeLights,base+2);
    attenuation*=smoothstep(cone.w,shape.x,dot(-direction,cone.xyz));
   }
-  float g=.23;
+  float g=asymmetry;
   float phase=(1.-g*g)/pow(max(.015,1.+g*g-2.*g*dot(ray,direction)),1.5);
   result+=energy.rgb*min(18.,attenuation*power)*phase;
  }
@@ -224,12 +225,20 @@ void main(){
 float alpha=exp(-radius*radius*3.2)*(1.-smoothstep(.72,1.,radius));if(style<2){vec3 q=vec3(uv*1.15+world.xz*.017,options.z*.19);float noise=texture(noiseVolume,q*.46).g*.6+texture(noiseVolume,q*1.4).r*.4;alpha*=smoothstep(.16,.76,noise);if(style==1)alpha*=1.4;}if(style==2)alpha=(1.-smoothstep(.05,1.,abs(uv.y)))*(1.-smoothstep(.35,1.,abs(uv.x)));if(style==3)alpha=(1.-smoothstep(.35,1.,radius));
 if(style==5){float width=.69*(.90-uv.y)/1.58;float edge=min(width-abs(uv.x+uv.y*.14),uv.y+.68);alpha=smoothstep(-.045,.045,edge);}
 if(style==6)alpha=(1.-smoothstep(.20,1.,abs(uv.x)))*(1.-smoothstep(.17,.79,abs(uv.y)));
-if(style==7){vec3 q=vec3(uv*.74+world.xz*.052,options.z*.24);alpha*=smoothstep(.20,.72,texture(noiseVolume,q*.74).g);}
+if(style==7){
+ vec3 q=vec3(uv*.74+world.xz*.052,options.z*.24);
+ float eddy=.67*texture(noiseVolume,q*.74).g+.33*texture(noiseVolume,q*1.86).r;
+ alpha*=smoothstep(.23,.73,eddy);
+}
 if(style==8){
  vec3 q=vec3(uv*.69,options.x+options.z*.13);
  float turbulence=texture(noiseVolume,q*.52).g*.69+texture(noiseVolume,q*1.21).r*.31;
  float body=alpha*smoothstep(.22,.74,turbulence+(1.-radius)*.18);
- alpha=1.-exp(-1.9*body);
+ alpha=1.-exp(-1.52*body);
+}
+if(style==9){
+ vec2 edge=1.-smoothstep(vec2(.04,.18),min(vec2(1),vec2(.54,.91)+.42*footprint),abs(uv));
+ alpha=edge.x*edge.y*min(1.,.65/footprint.x);
 }
 alpha*=fade;if(alpha<.002)discard;vec3 radiance=tint.rgb;if(style<2){float phase=.12+.4*pow(max(dot(normalize(world-eye),sun),0.),8.);radiance*=skyColor*.8+sunColor*sunIntensity*phase;}
 if(style>=6){
@@ -237,7 +246,13 @@ if(style>=6){
  float forwardPhase=max(dot(ray,sun),0.);
  float scatter=forwardPhase*forwardPhase;
  vec3 incident=skyColor*.78+sunColor*sunIntensity*(.15+.52*scatter*scatter);
- if(style==7 || style==8)incident+=.19*smokeIncident(ray);
+ if(style==7 || style==8 || style==6){
+  float gain=style==7?.29:style==8?.205:.145;
+  vec3 local=particleIncident(ray,style==6?8u:32u,style==7?.33:.23);
+  incident+=min(vec3(2.35),gain*local);
+ }
+ if(style==9 && linearDepth<42.)incident+=min(vec3(3),.35*particleIncident(ray,8u,.38))*
+  (1.-smoothstep(27.,42.,linearDepth));
  radiance*=incident;
 }
 if(style==5)radiance*=.44+.63*smoothstep(-.10,.2,uv.x+uv.y*.36);

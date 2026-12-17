@@ -100,6 +100,13 @@ float4 particlePs(ParticleVertex input) : SV_Target {
     if (input.style == 2)
         opacity = (1.0 - smoothstep(0.05, 0.95, abs(input.texturePosition.x))) *
             (1.0 - smoothstep(0.12, 1.0, abs(input.texturePosition.y)));
+    bool rain = input.style == 9;
+    if (rain) {
+        float2 footprint = max(fwidth(input.texturePosition), 0.0001);
+        float2 edge = 1.0 - smoothstep(float2(0.04, 0.18),
+            min(1.0, float2(0.54, 0.91) + 0.42 * footprint), abs(input.texturePosition));
+        opacity = edge.x * edge.y * min(1.0, 0.65 / footprint.x);
+    }
     bool smoke = input.style == 8;
     bool vapour = smoke || input.style == 1 || input.style == 7;
     // Keep fine noise anchored to each sprite as it expands and advects.
@@ -108,13 +115,13 @@ float4 particlePs(ParticleVertex input) : SV_Target {
             input.phase + input.age * 0.25);
         float turbulence = 0.69 * valueNoise(noisePoint) + 0.31 * valueNoise(noisePoint * 2.3 + 0.4);
         float edge = smoothstep(0.19, 0.67, turbulence + (1.0 - r) * 0.18);
-        opacity = smoke ? 1.0 - exp(-opacity * edge * 1.9) : opacity * edge;
+        opacity = smoke ? 1.0 - exp(-opacity * edge * 1.52) : opacity * edge;
     }
     float3 radiance = input.color.rgb;
     float3 viewRay = input.world - eyeTime.xyz;
     float distanceMetres = length(viewRay);
     float3 ray = normalizeOr(viewRay, float3(0, 1, 0));
-    if (vapour && sceneFeatures.x != noImage && input.softness > 0.001) {
+    if ((vapour || rain) && sceneFeatures.x != noImage && input.softness > 0.001) {
         Texture2D<float> sceneDepth = ResourceDescriptorHeap[sceneFeatures.x];
         float depth = sceneDepth.Load(int3(int2(input.position.xy), 0));
         if (depth > 0.0) {
@@ -125,15 +132,23 @@ float4 particlePs(ParticleVertex input) : SV_Target {
         }
     }
     if (opacity * input.color.a < 0.001) discard;
-    if (vapour || input.style == 6) {
-        float sunScatter = scatterPhase(dot(ray, sunDirection.xyz), smoke ? 0.42 : 0.31);
+    if (vapour || rain || input.style == 6) {
+        float sunScatter = scatterPhase(dot(ray, sunDirection.xyz), rain ? 0.37 : smoke ? 0.42 : 0.31);
         float shadow = vapour ? fogSunVisibility(input.world) : 1.0;
         float3 sunlight = sunColorIntensity.rgb * sunColorIntensity.a * (0.12 * sunScatter * shadow);
         float3 nearby = 0.0;
-        if (vapour) {
+        if (vapour || ((rain || input.style == 6) && distanceMetres < 42.0)) {
             float2 lightPixel = input.position.xy - temporalOptions.xy * sourceSize.xy;
             uint2 lights = lightClusterRange(lightPixel, mul(viewProjection, float4(input.world, 1.0)).w);
-            nearby = fogLocalLights(lights, input.world, ray, 0.23) * 0.19;
+            if (rain) {
+                lights.y = min(lights.y, 8u);
+                nearby = min(3.0, fogLocalLights(lights, input.world, ray, 0.38) * 0.35) *
+                    (1.0 - smoothstep(27.0, 42.0, distanceMetres));
+            } else {
+                if (input.style == 6) lights.y = min(lights.y,8u);
+                float gain = input.style == 7 ? 0.29 : input.style == 6 ? 0.145 : 0.205;
+                nearby = min(2.35, fogLocalLights(lights, input.world, ray, input.style == 7 ? 0.33 : 0.23) * gain);
+            }
         }
         radiance *= skyAmbient.rgb * 0.76 + sunlight + nearby;
     }

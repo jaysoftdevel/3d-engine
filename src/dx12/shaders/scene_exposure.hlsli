@@ -8,13 +8,20 @@ float4 luminanceTilesPs(ScreenVertex input) : SV_Target {
         [unroll] for (int x = -1; x <= 1; ++x) {
             float2 uv = input.uv + float2(x, y) * (0.32 / exposureTileGrid);
             float luminance = clamp(dot(hdr.SampleLevel(clampSampler, uv, 0).rgb, exposureLuma), 0.0075, 12.0);
-            // Thin bright signs and dark cutouts have less influence than nearby surfaces.
-            float weight = 1.0 - 0.64 * smoothstep(0.7, 7.0, luminance);
+            // Thin bright signs and open sky should not drive exposure for nearby surfaces.
+            float weight = 1.0 - 0.76 * smoothstep(0.66, 6.0, luminance);
+            if (sceneFeatures.x != noImage) {
+                Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
+                uint width, height;
+                depth.GetDimensions(width,height);
+                int2 pixel = clamp(int2(uv * float2(width,height)),0,int2(width,height)-1);
+                if (depth.Load(int3(pixel,0)) <= 0.0) weight *= 0.26;
+            }
             sum += weight * log2(luminance);
             weights += weight;
         }
     }
-    return float4(sum / max(0.001, weights), 0.0, 0.0, 1.0);
+    return float4(sum / max(0.001, weights), weights / 9.0, 0.0, 1.0);
 }
 
 float4 exposureMeterPs(ScreenVertex input) : SV_Target {
@@ -25,12 +32,14 @@ float4 exposureMeterPs(ScreenVertex input) : SV_Target {
             float2 uv = (float2(x, y) + 0.5) / float2(7.0, 5.0);
             float2 offset = uv - float2(0.5, 0.60);
             float weight = 0.25 + 0.75 * exp(-4.2 * dot(offset, offset));
-            logLuminance += weight * tiles.SampleLevel(clampSampler, uv, 0).r;
+            float2 tile = tiles.SampleLevel(clampSampler, uv, 0).rg;
+            weight *= tile.g;
+            logLuminance += weight * tile.r;
             total += weight;
         }
     }
     float average = logLuminance / total;
-    float ev = clamp(log2(0.17) - average, exposureControls.y, exposureControls.z);
+    float ev = clamp(log2(horizonDirection.w) - average, exposureControls.y, exposureControls.z);
     if (exposureResources.x != noImage) {
         Texture2D<float4> history = ResourceDescriptorHeap[exposureResources.x];
         float2 previous = history.Load(int3(0, 0, 0)).rg;

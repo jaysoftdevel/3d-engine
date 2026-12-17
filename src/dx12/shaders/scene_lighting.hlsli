@@ -1,5 +1,5 @@
 float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 projection,
-                       float4 filter, uint descriptor, out float weight) {
+                       float4 filter, uint descriptor, uint penumbraQuality, out float weight) {
     weight = 0.0;
     if (descriptor == noImage) return 1.0;
     float3 receiver = world + normal * (filter.w * 0.38 * grazing);
@@ -24,18 +24,32 @@ float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 proje
         depth.SampleCmpLevelZero(shadowSampler, float2(uv1.x, uv0.y), z) * (weight1.x * weight0.y) +
         depth.SampleCmpLevelZero(shadowSampler, float2(uv0.x, uv1.y), z) * (weight0.x * weight1.y) +
         depth.SampleCmpLevelZero(shadowSampler, uv1, z) * (weight1.x * weight1.y);
-    return lerp(1.0, lit / 9.0, filter.y);
+    lit *= 1.0 / 9.0;
+    // Extend only the penumbra of the near cascade. The kernel is locked to the
+    // shadow projection, so slow camera turns cannot rotate the shadow edge.
+    [branch] if (penumbraQuality >= 3 && lit > 0.015 && lit < 0.985 && edge > 4.0 * filter.x) {
+        float cloudSoftness = smoothstep(0.00465, 0.053, sunDirection.w);
+        float radius = lerp(1.57, penumbraQuality >= 4 ? 2.92 : 2.36, cloudSoftness);
+        float2 spread = radius * filter.x * float2(0.93, 0.57);
+        float surround = depth.SampleCmpLevelZero(shadowSampler, uv + spread, z) +
+            depth.SampleCmpLevelZero(shadowSampler, uv - spread, z) +
+            depth.SampleCmpLevelZero(shadowSampler, uv + float2(-spread.y, spread.x), z) +
+            depth.SampleCmpLevelZero(shadowSampler, uv + float2(spread.y, -spread.x), z);
+        float atEdge = smoothstep(0.015, 0.24, min(lit, 1.0 - lit));
+        lit = lerp(lit, surround * 0.25, atEdge * lerp(0.23, 0.52, cloudSoftness));
+    }
+    return lerp(1.0, lit, filter.y);
 }
 
 float sunVisibility(float3 world, float3 normal) {
     if (resources.y == noImage && shadowResources.x == noImage) return 1.0;
     float grazing = 1.0 - saturate(dot(normal, sunDirection.xyz));
     float nearWeight, farWeight;
-    float nearby = sampleSunShadow(world, normal, grazing, sunViewProjection, shadow, resources.y, nearWeight);
+    float nearby = sampleSunShadow(world, normal, grazing, sunViewProjection, shadow, resources.y, shadowResources.y, nearWeight);
     // Sample both maps only where the near projection blends into the far one.
     [branch] if (nearWeight >= 1.0) return nearby;
     float distant = sampleSunShadow(world, normal, grazing, sunFarViewProjection, sunFarShadow,
-        shadowResources.x, farWeight);
+        shadowResources.x, 0u, farWeight);
     return lerp(lerp(1.0, distant, farWeight), nearby, nearWeight);
 }
 
@@ -131,7 +145,8 @@ struct ReflectionRay {
 ReflectionRay reflectionRay(float3 direction) {
     ReflectionRay ray;
     float horizon = smoothstep(-0.2, 0.44, direction.y);
-    ray.sky = lerp(groundFog.rgb, skyAmbient.rgb, horizon);
+    ray.sky = lerp(groundFog.rgb, skyAmbient.rgb, horizon) +
+        horizonRadiance(direction,horizonDirection.xyz,horizonLight.rgb) * 0.82;
     ray.sunCosine = max(0.0, dot(direction, sunDirection.xyz));
     ray.uv = resources.x != noImage && panorama.z > 0.0 ? panoramaUv(direction) : float2(0, 0);
     return ray;
@@ -200,6 +215,19 @@ float3 aerialFogColor() {
     return fogColor;
 }
 
+float3 aerialRayColor(float3 direction) {
+    float3 tint = aerialFogColor();
+    [branch] if (atmosphere.x > 0.0 && aerial.x > 0.0) {
+        float horizon = 1.0 - smoothstep(0.0, 0.43, abs(direction.y));
+        float daylight = smoothstep(-0.15, 0.19, sunDirection.y);
+        float towardsSun = saturate(dot(direction, sunDirection.xyz));
+        float solarScatter = towardsSun * towardsSun * towardsSun * horizon * daylight;
+        tint *= lerp(float3(0.85, 0.94, 1.02), float3(1.07, 1.01, 0.94), horizon);
+        tint += sunColorIntensity.rgb * solarScatter * min(0.065, sunColorIntensity.a * 0.034);
+    }
+    return tint;
+}
+
 float4 sampleIntegratedFog(float3 position, float distanceMetres) {
     float4 clipPosition = mul(viewProjection, float4(position, 1));
     float2 uv = clipPosition.xy * float2(0.5, -0.5) / max(0.0001, clipPosition.w) + 0.5 - temporalOptions.xy;
@@ -225,10 +253,11 @@ float airTransmission(float3 position, float distanceMetres) {
 }
 
 float3 applyFog(float3 color, float3 position, float distanceMetres) {
+    float3 direction = (position - eyeTime.xyz) / max(0.001, distanceMetres);
     if (froxelGrid.x == 0)
-        return lerp(aerialFogColor(), color, analyticAirTransmission(position, distanceMetres));
+        return lerp(aerialRayColor(direction), color, analyticAirTransmission(position, distanceMetres));
     float4 integrated = sampleIntegratedFog(position, distanceMetres);
-    float3 farFog = lerp(aerialFogColor(), color, beyondFroxelTransmission(position, distanceMetres));
+    float3 farFog = lerp(aerialRayColor(direction), color, beyondFroxelTransmission(position, distanceMetres));
     return integrated.rgb + farFog * integrated.a;
 }
 

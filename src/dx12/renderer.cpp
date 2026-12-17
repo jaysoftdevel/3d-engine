@@ -38,6 +38,7 @@ Renderer::Impl::Impl(Platform& p,GraphicsSettings s,RendererStartup options):pla
     caps.bindlessTextures=true;
     caps.instanceStreaming=true;
     caps.nativeDirect3D12=true;
+    caps.dedicatedVideoMemoryBytes=adapter.software?0u:adapter.dedicatedBytes;
     caps.enhancedBarriers=adapter.d3d12EnhancedBarriers;
     caps.variableRateShading=gpu.supportsVrs();
     caps.shaderModel=adapter.d3d12ShaderModel;
@@ -384,7 +385,10 @@ void Renderer::render() {
     i.stats.gpuQueueWaitMilliseconds=i.gpu.queueWaitMilliseconds();
     i.gpu.resetQueueWait(false);
 }
-void Renderer::waitForGpu() { impl->gpu.waitIdle(); }
+void Renderer::waitForGpu() {
+    if (impl->resourceState) impl->resourceState->copyQueue.wait();
+    impl->gpu.waitIdle();
+}
 void Renderer::check() { impl->gpu.check(); }
 void Renderer::resetHistory() { resetHistory(true); }
 void Renderer::resetHistory(bool resetExposure) {

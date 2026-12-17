@@ -64,7 +64,7 @@ Instance packInstance(const auto& impl,const Candidate& candidate,std::span<cons
     const unsigned anisotropy=std::bit_width(static_cast<unsigned>(std::max(1,settings.anisotropy)))-1u;
     unsigned flags=(m.doubleSided?1u:0u)|(m.receiveShadow?2u:0u)|(m.surfaceWorld?4u:0u)|
         (m.surfaceUV?8u:0u)|(m.interiorDepthMetres>0.f && !lowest?16u:0u)|(std::min(anisotropy,4u)<<5u)|
-        (m.windWeightFromAlpha?1024u:0u);
+        (m.windWeightFromAlpha?1024u:0u)|(m.surfaceWaterFilm?2048u:0u);
     Uint4 damage{};
     if (draw.surfaceDamage.marks.value && draw.surfaceDamage.marks.value<=marks.size())
         damage=marks[draw.surfaceDamage.marks.value-1];
@@ -255,6 +255,9 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
     const float starVisibility=1.f-twilight*twilight*(3.f-2.f*twilight);
     frame.atmosphere={env.atmosphere.enabled?1.f:0.f,env.storm,env.atmosphere.clouds!=Quality::Off?
         env.atmosphere.cloudCoverage:0.f,env.stars.enabled?std::clamp(env.stars.intensity,0.f,20.f)*starVisibility:0.f};
+    frame.horizonLight=color4(env.horizonGlow,std::clamp(env.rainIntensity,0.f,1.f));
+    frame.horizonDirection=vector4(env.horizonGlowDirection,std::clamp(env.exposureKey,.06f,.35f));
+    frame.cloudLayer={env.atmosphere.cloudBase,env.atmosphere.cloudThickness,env.atmosphere.wind.x,env.atmosphere.wind.z};
     const V3 moon=normalized(env.moon.direction);
     frame.moonDirectionRadius=vector4(moon,std::clamp(env.moon.angularRadius,.00025f,.2f));
     frame.celestialOptions={moon.y>0.f?std::clamp(env.moon.intensity,0.f,20.f):0.f,
@@ -470,6 +473,7 @@ void Renderer::Impl::drawScene() {
         sunFrustum.emplace(sunMatrix);
         frame.sunViewProjection=depthConversion(false)*sunMatrix;
         frame.resources[1]=state.sun.srv.index;
+        frame.shadowResources[1]=splitSun?quality:0u;
     }
     const CullingFrustum cameraFrustum(cameraVisibilityMatrix(camera.position,camera.direction,camera.fovDegrees,
         float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane),camera.position,camera.direction,farPlane);

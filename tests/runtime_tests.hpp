@@ -6,8 +6,25 @@
 #include <jsd/engine.hpp>
 #include "ecs_tests.hpp"
 #include "../src/texture_cpu_cache.hpp"
+#include "../src/streaming_budget.hpp"
 inline void runtimeTests(const std::function<void(bool, const char *)> &test) {
     using namespace jsd;
+    {
+        using rf::gfx::detail::streamMiB;
+        using rf::gfx::detail::streamingBudget;
+        const auto unknown=streamingBudget(12ull*1024ull*streamMiB,0u,0u,0u,0u);
+        const auto comfortable=streamingBudget(12ull*1024ull*streamMiB,10ull*1024ull*streamMiB,
+            4ull*1024ull*streamMiB,96u*streamMiB,384u*streamMiB);
+        const auto crowded=streamingBudget(12ull*1024ull*streamMiB,10ull*1024ull*streamMiB,
+            10224u*streamMiB,300u*streamMiB,950u*streamMiB);
+        test(unknown.copyMipUpload==0u && unknown.meshes==96u*streamMiB && unknown.textureDetail==384u*streamMiB,
+            "Unknown GPU memory budgets retain bounded streaming defaults");
+        test(comfortable.meshes==640u*streamMiB && comfortable.textureDetail>1500u*streamMiB &&
+            comfortable.textureDetail<=2048u*streamMiB && comfortable.copyMipUpload==24u*streamMiB,
+            "A discrete 12 GiB adapter can grow separate caches and issue prepared read-ahead copies");
+        test(crowded.copyMipUpload==0u && crowded.meshes==300u*streamMiB && crowded.textureDetail==950u*streamMiB,
+            "VRAM pressure prevents speculative growth without discarding the active cache");
+    }
     {
         rf::gfx::detail::PreparedTextureCache<int> cache;
         std::promise<void> release;

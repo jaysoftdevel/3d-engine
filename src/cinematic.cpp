@@ -80,7 +80,7 @@ void Renderer::particles(std::span<const ParticleSprite> particles) {
               p.color.g, p.color.b, p.color.a, p.size, p.rotation, p.stretch, p.softness, p.age})
             if (!std::isfinite(f))
                 throw std::invalid_argument("nonfinite particle sprite");
-        if (p.size <= 0 || p.softness < 0 || p.stretch < 0 || int(p.style) < 0 || p.style>ParticleStyle::Smoke)
+        if (p.size <= 0 || p.softness < 0 || p.stretch < 0 || int(p.style) < 0 || p.style>ParticleStyle::Rain)
             throw std::invalid_argument("invalid particle sprite");
         if (p.flight) {
             const auto& f=*p.flight;

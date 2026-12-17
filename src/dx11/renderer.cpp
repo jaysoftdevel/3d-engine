@@ -2,6 +2,8 @@
 #include "../surface_damage.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -308,10 +310,38 @@ void Renderer::render() {
         const auto visibility=cameraVisibilityMatrix(i.camera.position,look,i.camera.fovDegrees,
             float(width)/float(height),i.camera.nearPlane,cameraFar);
         const CullingFrustum frustum(visibility);
+        // Keep the compatibility renderer bounded even in spray from a full grid.
+        std::array<const Light*,12> mistLights{};
+        std::array<float,12> ranks{};
+        ranks.fill(72.f*72.f);
+        for (const auto& light:i.lights) {
+            const auto offset=light.position-i.camera.position;
+            const auto d=dot(offset,offset);
+            if (!(d<ranks.back())) continue;
+            const auto where=std::lower_bound(ranks.begin(),ranks.end(),d);
+            const auto slot=where-ranks.begin();
+            std::move_backward(where,ranks.end()-1,ranks.end());
+            std::move_backward(mistLights.begin()+slot,mistLights.end()-1,mistLights.end());
+            ranks[slot]=d;
+            mistLights[slot]=&light;
+        }
         for (const auto& sprite:i.sprites) {
-            const auto center=sprite.position;
+            auto center=sprite.position;
+            if (sprite.flight) {
+                const auto& f=*sprite.flight;
+                const float speed=std::max(.01f,f.drag);
+                const float arc=(1.f-std::exp(-speed*f.time))/speed;
+                center+=f.wind*f.time+(sprite.velocity-f.wind)*arc;
+                center.y+=f.gravity*(f.time-arc)/speed;
+                if (dot(f.surfaceNormal,f.surfaceNormal)>.5f && dot(center,f.surfaceNormal)<f.surfaceHeight) continue;
+            }
             const float size=std::max(.01f,sprite.size);
-            if (!frustum.intersects({center,{size*2.f,size*2.f,size*2.f}})) {
+            const bool rain=sprite.style==ParticleStyle::Rain;
+            const V3 projected=rain?sprite.velocity-look*dot(sprite.velocity,look):V3{};
+            const float lengthOnScreen=length(projected);
+            const float extension=1.f+std::min(32.f,lengthOnScreen*sprite.stretch);
+            const float extent=size*(1.f+extension);
+            if (!frustum.intersects({center,{extent,extent,extent}})) {
                 ++i.stats.culledSprites;
                 continue;
             }
@@ -321,7 +351,40 @@ void Renderer::render() {
                 i.stats.farthestLightSpriteMetres=std::max(i.stats.farthestLightSpriteMetres,distance(center,i.camera.position));
             }
             auto tint=sprite.color;
-            const auto x=right*(size*.5f),y=up*(size*.5f);
+            if (sprite.flight) tint.a*=std::pow(std::clamp(1.f-sprite.age,0.f,1.f),1.5f);
+            if (sprite.style==ParticleStyle::WaterMist || sprite.style==ParticleStyle::Smoke ||
+                sprite.style==ParticleStyle::WaterDrop) {
+                const auto& sky=i.environment.skyColor;
+                const float sun=.11f+.16f*std::clamp(i.environment.sunIntensity,0.f,3.f);
+                V3 incident{sky.r*.69f+sun,sky.g*.69f+sun,sky.b*.69f+sun};
+                for (auto* lamp:mistLights) {
+                    if (!lamp) break;
+                    const auto delta=center-lamp->position;
+                    const float squared=dot(delta,delta);
+                    if (squared>lamp->radius*lamp->radius || squared<.0001f) continue;
+                    float falloff=1.f-squared/(lamp->radius*lamp->radius);
+                    if (lamp->type==LightType::Spot) {
+                        const float cosine=dot(lamp->direction,delta)/std::sqrt(squared);
+                        const float rim=std::cos(lamp->outerCone);
+                        falloff*=std::clamp((cosine-rim)/std::max(.01f,std::cos(lamp->innerCone)-rim),0.f,1.f);
+                    }
+                    incident+=V3{lamp->color.r,lamp->color.g,lamp->color.b}*
+                        std::min(1.33f,.068f*lamp->intensity*falloff*falloff/(squared+1.f));
+                }
+                tint.r*=std::min(2.35f,incident.x);
+                tint.g*=std::min(2.35f,incident.y);
+                tint.b*=std::min(2.35f,incident.z);
+            }
+            const auto vertical=lengthOnScreen>.01f?projected/lengthOnScreen:up;
+            const auto horizontal=lengthOnScreen>.01f?cross(look,vertical):right;
+            if (rain) {
+                const auto& sky=i.environment.skyColor;
+                const float fill=.22f+.33f*std::clamp(i.environment.sunIntensity,0.f,1.f);
+                tint.r*=fill+sky.r*.59f;
+                tint.g*=fill+sky.g*.59f;
+                tint.b*=fill+sky.b*.59f;
+            }
+            const auto x=horizontal*(size*.5f),y=vertical*(size*.5f*extension);
             quad(light?glow:mist,center-x-y,center+x-y,center+x+y,center-x+y,look*-1.f,tint,tint);
             ++i.stats.particleSprites;
         }

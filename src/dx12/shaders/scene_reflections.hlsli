@@ -125,7 +125,7 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
                 float continuity = frontDepth > 0.0 ?
                     1.0 - smoothstep(thickness * 1.5, thickness * 4.0, abs(hitMetres - frontDepth)) : 0.0;
                 float3 hitNormal = reflectionNormal(packedNormal);
-                float confidence = smoothstep(0.003, 0.080, reflectionBorder(hitUv)) *
+                float confidence = smoothstep(0.008, 0.123, reflectionBorder(hitUv)) *
                     (1.0 - smoothstep(thickness * 0.5, thickness * 1.45, hitError)) *
                     smoothstep(0.035, 0.31, dot(hitNormal, -ray)) *
                     smoothstep(0.18, 0.52, farStep) *
@@ -141,10 +141,17 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
     return bestHit;
 }
 
+float reflectionLuminance(float3 color) { return dot(color, float3(0.2126, 0.7152, 0.0722)); }
+
+float3 boundedReflection(float3 color, float luminanceLimit) {
+    return color * min(1.0, luminanceLimit / max(0.001, reflectionLuminance(color)));
+}
+
 float3 sampleReflectedRadiance(Texture2D<float4> scene, Texture2D<float> depth, float2 uv,
                                float travel, float roughness) {
     int2 hit = reflectionTexel(uv);
-    float3 color = min(scene.Load(int3(hit, 0)).rgb, 48.0);
+    float3 color = boundedReflection(scene.Load(int3(hit, 0)).rgb, 32.0);
+    float centerLuminance = reflectionLuminance(color);
     float hitDepth = reflectionDepthMetres(depth.Load(int3(hit, 0)));
     float pixelRadius = clamp(travel * roughness * roughness * (sourceSize.y * 0.077) / max(1.0, hitDepth), 0.0, 8.0);
     bool glossy = pixelRadius < 1.0;
@@ -160,9 +167,13 @@ float3 sampleReflectedRadiance(Texture2D<float4> scene, Texture2D<float> depth, 
             reflectionTexel(uv + (float2(corner) * 2.0 - 1.0) * pixelRadius * sourceSize.zw);
         float neighbor = depth.Load(int3(texel, 0));
         float distanceGap = abs(reflectionDepthMetres(neighbor) - hitDepth);
-        float weight = neighbor > 0.0 ? 1.0 - smoothstep(0.08, max(0.20, hitDepth * 0.03), distanceGap) : 0.0;
+        float reach = max(0.13, hitDepth * lerp(0.014, 0.035, roughness));
+        float weight = neighbor > 0.0 ? 1.0 - smoothstep(reach * 0.31, reach, distanceGap) : 0.0;
         weight *= glossy ? bilinear.x * bilinear.y : 1.0;
-        sum += min(scene.Load(int3(texel, 0)).rgb, 48.0) * weight;
+        float limit = glossy ? 32.0 : lerp(18.0, 5.0, roughness);
+        float3 radiance = boundedReflection(scene.Load(int3(texel, 0)).rgb,
+            min(32.0, limit + 2.2 * centerLuminance));
+        sum += radiance * weight;
         divisor += weight;
     }
     // Both footprints agree at one pixel so a change in radius cannot flash the hit.
@@ -249,7 +260,7 @@ float4 cityReflection(float3 position, float3 direction, float roughness) {
     return total;
 }
 
-float3 stabilizeReflection(float3 current, float2 receiverUv, int2 receiver) {
+float3 stabilizeReflection(float3 current, float2 receiverUv, int2 receiver, float roughness, float hitWeight) {
     [branch] if (reflectionOptions.w == noImage) return current;
     Texture2D<float4> motionImage = ResourceDescriptorHeap[temporalResources.x];
     float4 motion = motionImage.Load(int3(receiver, 0));
@@ -281,11 +292,16 @@ float3 stabilizeReflection(float3 current, float2 receiverUv, int2 receiver) {
     // Clamp signed corrections around the fresh ray. A lost hit, large
     // lighting change or new highlight must remain reactive to the new frame.
     float3 previous = received / confidence;
-    float3 room = 0.012 + abs(current) * 0.33;
-    float change = length(previous - current) / max(0.030, length(current));
-    float lighting = 1.0 - smoothstep(0.22, 0.78, change);
+    float3 room = 0.012 + abs(current) * lerp(0.24, 0.43, roughness);
+    float change = length(previous - current) / max(0.031, length(current));
+    float lighting = 1.0 - smoothstep(0.16, lerp(0.69, 0.95, roughness), change);
     float velocity = length(motion.xy * float2(size));
-    float blend = 0.62 * lighting * sqrt(confidence) / (1.0 + velocity * 0.13);
+    // Wet pavement can average small changes in the reflected scene. Glossy
+    // paint and weak screen-edge hits follow the new sample more closely.
+    float trailing = smoothstep(0.22, 0.85, change) * smoothstep(0.75, 5.5, velocity);
+    float screenAgreement = lerp(0.42, 1.0, smoothstep(0.17, 0.75, hitWeight)) * (1.0 - 0.76 * trailing);
+    float blend = lerp(0.47, 0.83, roughness) * screenAgreement * lighting * sqrt(confidence) /
+        (1.0 + velocity * lerp(0.16, 0.082, roughness));
     return lerp(current, clamp(previous, current - room, current + room), blend);
 }
 
@@ -334,7 +350,7 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     delta += max((baked.rgb - baked.a * environment) * response, lowerLimit * baked.a) *
         (1.0 - screenWeight) * 0.76;
     float transmission = fade * airTransmission(world, length(world - eyeTime.xyz));
-    return float4(stabilizeReflection(delta * transmission, pixelUv, receiver), receiverDepth);
+    return float4(stabilizeReflection(delta * transmission, pixelUv, receiver, roughness, screenWeight), receiverDepth);
 }
 
 float4 compositeReflectionPs(ScreenVertex input) : SV_Target {

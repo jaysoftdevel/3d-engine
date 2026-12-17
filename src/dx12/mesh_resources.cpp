@@ -155,7 +155,7 @@ MeshId Renderer::createIndexedMesh(std::span<const Vertex> vertices,std::span<co
 }
 MeshId Renderer::stageMesh(std::vector<Vertex> vertices) {
     validateMesh(vertices);
-    if (vertices.size()*sizeof(Vertex)>meshBudget) throw std::invalid_argument("Divide staged meshes into batches of at most 3 MiB");
+    if (vertices.size()*sizeof(Vertex)>stagedMeshMaximum) throw std::invalid_argument("Divide staged meshes into batches of at most 3 MiB");
     const MeshId id{impl->nextMesh++};
     observeMesh(impl->observer,id,vertices);
     if (vertices.capacity()>vertices.size()+vertices.size()/8u) vertices.shrink_to_fit();
@@ -166,7 +166,7 @@ MeshId Renderer::stageIndexedMesh(std::vector<Vertex> vertices,std::vector<unsig
     if (indices.empty()) throw std::invalid_argument("Indexed mesh requires triangle indices");
     validateMesh(vertices,indices);
     MeshSource source{std::move(vertices),std::move(indices)};
-    if (source.bytes()>meshBudget) throw std::invalid_argument("Divide staged indexed meshes into batches of at most 3 MiB");
+    if (source.bytes()>stagedMeshMaximum) throw std::invalid_argument("Divide staged indexed meshes into batches of at most 3 MiB");
     const MeshId id{impl->nextMesh++};
     observeMesh(impl->observer,id,source.vertices,source.indices);
     if (source.vertices.capacity()>source.vertices.size()+source.vertices.size()/8u) source.vertices.shrink_to_fit();
@@ -190,6 +190,19 @@ bool Renderer::requestMesh(MeshId id,float distanceMetres) {
 }
 bool Renderer::meshResident(MeshId id) const {
     return impl->meshes.contains(id.value);
+}
+
+ResourceFootprint Renderer::meshFootprint(MeshId id) const {
+    if (const auto found=impl->meshes.find(id.value);found!=impl->meshes.end()) {
+        std::size_t bytes=found->second.bytes;
+        for (const auto& lod:found->second.lods) bytes+=lod.bytes;
+        return {bytes,bytes};
+    }
+    if (impl->resourceState) {
+        const auto& staged=impl->resourceState->meshes;
+        if (const auto found=staged.find(id.value);found!=staged.end()) return {0u,found->second.bytes()};
+    }
+    return {};
 }
 
 void Renderer::preloadMeshes(std::span<const MeshId> meshes) {

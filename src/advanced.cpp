@@ -168,6 +168,8 @@ void Renderer::Impl::bindSky(unsigned p) {
     scalar(p,"environmentRotation",environment.imageRotation);
     integer(p,"atmosphereEnabled",environment.atmosphere.enabled);
     vector(p,"skyColor",{environment.skyColor.r,environment.skyColor.g,environment.skyColor.b});
+    vector(p,"horizonGlowDirection",environment.horizonGlowDirection);
+    vector(p,"horizonGlowColor",{environment.horizonGlow.r,environment.horizonGlow.g,environment.horizonGlow.b});
     vector(p,"sun",normalized(environment.sunDirection));
     vector(p,"sunColor",{environment.sunColor.r,environment.sunColor.g,environment.sunColor.b});
     integer(p,"explicitSunDisc",environment.explicitSunDisc);

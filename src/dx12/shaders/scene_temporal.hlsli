@@ -179,6 +179,8 @@ float4 temporalPs(ScreenVertex input) : SV_Target {
     float velocity = length((input.uv - motion.xy) * displaySize.xy);
     float correction = abs(oldColor.x - history.x) / max(0.045, max(center.x, history.x));
     float agreement = 1.0 - smoothstep(0.14, 0.62, correction);
+    float movingEdge = smoothstep(0.72, 5.0, velocity) * smoothstep(0.09, 0.31, high.x - low.x);
+    agreement *= 1.0 - 0.50 * movingEdge * smoothstep(0.08, 0.38, abs(oldColor.x - center.x));
     float weight = temporalOptions.z * sqrt(confidence) * agreement / (1.0 + 0.047 * velocity);
     result.rgb = temporalRadiance(lerp(center, history, weight));
     return result;

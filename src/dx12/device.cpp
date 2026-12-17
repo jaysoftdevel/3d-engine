@@ -179,6 +179,7 @@ struct Device::Impl {
     TimingTicks completedTicks{};
     DXGI_QUERY_VIDEO_MEMORY_INFO localMemory{};
     std::chrono::steady_clock::time_point memorySampled{};
+    std::uint64_t memorySampleId{};
     double queueWaitMilliseconds{};
     std::chrono::steady_clock::time_point lastQueueWait{};
     bool trackQueueWait{};
@@ -377,8 +378,9 @@ void Device::Impl::sampleMemory() {
     if (!memoryAdapter) return;
     const auto now=std::chrono::steady_clock::now();
     if (memorySampled!=std::chrono::steady_clock::time_point{} &&
-        now-memorySampled<std::chrono::seconds(1)) return;
+        now-memorySampled<std::chrono::milliseconds(250)) return;
     memorySampled=now;
+    ++memorySampleId;
     DXGI_QUERY_VIDEO_MEMORY_INFO info{};
     if (SUCCEEDED(memoryAdapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))
         localMemory=info;
@@ -548,12 +550,18 @@ void Device::endTiming() noexcept {
         state.batchIndex*timingPointCount,timingPointCount,state.timingResults.Get(),state.batchIndex*sizeof(TimingTicks));
 }
 
-void Device::updateGpuStatistics(Statistics& stats) {
+std::uint64_t Device::updateMemoryStatistics(Statistics& stats) {
     auto& state=*impl;
-    state.collectTiming();
     state.sampleMemory();
     stats.gpuMemoryUsageBytes=state.localMemory.CurrentUsage;
     stats.gpuMemoryBudgetBytes=state.localMemory.Budget;
+    return state.memorySampleId;
+}
+
+void Device::updateGpuStatistics(Statistics& stats) {
+    auto& state=*impl;
+    state.collectTiming();
+    updateMemoryStatistics(stats);
     if (!state.completedTimingFrame || !stats.frameId) return;
     stats.gpuTimingFrameId=state.completedTimingFrame;
     const auto elapsed=[&](TimingPoint begin,TimingPoint end) {

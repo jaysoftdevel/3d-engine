@@ -1,17 +1,4 @@
-// Shared linear-HDR highlight extraction and sensor bloom footprint.
-JSD_BLOOM_TEXT(
-JSD_BLOOM_RGB bloomHighlight(JSD_BLOOM_RGB value, float exposure, float threshold) {
-    value = max(value, 0.0);
-    float peak = max(value.r, max(value.g, value.b)) * exposure;
-    float meter = max(dot(value, JSD_BLOOM_RGB(0.2126, 0.7152, 0.0722)) * exposure, 0.70 * peak);
-    float knee = max(0.04, 0.18 * threshold);
-    float soft = clamp(meter - threshold + knee, 0.0, 2.0 * knee);
-    float gain = max(meter - threshold, soft * soft / (4.0 * knee)) / max(0.0001, meter);
-    float shoulder = max(0.85, threshold * 2.2);
-    return value * (gain / (1.0 + peak * gain / shoulder));
-}
-)
-
+// Quarter-resolution lens scatter after HDR highlight extraction.
 JSD_BLOOM_SCATTER_TEXT(
 JSD_BLOOM_RGB bloomQuads(JSD_BLOOM_ARGUMENT JSD_BLOOM_UV uv, JSD_BLOOM_UV offset) {
     JSD_BLOOM_UV crossOffset = JSD_BLOOM_UV(offset.x, -offset.y);
@@ -28,6 +15,13 @@ JSD_BLOOM_RGB bloomScatter(JSD_BLOOM_ARGUMENT JSD_BLOOM_UV uv, JSD_BLOOM_UV pixe
     JSD_BLOOM_RGB tail = bloomQuads(JSD_BLOOM_PARAMETER uv, wide * 0.68) +
         JSD_BLOOM_SAMPLE(uv + JSD_BLOOM_UV(wide.x, 0.0)) + JSD_BLOOM_SAMPLE(uv - JSD_BLOOM_UV(wide.x, 0.0)) +
         JSD_BLOOM_SAMPLE(uv + JSD_BLOOM_UV(0.0, wide.y)) + JSD_BLOOM_SAMPLE(uv - JSD_BLOOM_UV(0.0, wide.y));
-    return center * 0.28 + core * 0.135 + tail * 0.0225;
+    if (quality < 3.0) return center * 0.28 + core * 0.135 + tail * 0.0225;
+    // Redistribute a small part of the halo into longer optical wings. The
+    // weights still sum to one, including for large saturated signs.
+    JSD_BLOOM_UV nearGlare = pixel * JSD_BLOOM_UV(4.5 + 0.78 * quality, 1.15);
+    JSD_BLOOM_UV farGlare = pixel * JSD_BLOOM_UV(8.7 + 1.73 * quality, -1.65);
+    JSD_BLOOM_RGB wings = (JSD_BLOOM_SAMPLE(uv + nearGlare) + JSD_BLOOM_SAMPLE(uv - nearGlare)) * 0.029;
+    wings += (JSD_BLOOM_SAMPLE(uv + farGlare) + JSD_BLOOM_SAMPLE(uv - farGlare)) * 0.011;
+    return center * 0.26 + core * 0.125 + tail * 0.02 + wings;
 }
 )

@@ -52,6 +52,7 @@ public:
     void timestamp(TimingPoint point) noexcept;
     void endTiming() noexcept;
     void updateGpuStatistics(Statistics& stats);
+    std::uint64_t updateMemoryStatistics(Statistics& stats);
     void beginOutput(int width,int height);
     ID3D12Resource* output() const noexcept;
     D3D12_CPU_DESCRIPTOR_HANDLE outputView() const noexcept;

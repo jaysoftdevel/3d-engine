@@ -102,7 +102,13 @@ vec3 backgroundSpecular(vec3 ray,float rough){
 vec3 indirectLighting(vec3 base,vec3 n,vec3 v,float r,float metal,vec3 p,float orm,
                       float coat,float coatRoughness,float indirectSpecular,bool blend,bool probeSpecularOnly){
  if(giMode==0&&!probeSpecularOnly)return base*(physicalLighting!=0?0.:.055*clamp(ambientIntensity,0.,1.));
- vec3 hemisphere=mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity;
+#ifdef BLEND_LOCAL_PROBES
+ float skySide=dot(n.xz,worldSun.xz)*clamp(worldSunIntensity,0.,1.);
+#else
+ float skySide=dot(n.xz,sun.xz)*clamp(sunIntensity,0.,1.);
+#endif
+ float skyMix=clamp(.5+.5*n.y+.135*skySide,0.,1.);
+ vec3 hemisphere=mix(groundColor,skyColor,skyMix)*ambientIntensity;
  vec2 pw=probeWeights(p,blend);
  float nv=clamp(dot(n,v),.001,1.);vec3 f0=mix(vec3(.04),base,metal);
  float coatF=.04+.96*pow(1.-nv,5.);
@@ -465,8 +471,10 @@ vec3 localLighting(vec3 base,vec3 n,vec3 v,float r,float metal){
  }return result;
 }
 )DIRECT";
-inline const char* layers=R"LAYER(
+inline const std::string layers=std::string(shader::surfaceWeather)+R"LAYER(
 uniform float wetness,dust,sheen,anisotropy,wetnessVariation;
+uniform float rainIntensity,rainFilmTime;
+uniform int surfaceWaterFilm;
 uniform float thinTransmission,transmissionRadius;
 uniform vec3 transmissionTint;
 vec3 layerTangent,geometricNormal,coatNormal;
@@ -521,6 +529,19 @@ void materialLayers(inout vec3 base,inout float r,inout float metal,vec3 n,float
  float cover=dust*smoothstep(-.15,.85,n.y);base=mix(base,vec3(.25,.18,.105),cover);
  float drainage=mix(.74,1.,smoothstep(.45,.96,abs(geometricNormal.y)));
  float film=clamp(wetness*mix(1.,retention*drainage,wetnessVariation),0.,1.);
+ if(surfaceWaterFilm!=0 && wetness>.001){
+  WaterFilm water=layeredWater(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness);
+  base*=1.-water.darkening;
+  r=mix(mix(r,.9,cover),max(.085,r*.45),film);
+  metal*=1.-cover;
+  float leveling=max(film*.46,water.pooling*.91);
+  float pixelSize=max(length(dFdx(P)),length(dFdy(P)))*shadingFootprint;
+  vec3 tilt=rainFilmSlope(P,rainFilmTime,pixelSize,water.pooling*rainIntensity);
+  coatNormal=safeNormal(mix(n,geometricNormal,leveling)-tilt,n);
+  coatAmount=water.coat;
+  coatRoughness=clamp(sqrt(water.roughness*water.roughness+variance*.18*(1.-leveling)),.06,1.);
+  return;
+ }
  float pooling=smoothstep(.15,.83,film)*smoothstep(.44,.94,geometricNormal.y);
  r=mix(r,.9,cover);metal*=1.-cover;base*=1.-film*mix(.24,.34,retention);
  r=mix(r,mix(.46,.29,retention),film*.46);

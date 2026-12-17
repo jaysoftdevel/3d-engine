@@ -14,7 +14,7 @@ namespace rf::gfx::detail {
 
 // Keys refer to immutable mip sources. Only the render thread mutates the cache.
 // Worker captures own their inputs, including those for destroyed textures.
-template<class Value>
+template<class Value,std::size_t byteLimit=64u*1024u*1024u,unsigned jobLimit=20u,unsigned entryLimit=64u>
 class PreparedTextureCache {
     using Key=std::pair<unsigned,int>;
     struct Entry {
@@ -27,8 +27,7 @@ class PreparedTextureCache {
         bool visible;
         bool discarded{};
     };
-    static constexpr std::size_t byteLimit=64u*1024u*1024u;
-    static constexpr unsigned jobLimit=20u,entryLimit=64u;
+    static_assert(jobLimit>2u && entryLimit>=jobLimit);
     static constexpr std::uint64_t retainFrames=180u,queueGraceFrames=8u;
     std::map<Key,Entry> entries_;
     using Iterator=typename std::map<Key,Entry>::iterator;
@@ -130,13 +129,19 @@ public:
             const auto threads=availableHardwareThreads();
             workers_=std::make_unique<Jobs>(threads>=8u?3u:threads>=4u?2u:1u);
         }
-        // Dispatch after this frame's requests are known. Limiting in-flight
-        // work to the workers keeps fresh visible requests out of a long FIFO.
-        while (running_<workers_->count() && running_<pending_) {
-            auto next=entries_.end();
-            for (auto it=entries_.begin();it!=entries_.end();++it)
-                if (it->second.task && (next==entries_.end() || rank(it)<rank(next))) next=it;
-            auto& current=next->second;
+        // Find the best waiting tasks once per frame. A worker only takes
+        // ownership when it has capacity, so a new visible request can pass
+        // speculative work that has not started yet.
+        if (running_>=workers_->count()) return;
+        std::array<Iterator,entryLimit> waiting;
+        unsigned count=0;
+        for (auto it=entries_.begin();it!=entries_.end();++it)
+            if (it->second.task) waiting[count++]=it;
+        const unsigned slots=std::min(count,unsigned(workers_->count())-running_);
+        std::partial_sort(waiting.begin(),waiting.begin()+slots,waiting.begin()+count,
+            [](Iterator a,Iterator b) { return rank(a)<rank(b); });
+        for (unsigned i=0;i<slots;++i) {
+            auto& current=waiting[i]->second;
             current.result=workers_->submit(current.task);
             current.task={};
             ++running_;

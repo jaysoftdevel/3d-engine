@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderer_internal.hpp"
+#include "texture_copy_queue.hpp"
 #include "../mip_reveal.hpp"
 #include "../texture_stream_order.hpp"
 #include "../texture_cpu_cache.hpp"
@@ -48,10 +49,6 @@ struct CopyRows {
     UINT rows{};
     std::size_t rowBytes{};
 };
-struct PreparedTextureUpload {
-    ComPtr<ID3D12Resource> resource;
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
-};
 struct TextureBuild {
     unsigned id{};
     int top{};
@@ -67,15 +64,19 @@ struct ResourceState {
     std::vector<unsigned> meshRequests,textureRequests,disposableMeshes,disposableTextures;
     std::vector<std::pair<float,unsigned>> meshRequestPriorities;
     detail::TextureQueues textureRequestQueues;
-    detail::PreparedTextureCache<PreparedTextureUpload> preparedTextures;
+    detail::PreparedTextureCache<PreparedTextureUpload,128u*1024u*1024u,32u,96u> preparedTextures;
+    TextureCopyQueue copyQueue;
+    std::unordered_set<unsigned> copyingTextures;
+    std::vector<TexturePromotion> completedCopies;
+    std::size_t residentMeshBytes{},refinedMipBytes{};
+    std::size_t meshBytesAtMemorySample{},mipBytesAtMemorySample{};
+    std::uint64_t memorySampleId{};
     std::array<std::optional<TextureBuild>,2> pendingTextures;
     std::uint64_t frame=1;
 };
 
+inline constexpr std::size_t stagedMeshMaximum=3u*1024u*1024u;
 inline constexpr auto textureRead=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-inline constexpr std::size_t meshBudget=3u*1024u*1024u,meshLimit=96u*1024u*1024u;
-// Reserve headroom for frame targets, default opaque meshes and device allocations.
-inline constexpr std::size_t textureBudget=2u*1024u*1024u,detailLimit=384u*1024u*1024u;
 
 inline ResourceState& assets(auto& renderer) {
     if (!renderer.resourceState) renderer.resourceState=std::make_shared<ResourceState>();
@@ -87,7 +88,8 @@ Mesh uploadMesh(Device& gpu,MeshSource& source);
 void retireMesh(Device& gpu,Mesh& mesh);
 int mipForEdge(const TextureMipSource& source,int edge);
 std::size_t tailBytes(const TextureMipSource& source,int from);
-ComPtr<ID3D12Resource> newTexture(Device& gpu,const TextureMipSource& source,int top);
+ComPtr<ID3D12Resource> newTexture(Device& gpu,const TextureMipSource& source,int top,
+    D3D12_RESOURCE_STATES state=D3D12_RESOURCE_STATE_COPY_DEST);
 CopyRows rowsFor(Device& gpu,ID3D12Resource& resource,unsigned subresource);
 bool copyRows(Device& gpu,const Mip& mip,ID3D12Resource& texture,UINT targetLevel,
               CopyRows copy,UINT first,UINT rows,bool compressed,const PreparedTextureUpload* prepared=nullptr);

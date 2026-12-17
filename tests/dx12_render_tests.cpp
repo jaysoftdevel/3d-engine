@@ -4,6 +4,7 @@
 #include "low_beam_tests.hpp"
 #include <frontier/platform.hpp>
 #include <frontier/renderer.hpp>
+#include "../src/streaming_budget.hpp"
 #include "../src/dx12/windows_version.hpp"
 
 #include <cmath>
@@ -24,6 +25,51 @@ static_assert(supportsWindowsD3D12({10,22000,{}}));
 
 void require(bool valid, const char* message) {
     if (!valid) throw std::runtime_error(message);
+}
+
+void textureCopyQueueTest(rf::gfx::Renderer& renderer) {
+    using namespace rf::gfx;
+    const auto previous=renderer.settings().requested;
+    auto settings=GraphicsSettings::minimal();
+    settings.textureQuality=TextureQuality::High;
+    renderer.setSettings(settings);
+    const Camera camera{{0,0,-2},{0,0,1},50.f,.08f};
+    renderer.begin(camera);
+    renderer.end();
+    const auto& memory=renderer.statistics();
+    if (detail::streamingBudget(renderer.capabilities().dedicatedVideoMemoryBytes,
+        memory.gpuMemoryBudgetBytes,memory.gpuMemoryUsageBytes,0u,0u).copyMipUpload) {
+        PreparedMipChain mips;
+        for (int edge=512;edge>0;edge/=2) mips.emplace_back(std::size_t(edge)*edge*4u,180);
+        const auto texture=renderer.stageTextureMips(512,512,std::move(mips),false,TextureBlocks::None,128);
+        const auto coarse=renderer.textureFootprint(texture);
+        for (int i=0;i<100;++i) {
+            renderer.begin(camera);
+            renderer.prepareTexture(texture,512,600.f,TexturePriority::LookAhead);
+            renderer.end();
+            if (!renderer.statistics().texturePreparedPending) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        require(!renderer.statistics().texturePreparedPending && coarse.readyBytes<coarse.targetBytes,
+            "Read-ahead staging should produce a prepared upload and a coarse texture");
+        renderer.begin(camera);
+        renderer.requestTexture(texture,512,600.f,TexturePriority::LookAhead);
+        renderer.end();
+        const auto& queued=renderer.statistics();
+        require(queued.copyMipUploadBytes>0u && queued.copyMipInFlightTextures==1u &&
+            renderer.textureFootprint(texture).readyBytes==coarse.readyBytes,
+            "A dedicated queue should upload planned mips while the renderer retains the coarse view");
+        renderer.waitForGpu();
+        renderer.begin(camera);
+        renderer.requestTexture(texture,512,1.f);
+        renderer.end();
+        const auto full=renderer.textureFootprint(texture);
+        require(renderer.statistics().copyMipPublished==1u && full.readyBytes==full.targetBytes,
+            "The texture should publish its completed mip chain on the graphics queue");
+        renderer.destroyTexture(texture);
+        renderer.check();
+    }
+    renderer.setSettings(previous);
 }
 }
 
@@ -74,6 +120,7 @@ int main() {
         rf::gfx::textureMipRevealTest(renderer,require);
         rf::gfx::packedBc7UploadTest(renderer,require);
         rf::gfx::textureReadAheadTest(renderer,require);
+        textureCopyQueueTest(renderer);
 
         renderer.begin({{0,0,-4}, {0,0,1}, 60.f, .08f, std::nullopt});
         rf::gfx::Material material;

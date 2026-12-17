@@ -32,7 +32,7 @@ struct ProjectRenderer::Impl {
  m.detail={s.engine.value("detailCellsPerMetre",0.f),s.engine.value("detailColor",0.f),
            s.engine.value("detailRelief",0.f),s.engine.value("detailRoughness",0.f)};
  #define EXTRA(name) m.name=s.engine.value(#name,m.name)
- EXTRA(castShadow);EXTRA(castLocalShadow);EXTRA(receiveShadow);EXTRA(alphaCutoff);EXTRA(clearcoatRoughness);EXTRA(macroVariation);EXTRA(windStrength);EXTRA(windWeightFromAlpha);EXTRA(occlusionStrength);EXTRA(temporalReactive);EXTRA(wetnessVariation);EXTRA(indirectSpecular);EXTRA(diffuseWrap);EXTRA(grazingOpacity);EXTRA(glassIOR);EXTRA(glassReflectance);EXTRA(glassThickness);EXTRA(interiorDepthMetres);EXTRA(planarReflection);EXTRA(probeReflectionsOnly);
+ EXTRA(castShadow);EXTRA(castLocalShadow);EXTRA(receiveShadow);EXTRA(alphaCutoff);EXTRA(clearcoatRoughness);EXTRA(macroVariation);EXTRA(windStrength);EXTRA(windWeightFromAlpha);EXTRA(occlusionStrength);EXTRA(temporalReactive);EXTRA(wetnessVariation);EXTRA(surfaceWaterFilm);EXTRA(indirectSpecular);EXTRA(diffuseWrap);EXTRA(grazingOpacity);EXTRA(glassIOR);EXTRA(glassReflectance);EXTRA(glassThickness);EXTRA(interiorDepthMetres);EXTRA(planarReflection);EXTRA(probeReflectionsOnly);
  #undef EXTRA
  return m;}
  Gpu& gpu(const Object& object,int cap,uint64_t revision) {

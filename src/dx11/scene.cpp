@@ -340,9 +340,13 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     constants.sunColor=rgba(env.sunColor);
     constants.sky=rgba(env.skyColor,env.ambientIntensity*1.12f);
     constants.ground=rgba(env.groundColor);
+    constants.horizonLight=rgba(env.horizonGlow,std::clamp(env.rainIntensity,0.f,1.f));
+    constants.horizonDirection=vector(env.horizonGlowDirection,0.f);
     const float density=env.aerial.extinctionPerMetre>0.f?env.aerial.extinctionPerMetre:
         env.fogDensity*settings.fogDensity*.09f;
-    constants.fog=rgba(env.aerial.extinctionPerMetre>0.f?env.aerial.albedo:env.skyColor,density);
+    const Color scattered{env.aerial.albedo.r*env.skyColor.r*.87f,env.aerial.albedo.g*env.skyColor.g*.87f,
+        env.aerial.albedo.b*env.skyColor.b*.87f,1.f};
+    constants.fog=rgba(env.aerial.extinctionPerMetre>0.f?scattered:env.skyColor,density);
     constants.viewport={float(width),float(height),1.f/float(width),
         std::max(1.f,float(height)/float(outputHeight))};
     constants.depthRange={cam.nearPlane,cameraFar,shadowEdge?2.f*shadowRange/float(shadowEdge):0.f,
@@ -463,7 +467,8 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             {m.textureScale,m.depthBias,m.normalTexture.value?m.normalScale:0.f,float(m.projection)},
             {float(markCount),sprite,item.draw->tireContact.radius,item.draw->tireContact.compression},
             {m.windStrength,m.windWeightFromAlpha?1.f:0.f,float(m.waterMotion),m.waveStrength},
-            {m.clearcoat,m.clearcoatRoughness,m.wetnessVariation,m.grazingOpacity}};
+            {m.clearcoat,m.clearcoatRoughness,m.wetnessVariation,m.grazingOpacity},
+            {m.surfaceWaterFilm?1.f:0.f,0.f,0.f,0.f}};
         ctx.UpdateSubresource(pass.object.Get(),0,nullptr,&instance,0,0);
         if (boundMesh!=item.mesh) {
             constexpr UINT stride=sizeof(Vertex),offset=0;
@@ -541,7 +546,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         {std::exp2(settings.exposureCompensation),float(settings.toneMapper),settings.bloomThreshold,
             bloom?env.bloomScale*settings.bloomStrength:0.f},
         {settings.saturation,settings.contrast,settings.antiAliasing==AntiAliasing::FXAA?1.f:0.f,settings.vignette},
-        {env.speedEffects.radialBlur,env.speedEffects.vignette,settings.temperature,0.f},
+        {env.speedEffects.radialBlur,env.speedEffects.vignette,settings.temperature,float(settings.bloom)},
         {subject[0],1.f-subject[1],subject[2],subject[3]}
     }};
     ctx.UpdateSubresource(pass.presentation.Get(),0,nullptr,resolveOptions.data(),0,0);

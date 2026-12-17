@@ -43,7 +43,9 @@ void prepareFroxelFog(Frame& frame,FrameScratch& scratch,std::span<const FogVolu
     const auto columns=std::min(144u,(targets.width+cell-1u)/cell);
     const auto rows=std::min(84u,(targets.height+cell-1u)/cell);
     frame.froxelGrid={columns,rows,std::array{24u,32u,48u}[qualityOffset],noIndex};
-    frame.froxelOptions={range,6.f,static_cast<float>(visible.size()),0.f};
+    const float probeScattering=settings.volumetricFog>=Quality::High && frame.irradianceResources[0]!=noIndex?
+        (settings.volumetricFog==Quality::Ultra?.66f:.44f):0.f;
+    frame.froxelOptions={range,6.f,static_cast<float>(visible.size()),probeScattering};
 }
 
 void addSprites(FrameScratch& scratch,std::span<const ParticleSprite> sprites,const Camera& camera,

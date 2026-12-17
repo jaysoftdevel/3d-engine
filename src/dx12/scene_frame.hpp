@@ -46,7 +46,7 @@ struct Frame {
     Float4 postMotion; // shutter fraction, radius in 1080p pixels, tap limit, reserved
     Mat4 sunFarViewProjection;
     Float4 sunFarShadow;
-    Uint4 shadowResources{noIndex,0u,0u,0u}; // far sun depth SRV
+    Uint4 shadowResources{noIndex,0u,0u,0u}; // far sun depth SRV, near penumbra quality
     Uint4 localReflectionResources{noIndex,0u,0u,0u}; // atlas SRV and grid dimensions
     Float4 localReflectionGrid; // world XZ origin, spacing and minimum probe height
     Float4 localReflectionHeight; // encoded height range
@@ -60,8 +60,10 @@ struct Frame {
     Uint4 occlusionResources{0u,noIndex,noIndex,0u}; // quality, current and previous AO
     Float4 occlusionReprojection;
     Uint4 reflectionDepthHierarchy{noIndex,noIndex,0u,0u}; // 4x4 and 16x16 nearest depth
+    Float4 horizonLight, horizonDirection; // radiance and rain, direction and exposure key
+    Float4 cloudLayer; // base, thickness and horizontal wind
 };
-static_assert(sizeof(Instance)==416 && sizeof(Frame)==1184);
+static_assert(sizeof(Instance)==416 && sizeof(Frame)==1232);
 static_assert(sizeof(SceneLight)==96);
 
 inline Float4 vector4(V3 v,float w=0.f) { return {v.x,v.y,v.z,w}; }

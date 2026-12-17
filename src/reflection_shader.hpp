@@ -60,7 +60,7 @@ vec4 traceReflection(vec3 origin,vec3 ray){
     if(viewZ(texture(depthMap,m).r)>mid.z)hi=mid;else lo=mid;}
    uv=screenUV(hi);float gap=viewZ(texture(depthMap,uv).r)-hi.z;
    vec3 hn=normalize(mat3(view)*(texture(normalMap,uv).xyz*2.-1.));
-   float edge=smoothstep(.003,.075,min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y)));
+   float edge=smoothstep(.008,.123,min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y)));
    float confidence=edge*(1.-smoothstep(thickness,thickness*1.9,abs(gap)))*
                     smoothstep(-.05,.19,dot(hn,-ray))*smoothstep(.16,.55,travel);
    if(confidence>.01){

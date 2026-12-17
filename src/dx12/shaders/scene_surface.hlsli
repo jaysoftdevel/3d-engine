@@ -268,11 +268,21 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float metallic = saturate(d.surface.y * orm.b);
     float occlusion = lerp(1.0, orm.r, d.surface.z);
     float drainage = lerp(0.74, 1.0, smoothstep(0.45, 0.96, abs(geometricNormal.y)));
+    if ((d.modes.w & 2048) != 0 && !Cutout) {
+        orm.a = pavementRetention(orm.a, input.color.a);
+        rough = clamp(rough * (1.0 - 0.115 * smoothstep(0.71,0.95,input.color.a) *
+            (1.0-smoothstep(0.975,1.0,input.color.a))), 0.06, 1.0);
+        base.a = 1.0;
+    }
     float wet = saturate(d.coating.z * lerp(1.0, orm.a * drainage, d.tire.w));
-    base.rgb *= 1.0 - wet * 0.19;
+    bool pavedFilm = (d.modes.w & 2048) != 0 && d.coating.z > 0.001;
+    WaterFilm film = {0.0, wet * 0.19, max(d.coating.x, wet * 0.68), d.coating.y};
+    [branch] if (pavedFilm)
+        film = layeredWater(input.world, d.coating.z, orm.a, geometricNormal.y, horizonLight.w, d.coating.x, d.coating.y);
+    base.rgb *= 1.0 - film.darkening;
     base.rgb = lerp(base.rgb, float3(0.33, 0.26, 0.17), saturate(d.tire.z) * 0.36);
     rough = lerp(rough, max(0.085, rough * 0.45), wet);
-    float coat = max(d.coating.x, wet * 0.68);
+    float coat = film.coat;
     bool worldSurface = (d.modes.w & 4) != 0;
     float3 surfacePosition = worldSurface ? input.world : input.local;
     if ((d.modes.w & 8) != 0) surfacePosition = float3(input.uv, 0);
@@ -302,8 +312,16 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
             micro = detailNoise(surfacePosition * detailScale + 0.19, grainSlope) - 0.5;
         else if (coverage > 0.0 && (d.detail.y != 0.0 || d.detail.w != 0.0))
             micro = valueNoise(surfacePosition * detailScale + 0.19) - 0.5;
-        base.rgb *= 1.0 + variation * macroStrength + micro * d.detail.y * coverage * 0.76;
-        rough = clamp(rough + micro * d.detail.w * coverage * 0.23, 0.07, 1.0);
+        // Filter separate mottling and grain bands in presentation pixels. A
+        // softer coarse band survives at mid range after the grain has faded.
+        float middleScale = detailScale * 0.113;
+        float middleCoverage = 1.0 - smoothstep(0.23, 0.81, middleScale * footprint);
+        float mottling = 0.0;
+        [branch] if (d.detail.x > 0.0 && middleCoverage > 0.0 && d.detail.y + d.detail.w > 0.0)
+            mottling = (valueNoise(surfacePosition * middleScale + float3(0.91, 0.43, 0.19)) - 0.5) * middleCoverage;
+        float smallDetail = micro * coverage;
+        base.rgb *= 1.0 + variation * macroStrength + (smallDetail * 0.73 + mottling * 0.43) * d.detail.y;
+        rough = clamp(rough + (smallDetail * 0.26 + mottling * 0.19) * d.detail.w, 0.07, 1.0);
         if (relief) {
             float3 areaX = cross(surfaceY, normal), areaY = cross(normal, surfaceX);
             float area = dot(surfaceX, areaX);
@@ -319,8 +337,11 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     rough = lerp(rough, max(rough, 0.82), tread * 0.52);
     coat *= 1.0 - tread * 0.68;
     rough = lerp(rough, max(rough, 0.94), 0.29 * roadRelief);
-    float coatMix = max(wet * 0.70, d.coating.x * 0.62);
+    float coatMix = pavedFilm ? max(wet * 0.46, film.pooling * 0.91) : max(wet * 0.70, d.coating.x * 0.62);
     float3 coatNormal = normalizeOr(lerp(normal, geometricNormal, coatMix), normal);
+    [branch] if (pavedFilm)
+        coatNormal = normalizeOr(coatNormal - rainFilmSlope(input.world, eyeTime.w, footprint,
+            film.pooling * horizonLight.w), coatNormal);
     float3 ddxNormal = ddx(normal), ddyNormal = ddy(normal);
     // Both lobes need the footprint of a presentation pixel, also when the source is supersampled.
     float footprintScale = upVector.w * upVector.w;
@@ -330,7 +351,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float roughAlpha = saturate(rough * rough + min(0.12, slopeVariance * 0.24 + mipVariance * 0.45 +
         roughSpan * roughSpan * 0.42 * footprintScale));
     rough = sqrt(roughAlpha);
-    float authoredCoat = max(0.08, d.coating.y);
+    float authoredCoat = max(0.08, film.roughness);
     float3 coatDx = ddx(coatNormal), coatDy = ddy(coatNormal);
     float coatSlope = (dot(coatDx, coatDx) + dot(coatDy, coatDy)) * footprintScale;
     float coatAlpha = saturate(authoredCoat * authoredCoat + min(0.10, coatSlope * 0.18 + mipVariance * 0.32));
@@ -339,7 +360,8 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float3 view = normalizeOr(delta, float3(0, 0, 1));
     float3 baseLinear = max(base.rgb, 0);
     float diffuse = (1.0 - metallic) * skyAmbient.a * occlusion;
-    float3 ambient = lerp(groundFog.rgb, skyAmbient.rgb, normal.y * 0.5 + 0.5);
+    float skySide = dot(normal.xz, sunDirection.xz) * saturate(sunColorIntensity.a);
+    float3 ambient = lerp(groundFog.rgb, skyAmbient.rgb, saturate(normal.y * 0.5 + 0.5 + 0.135 * skySide));
     if (resources.x != noImage && panorama.z > 0) {
         Texture2D<float4> image = ResourceDescriptorHeap[resources.x];
         float3 ambientMap = image.SampleLevel(panoramaSampler, panoramaUv(normal), max(0.0, panorama.w - 1.0)).rgb;
@@ -364,7 +386,9 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
             if (CaptureReflection && !Cutout && d.glass.w <= 0.0)
                 receiverResponse = baseFresnel * (1.0 - smoothstep(0.38, 0.64, rough));
             [branch] if (coat > 0.001) {
-                float coatF = 0.04 + 0.96 * pow(1.0 - facing, 5.0);
+                float coatFacing = saturate(dot(view, coatNormal));
+                float coatF0 = lerp(0.04, 0.0204, film.pooling);
+                float coatF = coatF0 + (1.0 - coatF0) * pow(1.0 - coatFacing, 5.0);
                 float coatRoughness = max(sqrt(coatAlpha), rough * 0.35);
                 ReflectionRay coatRay = reflectionRay(reflect(-view, coatNormal));
                 float coatWeight = coat * coatF;
