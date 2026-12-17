@@ -64,6 +64,9 @@ void Renderer::Impl::vector(unsigned p, const char *name, V3 value) {
 void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     gl.UseProgram(p);
     matrix(p, "vp", m);
+    scalar(p, "overlayNear", camera.nearPlane);
+    scalar(p, "overlayBias", 0.f);
+    scalar(p, "emissionPresentationScale", std::max(1.f,float(height)/float(std::max(1,outputHeight))));
     // Panel deformation and per-pixel wear share the same local-space impacts.
     bind(p,"panelMarks",surfaceDamageTexture,16,0x8C2A);
     if (p == shadowProgram || p == reactiveProgram || p == visibilityProgram) {
@@ -133,6 +136,7 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     bindAdvanced(p);bindProbe(p);
 }
 void Renderer::Impl::material(unsigned p, const Material &m) {
+    scalar(p, "overlayBias", p==shadowProgram || probeCapture?0.f:m.depthBias);
     integer(p, "waterMotion", int(m.waterMotion));
     integer(p, "windWeightFromAlpha", m.windWeightFromAlpha);
     scalar(p, "waveStrength", m.waveStrength);

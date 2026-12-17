@@ -65,9 +65,38 @@ template<class Check> void lightBoundsTests(Check check){
     const auto cells=grid.columns*grid.rows;
     const auto atFar=ranges[lightDepthSlice(58.f,grid.slices)*cells];
     const auto atNear=ranges[lightDepthSlice(2.8f,grid.slices)*cells];
-    check(grid.shift>5u && grid.references<=320u && atFar[1]==80u && atNear[1]==1u && indices[atNear[0]]==80u,
+    check(grid.shift>5u && grid.references<=320u && grid.peakLights==80u &&
+        atFar[1]==80u && atNear[1]==1u && indices[atNear[0]]==80u,
         "bounded light-grid uploads widen cells and keep all near and far lights at their own depths");
     check(indices[atFar[0]]==0u && indices[atFar[0]+79u]==79u,
         "dense light bins preserve the full and stable list of emitters");
+ }
+
+ constexpr unsigned width=640,height=360;
+ const auto tapered=projectLightVolume(0u,{{0,0,-13.f},{1.4f,1.4f,11.f}},projection,.08f,1200.f);
+ check(bool(tapered),"the test light intersects the camera");
+ if (!tapered) return;
+ const std::array lights{*tapered};
+ for (bool topDown:{false,true}) {
+    const auto coarse=buildLightGrid(lights,width,height,5u,10u,topDown,10000u,ranges,indices);
+    const auto narrow=buildLightGrid(lights,width,height,5u,10u,topDown,10000u,ranges,indices,&projection);
+    check(narrow.shift==coarse.shift && narrow.references<coarse.references/2u,
+        "light cluster references contract as a perspective volume moves away");
+    const auto present=[&](float x,float y,float depth) {
+        const auto tile=[&](float pos,unsigned size,unsigned count) {
+            return std::min(count-1u,unsigned((pos*.5f+.5f)*float(size))>>narrow.shift);
+        };
+        const auto slice=lightDepthSlice(depth,narrow.slices);
+        return ranges[(slice*narrow.rows+tile(topDown?-y:y,height,narrow.rows))*narrow.columns+
+            tile(x,width,narrow.columns)][1]!=0u;
+    };
+    bool covers=true;
+    for (float depth:{2.f,3.99999f,4.f,4.00001f,7.99f,8.f,16.f,24.f})
+        for (float x:{-1.4f,0.f,1.4f})
+            for (float y:{-1.4f,0.f,1.4f}) {
+                const float nx=x*projection.m[0]/depth,ny=y*projection.m[5]/depth;
+                if (std::abs(nx)<=1.f && std::abs(ny)<=1.f) covers&=present(nx,ny,depth);
+            }
+    check(covers && !present(.42f,0.f,20.f),"per-slice projection preserves lit samples and rejects a distant empty tile");
  }
 }

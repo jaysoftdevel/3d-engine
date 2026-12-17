@@ -108,7 +108,9 @@ Surface worldVertex(Vertex input) {
 }
 Surface sceneVs(Vertex input) {
     Surface result=worldVertex(input);
-    result.clip.z+=clamp(options.y,0.0,4.0)*abs(result.clip.z)*9.53674316e-7;
+    float precision=abs(result.clip.z)*9.53674316e-7;
+    float worldCap=.003*depthRange.x/max(result.clip.w,.001);
+    result.clip.z+=clamp(options.y,0.0,4.0)*min(precision,worldCap);
     return result;
 }
 Surface shadowVs(Vertex input) {
@@ -231,7 +233,8 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
         (0.25+grazing)*(1.0-rough)*(.25+.75*smoothness);
     float3 emitted=emission.rgb;
     if (any(emitted>0)) {
-        float footprint=1.0+emission.w*5.0*smoothstep(55.0,660.0,distance);
+        float footprint=emission.w>0.5?distantEmissionScale(dot(fromEye,fromEye),
+            max(length(ddx(input.world)),length(ddy(input.world))),viewport.w):1.0;
         if (footprint>1.0) {
             uint w,h;
             emissiveMap.GetDimensions(w,h);
@@ -257,8 +260,8 @@ Screen screenVs(uint id : SV_VertexID) {
     return result;
 }
 float4 skyPs(Screen input) : SV_Target {
-    float4 point=mul(inverseViewProjection,float4(input.uv*float2(2,-2)+float2(-1,1),.01,1));
-    float3 direction=safeNormalize(point.xyz/point.w-eye.xyz,float3(0,0,1));
+    float4 worldPoint=mul(inverseViewProjection,float4(input.uv*float2(2,-2)+float2(-1,1),.01,1));
+    float3 direction=safeNormalize(worldPoint.xyz/worldPoint.w-eye.xyz,float3(0,0,1));
     float disc=smoothstep(.99985,.99995,dot(direction,sun.xyz));
     return float4(skyRadiance(direction)+sunColor.rgb*sun.w*disc*.8,1);
 }

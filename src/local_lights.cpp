@@ -28,14 +28,12 @@ void Renderer::Impl::uploadLights() {
 
     const bool clustered=!compactScene && !probeCapture && lightRects.size()>3;
     const auto grid=detail::buildLightGrid(lightRects,unsigned(width),unsigned(height),clustered?5u:4u,
-        clustered?12u:1u,false,std::size_t(std::max(65536,maxLightListTexels)),lightRanges,lightIndices);
+        clustered?12u:1u,false,std::size_t(std::max(65536,maxLightListTexels)),lightRanges,lightIndices,&projection);
     lightGridShift=int(grid.shift);
     lightGridWidth=int(grid.columns);
     lightGridHeight=int(grid.rows);
     lightGridSlices=int(grid.slices);
-    stats.maxLightsPerCluster=0;
-    for (const auto& range:lightRanges)
-        stats.maxLightsPerCluster=std::max(stats.maxLightsPerCluster,range[1]);
+    stats.maxLightsPerCluster=grid.peakLights;
     stats.lightTileOverflows=0;
     stats.lightClusterDepthSlices=grid.slices;
     stats.lightClusters=static_cast<unsigned>(lightRanges.size());

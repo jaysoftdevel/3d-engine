@@ -680,7 +680,6 @@ struct Renderer::Impl {
     void fullscreen(unsigned program, unsigned fbo,int targetWidth=0,int targetHeight=0);
     void drawCommands(unsigned program, const Mat4 &matrix, bool shadow, bool transparent = false,
                       bool depthOnly = false,std::span<const std::size_t> subset={});
-    void setDepthBias(float bias);
     struct PlanarView {
         float plane{};
         Camera camera;

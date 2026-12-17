@@ -209,6 +209,46 @@ float4 cityReflection(float3 position, float3 direction, float roughness) {
     return total;
 }
 
+float3 stabilizeReflection(float3 current, float2 receiverUv, int2 receiver) {
+    [branch] if (reflectionOptions.w == noImage) return current;
+    Texture2D<float4> motionImage = ResourceDescriptorHeap[temporalResources.x];
+    float4 motion = motionImage.Load(int3(receiver, 0));
+    if (motion.z <= 0.0) return current;
+    float2 previousUv = receiverUv - temporalOptions.xy + motion.xy + reflectionReprojection.xy;
+    if (reflectionBorder(previousUv) <= 0.001) return current;
+
+    Texture2D<float4> history = ResourceDescriptorHeap[reflectionOptions.w];
+    int2 size = int2(reflectionOptions.yz);
+    float2 texel = previousUv * float2(size) - 0.5;
+    int2 origin = int2(floor(texel));
+    float2 fraction = frac(texel);
+    float depthLimit = 0.062 + motion.z * 0.009;
+    float3 received = 0.0;
+    float confidence = 0.0;
+    [unroll] for (int y = 0; y < 2; ++y) {
+        [unroll] for (int x = 0; x < 2; ++x) {
+            int2 at = clamp(origin + int2(x, y), 0, size - 1);
+            float4 tap = history.Load(int3(at, 0));
+            if (tap.a <= 0.0) continue;
+            float agreement = 1.0 - smoothstep(depthLimit, 2.0 * depthLimit, abs(tap.a - motion.z));
+            float w = agreement * (x ? fraction.x : 1.0 - fraction.x) * (y ? fraction.y : 1.0 - fraction.y);
+            received += tap.rgb * w;
+            confidence += w;
+        }
+    }
+    if (confidence < 0.12) return current;
+
+    // Clamp signed corrections around the fresh ray. A lost hit, large
+    // lighting change or new highlight must remain reactive to the new frame.
+    float3 previous = received / confidence;
+    float3 room = 0.012 + abs(current) * 0.33;
+    float change = length(previous - current) / max(0.030, length(current));
+    float lighting = 1.0 - smoothstep(0.22, 0.78, change);
+    float velocity = length(motion.xy * float2(size));
+    float blend = 0.62 * lighting * sqrt(confidence) / (1.0 + velocity * 0.13);
+    return lerp(current, clamp(previous, current - room, current + room), blend);
+}
+
 float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     Texture2D<uint2> material = ResourceDescriptorHeap[sceneFeatures.z];
     Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
@@ -254,7 +294,7 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     delta += max((baked.rgb - baked.a * environment) * response, lowerLimit * baked.a) *
         (1.0 - screenWeight) * 0.76;
     float transmission = fade * airTransmission(world, length(world - eyeTime.xyz));
-    return float4(delta * transmission, receiverDepth);
+    return float4(stabilizeReflection(delta * transmission, pixelUv, receiver), receiverDepth);
 }
 
 float4 compositeReflectionPs(ScreenVertex input) : SV_Target {

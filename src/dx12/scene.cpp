@@ -303,6 +303,7 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
     frame.bloomOptions={settings.bloomThreshold,settings.bloom==Quality::Off?0.f:settings.bloomStrength*env.bloomScale,
         settings.vignette,settings.sharpening};
     frame.sourceSize={float(targets.width),float(targets.height),1.f/float(targets.width),1.f/float(targets.height)};
+    frame.temporalOptions[3]=camera.nearPlane;
     frame.speedOptions={env.speedEffects.radialBlur,env.speedEffects.peripheralStreaks,
         env.speedEffects.stretch,env.speedEffects.phase};
     auto subject=env.speedEffects.subject;

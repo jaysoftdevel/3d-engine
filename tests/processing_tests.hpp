@@ -1,9 +1,11 @@
 #pragma once
 #include <string>
 #include <frontier/frontier.hpp>
+#include <frontier/culling.hpp>
 #include <atomic>
 #include <fstream>
 #include "process_id.hpp"
+#include "../src/dx12/upload_page_cache.hpp"
 
 template <class Check> void processingTests(Check check) {
     using namespace rf;
@@ -50,6 +52,11 @@ template <class Check> void processingTests(Check check) {
         return pool.parallelFor(100, 1, [](size_t, size_t) {});
     });
     check(nested.get() == 1, "nested parallel work avoids worker-pool deadlocks");
+    std::atomic<bool> callerNested{false};
+    pool.parallelFor(128, 4, [&](size_t lo, size_t) {
+        if (lo == 0) callerNested = pool.parallelFor(128, 4, [](size_t, size_t) {}) == 1;
+    });
+    check(callerNested, "parallel range callbacks can nest on the submitter");
     std::atomic<unsigned> visits{0};
     bool propagated = false;
     try {
@@ -58,7 +65,33 @@ template <class Check> void processingTests(Check check) {
             if (lo == 0) throw std::runtime_error("expected worker error");
         });
     } catch (const std::runtime_error &) { propagated = true; }
-    check(propagated && visits > 0, "parallel processing joins work and propagates failures");
+    check(propagated && visits == std::min(pool.count() + 1u, availableHardwareThreads()),
+          "parallel processing joins all lanes and propagates failures");
+    check(pool.submit([] { return 7; }).get() == 7, "the pool accepts work after a batch failure");
+    const V3 eye{218.f,12.f,-143.f};
+    const auto heading=normalized(V3{.42f,-.1f,1.f});
+    const CullingFrustum frustum(cameraVisibilityMatrix(eye,heading,70.f,16.f/9.f,.06f,7400.f),
+                                eye,heading,7400.f);
+    bool sameMasks=true;
+    for (int x=-11;x<=11;++x) for (int z=-8;z<33;++z) {
+        const VisibilityBounds box{eye+V3{float(x)*147.f,float(x*z%19)*8.f,float(z)*260.f},{36.f,23.f,63.f}};
+        const int sides=frustum.clip(box,0x0f),depth=frustum.clip(box,0x30);
+        const int expected=sides<0 || depth<0?CullingFrustum::outside:sides|depth;
+        sameMasks=sameMasks && frustum.clip(box)==expected;
+    }
+    check(sameMasks, "packed frustum planes preserve scalar visibility and child masks");
+    using namespace rf::gfx::dx12;
+    using Clock=std::chrono::steady_clock;
+    struct ScratchPage { size_t size,used; Clock::time_point lastUsed; };
+    const auto reused=Clock::time_point{}+std::chrono::seconds(30);
+    std::vector<ScratchPage> pages{{uploadPageSize,0,{}},{uploadPageSize,0,{}},
+        {uploadPageSize,0,{}},{2u*uploadPageSize,1024,{}},{3u*uploadPageSize,0,{}}};
+    recycleUploadPages(pages,reused);
+    check(pages.size()==3 && pages.back().size==2u*uploadPageSize && !pages.back().used,
+          "the retired upload slot retains its warm pages and recently active large page");
+    recycleUploadPages(pages,reused+uploadPageIdleLimit);
+    check(pages.size()==2 && pages.front().size==uploadPageSize && pages.back().size==uploadPageSize,
+          "a cold upload burst returns its extra pages after the idle limit");
 }
 
 template <class Check> void autofocusGraphicsTests(Check check, rf::gfx::Renderer &renderer) {

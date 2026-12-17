@@ -1,8 +1,10 @@
 #pragma once
+#include <atomic>
 #include <string>
 #include "process_id.hpp"
 #include <fstream>
 #include <jsd/engine.hpp>
+#include "ecs_tests.hpp"
 #include "../src/texture_cpu_cache.hpp"
 inline void runtimeTests(const std::function<void(bool, const char *)> &test) {
     using namespace jsd;
@@ -16,7 +18,7 @@ inline void runtimeTests(const std::function<void(bool, const char *)> &test) {
         cache.stage(2u,0,1u,upload,30.f,false,[gate] { gate.wait(); return 88; });
         cache.stage(3u,0,1u,upload,30.f,false,[] { return -1; });
         cache.remove(2u);
-        const bool bounded=cache.pending()==2u && cache.bytes()==2u*upload && !cache.get(1u,0,1u);
+        const bool bounded=cache.pending()==1u && cache.bytes()==upload && !cache.get(1u,0,1u);
         release.set_value();
         for (int attempts=0;attempts<500 && cache.pending();++attempts) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -24,9 +26,49 @@ inline void runtimeTests(const std::function<void(bool, const char *)> &test) {
         }
         const auto* prepared=cache.get(1u,0,2u);
         test(bounded && !cache.pending() && prepared && *prepared==73 && cache.bytes()==upload,
-             "Texture CPU preparation deduplicates jobs, caps RAM and discards cancelled uploads");
+             "Texture CPU preparation deduplicates jobs, caps RAM and removes cancelled queued work");
         cache.collect(183u);
         test(!cache.get(1u,0,183u) && cache.bytes()==0u,"Texture read-ahead RAM releases stale uploads");
+    }
+    {
+        rf::gfx::detail::PreparedTextureCache<int> cache;
+        std::promise<void> release,visibleStarted;
+        const auto gate=release.get_future().share();
+        const auto visible=visibleStarted.get_future();
+        constexpr std::size_t mib=1024u*1024u;
+        for (unsigned id=1;id<=3u;++id)
+            cache.stage(id,0,1u,20u*mib,200.f+float(id),false,[gate] { gate.wait(); return 4; });
+        cache.stage(10u,0,1u,25u*mib,14.f,true,[&visibleStarted] { visibleStarted.set_value(); return 22; });
+        const bool replaced=cache.bytes()==45u*mib && cache.pending()==2u;
+        cache.collect(1u);
+        const bool promoted=visible.wait_for(std::chrono::seconds(2))==std::future_status::ready;
+        release.set_value();
+        for (int attempts=0;attempts<500 && cache.pending();++attempts) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            cache.collect(2u);
+        }
+        const auto* prepared=cache.get(10u,0,2u);
+        test(replaced && promoted && prepared && *prepared==22,
+             "Visible textures displace speculative reservations and bypass the read-ahead queue");
+    }
+    {
+        rf::gfx::detail::PreparedTextureCache<int> cache;
+        std::promise<void> release;
+        const auto gate=release.get_future().share();
+        std::atomic<bool> staleStarted=false;
+        cache.stage(1u,0,1u,1024u,25.f,true,[gate] { gate.wait(); return 1; });
+        cache.collect(1u);
+        cache.remove(1u);
+        const bool reserved=cache.pending()==1u && cache.bytes()==1024u;
+        cache.stage(2u,0,1u,1024u,90.f,false,[&staleStarted] { staleStarted=true; return 2; });
+        cache.collect(10u);
+        release.set_value();
+        for (int attempts=0;attempts<500 && cache.pending();++attempts) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            cache.collect(10u);
+        }
+        test(reserved && !staleStarted && !cache.pending() && !cache.bytes(),
+             "Unrequested read-ahead expires before scheduling and active cancellation retains its reservation");
     }
     Registry registry;
     auto first = registry.create();
@@ -39,6 +81,7 @@ inline void runtimeTests(const std::function<void(bool, const char *)> &test) {
     registry.emplace<int>(second, 7);
     registry.each<int>([&](Entity e, int &) { registry.destroy(e); });
     test(registry.size() == 0, "ECS iteration tolerates entity removal");
+    ecsStorageTests(test);
     SceneGraph scene;
     int parent = scene.add("parent", rf::compose({2, 0, 0})),
         child = scene.add("child", rf::compose({0, 3, 0}), parent);

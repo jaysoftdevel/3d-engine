@@ -194,7 +194,7 @@ void Scene::lights(Frame& constants,std::span<const Light> sources,const Mat4& v
         projected.push_back(*screen);
     }
     if (lamps.empty()) return;
-    const auto grid=detail::buildLightGrid(projected,width,height,5u,10u,true,1u<<17u,tileRanges,tileIndices);
+    const auto grid=detail::buildLightGrid(projected,width,height,5u,10u,true,1u<<17u,tileRanges,tileIndices,&projection);
     constants.grid={grid.columns,grid.rows,1u<<grid.shift,grid.slices};
     lightUpload.update(gpu,lamps.data(),unsigned(lamps.size()),sizeof(Lamp));
     rangeUpload.update(gpu,tileRanges.data(),unsigned(tileRanges.size()),sizeof(tileRanges.front()));
@@ -203,6 +203,7 @@ void Scene::lights(Frame& constants,std::span<const Light> sources,const Mat4& v
     stats.lightClusters=unsigned(tileRanges.size());
     stats.lightTileReferences=unsigned(grid.references);
     stats.lightClusterDepthSlices=grid.slices;
+    stats.maxLightsPerCluster=grid.peakLights;
 }
 
 void Scene::beginTiming(std::uint64_t id) {
@@ -343,7 +344,8 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     const float density=env.aerial.extinctionPerMetre>0.f?env.aerial.extinctionPerMetre:
         env.fogDensity*settings.fogDensity*.09f;
     constants.fog=rgba(env.aerial.extinctionPerMetre>0.f?env.aerial.albedo:env.skyColor,density);
-    constants.viewport={float(width),float(height),1.f/float(width),1.f/float(height)};
+    constants.viewport={float(width),float(height),1.f/float(width),
+        std::max(1.f,float(height)/float(outputHeight))};
     constants.depthRange={cam.nearPlane,cameraFar,shadowEdge?2.f*shadowRange/float(shadowEdge):0.f,
         settings.fogHeightFalloff*.14f};
     const CullingFrustum frustum(projection*view),shadowFrustum(lightMatrix);
@@ -359,7 +361,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         if (draw.surfaceDamage.marks.value) box.halfExtent+=V3{.5f,.5f,.5f};
         const auto d=dot(box.center-cam.position,cam.direction);
         const auto range=draw.viewDistanceOverride>0.f?draw.viewDistanceOverride:settings.viewDistance;
-        const Candidate candidate{&draw,&mesh,basis,box,d};
+        const Candidate candidate{&draw,&mesh,basis,d};
         const bool solid=draw.material.alphaMode<AlphaMode::Blend;
         if (draw.drawInCamera && box.distanceSquared(cam.position)<=range*range && frustum.intersects(box))
             (solid?pass.opaque:pass.transparent).push_back(candidate);
@@ -367,10 +369,10 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         if (shadowEdge && solid && draw.material.castShadow && !draw.shadowLightId && shadowFrustum.intersects(box))
             pass.casters.push_back(candidate);
     }
-    std::ranges::sort(pass.opaque,[](const Candidate& a,const Candidate& b) {
-        const auto& x=a.draw->material; const auto& y=b.draw->material;
-        return std::tuple{x.albedoTexture.value,x.normalTexture.value,a.depth}<
-            std::tuple{y.albedoTexture.value,y.normalTexture.value,b.depth};
+    std::ranges::sort(pass.opaque,std::less{},[](const Candidate& item) {
+        const auto& m=item.draw->material;
+        return std::tuple{m.albedoTexture.value,m.normalTexture.value,m.ormTexture.value,m.emissiveTexture.value,
+            m.doubleSided,item.depth};
     });
     std::ranges::stable_sort(pass.transparent,[](const Candidate& a,const Candidate& b) { return a.depth>b.depth; });
     if (!preview) pass.lights(constants,lights,view,projection,width,height,stats);
@@ -394,11 +396,41 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         const auto found=textures.find(id.value);
         return found==textures.end()?textures.at(fallback.value):found->second;
     };
+    std::array<TextureId,4> boundMaps{};
+    const Texture* boundNormal=nullptr;
+    ID3D11RasterizerState* boundRaster=nullptr;
+    const Mesh* boundMesh=nullptr;
+    std::optional<TextureId> boundCutout;
+    std::optional<bool> boundShadowMode;
     const auto draw=[&](const Candidate& item,bool casting) {
         const auto& model=item.model;
         const auto& m=item.draw->material;
-        const auto& base=map(m.albedoTexture,white);
-        const auto& normal=map(m.normalTexture,flatNormal);
+        const bool cutout=casting && m.alphaMode==AlphaMode::Mask;
+        if (casting) {
+            if (boundShadowMode!=cutout) {
+                ctx.PSSetShader(cutout?pass.maskShadow.Get():nullptr,nullptr,0);
+                boundShadowMode=cutout;
+            }
+            if (cutout && boundCutout!=m.albedoTexture) {
+                ctx.PSSetShaderResources(0,1,map(m.albedoTexture,white).view.GetAddressOf());
+                boundCutout=m.albedoTexture;
+            }
+        } else {
+            const std::array maps{m.albedoTexture,m.normalTexture,m.ormTexture,m.emissiveTexture};
+            if (!boundNormal || maps!=boundMaps) {
+                boundNormal=&map(m.normalTexture,flatNormal);
+                ID3D11ShaderResourceView* views[]{map(m.albedoTexture,white).view.Get(),boundNormal->view.Get(),
+                    map(m.ormTexture,white).view.Get(),map(m.emissiveTexture,white).view.Get()};
+                ctx.PSSetShaderResources(0,4,views);
+                boundMaps=maps;
+            }
+            auto* raster=settings.wireframe && !preview?pass.wire.Get():
+                m.doubleSided?pass.raster.Get():pass.cull.Get();
+            if (raster!=boundRaster) {
+                ctx.RSSetState(raster);
+                boundRaster=raster;
+            }
+        }
         const auto& shape=item.draw->surfaceDamage;
         std::size_t markCount=0;
         if (shape.marks.value) {
@@ -414,30 +446,22 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         }
         const auto id=item.draw->mesh;
         const float sprite=id==particlesMesh?1.f:id==glowsMesh?2.f:0.f;
-        const Instance instance{model,normalMatrix(model),rgba(m.albedo),rgba(m.emissive,m.filterDistantEmission?1.f:0.f),
+        const auto normals=!casting || (cutout && m.projection==TextureProjection::Triplanar)?normalMatrix(model):Mat4{};
+        const Instance instance{model,normals,rgba(m.albedo),rgba(m.emissive,m.filterDistantEmission?1.f:0.f),
             {m.roughness,m.metallic,std::clamp(m.wetness+m.clearcoat*.65f,0.f,1.f),m.diffuseWrap},
-            {float(m.alphaMode),m.receiveShadow?1.f:0.f,m.alphaCutoff,normal.normalXY?1.f:0.f},
+            {float(m.alphaMode),m.receiveShadow?1.f:0.f,m.alphaCutoff,!casting && boundNormal->normalXY?1.f:0.f},
             {m.textureScale,m.depthBias,m.normalTexture.value?m.normalScale:0.f,float(m.projection)},
             {float(markCount),sprite,item.draw->tireContact.radius,item.draw->tireContact.compression},
             {m.windStrength,m.windWeightFromAlpha?1.f:0.f,float(m.waterMotion),m.waveStrength}};
         ctx.UpdateSubresource(pass.object.Get(),0,nullptr,&instance,0,0);
-        if (casting) {
-            const bool cutout=m.alphaMode==AlphaMode::Mask;
-            ctx.PSSetShader(cutout?pass.maskShadow.Get():nullptr,nullptr,0);
-            if (cutout) ctx.PSSetShaderResources(0,1,base.view.GetAddressOf());
-        } else {
-            ID3D11ShaderResourceView* views[]{base.view.Get(),normal.view.Get(),map(m.ormTexture,white).view.Get(),
-                map(m.emissiveTexture,white).view.Get()};
-            ctx.PSSetShaderResources(0,4,views);
-            ctx.RSSetState(settings.wireframe && !preview?pass.wire.Get():
-                m.doubleSided?pass.raster.Get():pass.cull.Get());
+        if (boundMesh!=item.mesh) {
+            constexpr UINT stride=sizeof(Vertex),offset=0;
+            ctx.IASetVertexBuffers(0,1,item.mesh->vertices.GetAddressOf(),&stride,&offset);
+            if (item.mesh->indices) ctx.IASetIndexBuffer(item.mesh->indices.Get(),DXGI_FORMAT_R32_UINT,0);
+            boundMesh=item.mesh;
         }
-        constexpr UINT stride=sizeof(Vertex),offset=0;
-        ctx.IASetVertexBuffers(0,1,item.mesh->vertices.GetAddressOf(),&stride,&offset);
-        if (item.mesh->indices) {
-            ctx.IASetIndexBuffer(item.mesh->indices.Get(),DXGI_FORMAT_R32_UINT,0);
-            ctx.DrawIndexed(item.mesh->count,0,0);
-        } else ctx.Draw(item.mesh->count,0);
+        if (item.mesh->indices) ctx.DrawIndexed(item.mesh->count,0,0);
+        else ctx.Draw(item.mesh->count,0);
         if (!preview) {
             ++stats.drawCalls;
             if (!casting) {
@@ -465,6 +489,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     ctx.ClearDepthStencilView(depth.depth.Get(),D3D11_CLEAR_DEPTH,0.f,0);
     ctx.OMSetDepthStencilState(pass.off.Get(),0);
     ctx.RSSetState(pass.raster.Get());
+    boundRaster=pass.raster.Get();
     place(0,0,width,height);
     ctx.IASetInputLayout(nullptr);
     ctx.VSSetShader(pass.fullscreen.Get(),nullptr,0);

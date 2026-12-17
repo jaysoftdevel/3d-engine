@@ -105,6 +105,13 @@ struct TemporalState {
     bool valid{};
 };
 
+struct ReflectionHistory {
+    std::array<ColorTarget,2> traces;
+    Float4 reprojection;
+    unsigned slot{};
+    bool valid{};
+};
+
 struct SceneState {
     Device& gpu;
     PipelineCache cache;
@@ -112,7 +119,8 @@ struct SceneState {
     SceneTargets scene,preview;
     SunTarget sun,sunFar;
     ColorTarget bloomPrefilterTarget,bloomTarget,motionFiltered;
-    ColorTarget reflectionSurface,reflectionTrace;
+    ColorTarget reflectionSurface;
+    ReflectionHistory reflections;
     FroxelTarget froxels;
     ComPtr<ID3D12RootSignature> root;
     std::array<ComPtr<ID3D12PipelineState>,16> meshPipelines;

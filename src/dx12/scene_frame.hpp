@@ -35,11 +35,12 @@ struct Frame {
     Uint4 resources,displayModes,lightGrid;
     Uint4 sceneFeatures{noIndex,0u,noIndex,noIndex}; // readable depth, contact quality, reflection surface and trace SRVs
     Mat4 previousViewProjection;
-    Float4 temporalOptions; // current jitter UV, history weight, reserved
+    Float4 temporalOptions; // current jitter UV, history weight, camera near plane
     Uint4 temporalResources{noIndex,noIndex,noIndex,0u}; // motion, previous history, sharp HDR SRVs and TAA flag
     Uint4 froxelGrid;
     Float4 froxelOptions;
-    Uint4 reflectionOptions; // ray quality, trace width, trace height, reserved
+    Uint4 reflectionOptions{0u,0u,0u,noIndex}; // ray quality, trace width, trace height, previous trace SRV
+    Float4 reflectionReprojection; // previous jitter UV
     Float4 postLens; // focus depth, circle scale in pixels, maximum blur radius, near / far
     Float4 postLensRange; // near depth, tap limit, physical lens flag, reserved
     Float4 postMotion; // shutter fraction, radius in 1080p pixels, tap limit, reserved
@@ -53,7 +54,7 @@ struct Frame {
     Float4 celestialOptions; // moon intensity, authored solar disc, star seed, reserved
     Float4 starBasisX,starBasisY,starBasisZ;
 };
-static_assert(sizeof(Instance)==416 && sizeof(Frame)==1040);
+static_assert(sizeof(Instance)==416 && sizeof(Frame)==1056);
 static_assert(sizeof(SceneLight)==96);
 
 inline Float4 vector4(V3 v,float w=0.f) { return {v.x,v.y,v.z,w}; }

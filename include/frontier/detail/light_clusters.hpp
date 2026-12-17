@@ -2,7 +2,6 @@
 
 #include "light_bounds.hpp"
 
-#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -13,31 +12,44 @@ struct ProjectedLight {
     unsigned index;
     std::array<float,4> screen;
     float nearDepth, farDepth;
+    std::optional<std::array<float,4>> viewEdges{};
 };
+
+inline std::array<float,4> projectLightRectangle(const std::array<float,4>& edges,const Mat4& projection,
+    float front,float back) {
+    const float reciprocalFront=1.f/(projection.m[15]-projection.m[11]*front);
+    const float reciprocalBack=1.f/(projection.m[15]-projection.m[11]*back);
+    const auto screen=[&](float minimum,float maximum,float scale,float skew,float translation) {
+        const auto [lowValue,highValue]=std::minmax({minimum*scale,maximum*scale});
+        const float frontShift=translation-front*skew,backShift=translation-back*skew;
+        const float low=std::min((lowValue+frontShift)*reciprocalFront,(lowValue+backShift)*reciprocalBack);
+        const float high=std::max((highValue+frontShift)*reciprocalFront,(highValue+backShift)*reciprocalBack);
+        return std::array{low-1.e-5f,high+1.e-5f};
+    };
+    const auto x=screen(edges[0],edges[2],projection.m[0],projection.m[8],projection.m[12]);
+    const auto y=screen(edges[1],edges[3],projection.m[5],projection.m[9],projection.m[13]);
+    return {x[0],y[0],x[1],y[1]};
+}
+
+inline bool visibleLightRectangle(const std::array<float,4>& rectangle) {
+    return rectangle[0]<=1.f && rectangle[1]<=1.f && rectangle[2]>=-1.f && rectangle[3]>=-1.f;
+}
 
 inline std::optional<ProjectedLight> projectLightVolume(unsigned index,const VisibilityBounds& volume,
     const Mat4& projection,float nearPlane,float farPlane) {
-    const float front=std::max(nearPlane,-volume.center.z-volume.halfExtent.z);
-    const float back=std::min(farPlane,-volume.center.z+volume.halfExtent.z);
+    const auto low=volume.center-volume.halfExtent,high=volume.center+volume.halfExtent;
+    const float front=std::max(nearPlane,-high.z),back=std::min(farPlane,-low.z);
     if (front>back) return {};
-    const auto screen=[&](float center,float extent,float scale,float skew,float translation) {
-        float low=std::numeric_limits<float>::max(),high=std::numeric_limits<float>::lowest();
-        for (const float value:{center-extent,center+extent}) for (const float depth:{front,back}) {
-            const float edge=(value*scale-depth*skew+translation)/(projection.m[15]-projection.m[11]*depth);
-            low=std::min(low,edge);
-            high=std::max(high,edge);
-        }
-        return std::array{low-1.e-5f,high+1.e-5f};
-    };
-    const auto x=screen(volume.center.x,volume.halfExtent.x,projection.m[0],projection.m[8],projection.m[12]);
-    const auto y=screen(volume.center.y,volume.halfExtent.y,projection.m[5],projection.m[9],projection.m[13]);
-    if (x[1]<-1.f || x[0]>1.f || y[1]<-1.f || y[0]>1.f) return {};
-    return ProjectedLight{index,{x[0],y[0],x[1],y[1]},front,back};
+    const std::array edges{low.x,low.y,high.x,high.y};
+    const auto rectangle=projectLightRectangle(edges,projection,front,back);
+    if (!visibleLightRectangle(rectangle)) return {};
+    return ProjectedLight{index,rectangle,front,back,edges};
 }
 
 struct LightGrid {
     unsigned columns, rows, shift, slices;
     std::size_t references;
+    unsigned peakLights;
 };
 
 inline unsigned lightDepthSlice(float viewDepth,unsigned slices) {
@@ -46,20 +58,45 @@ inline unsigned lightDepthSlice(float viewDepth,unsigned slices) {
 
 inline LightGrid buildLightGrid(std::span<const ProjectedLight> lights,unsigned width,unsigned height,
     unsigned tileShift,unsigned slices,bool topDown,std::size_t referenceBudget,
-    std::vector<std::array<unsigned,2>>& ranges,std::vector<unsigned>& indices) {
+    std::vector<std::array<unsigned,2>>& ranges,std::vector<unsigned>& indices,const Mat4* projection=nullptr) {
     referenceBudget=std::max({std::size_t{1},referenceBudget,lights.size()});
     slices=std::min(slices,unsigned(referenceBudget/std::max(std::size_t{1},lights.size())));
     struct Span { unsigned x0,x1,y0,y1,z0,z1; };
-    unsigned columns,rows;
-    const auto span=[&](const ProjectedLight& light) {
-        const auto tile=[&](float ndc,unsigned resolution,unsigned count) {
-            const auto pixel=unsigned(std::clamp(ndc*.5f+.5f,0.f,1.f)*float(resolution));
-            return std::min(count-1u,pixel>>tileShift);
+    struct PixelSpan { Span pixels; unsigned light; };
+    // Keep scratch capacity on the render thread. Building grids for different
+    // views is sequential on that thread, and each view rebuilds the spans.
+    thread_local std::vector<PixelSpan> spans;
+    spans.clear();
+    const auto append=[&](unsigned light,const std::array<float,4>& screen,unsigned z0,unsigned z1) {
+        const auto pixel=[](float ndc,unsigned resolution) {
+            return std::min(resolution-1u,unsigned(std::clamp(ndc*.5f+.5f,0.f,1.f)*float(resolution)));
         };
-        const auto [left,bottom,right,top]=light.screen;
-        return Span{tile(left,width,columns),tile(right,width,columns),
-            tile(topDown?-top:bottom,height,rows),tile(topDown?-bottom:top,height,rows),
-            lightDepthSlice(light.nearDepth,slices),lightDepthSlice(light.farDepth,slices)};
+        const auto [left,bottom,right,top]=screen;
+        spans.push_back({{pixel(left,width),pixel(right,width),pixel(topDown?-top:bottom,height),
+            pixel(topDown?-bottom:top,height),z0,z1},light});
+    };
+    for (const auto& light:lights) {
+        const bool tighten=slices>1u && projection && projection->m[11]!=0.f && light.viewEdges;
+        // Allow for rounding differences in the shader's logarithmic slice selection.
+        constexpr float depthSlack=2.e-6f;
+        const unsigned z0=lightDepthSlice(light.nearDepth*(1.f-depthSlack),slices);
+        const unsigned z1=lightDepthSlice(light.farDepth*(1.f+depthSlack),slices);
+        if (!tighten || z0==z1) {
+            append(light.index,light.screen,z0,z1);
+            continue;
+        }
+        for (unsigned z=z0;z<=z1;++z) {
+            const float sliceFront=z?std::max(light.nearDepth,std::ldexp(1.f,int(z))*(1.f-depthSlack)):light.nearDepth;
+            const float sliceBack=z+1u<slices?std::min(light.farDepth,std::ldexp(1.f,int(z+1u))*(1.f+depthSlack)):light.farDepth;
+            if (sliceFront>sliceBack) continue;
+            const auto screen=projectLightRectangle(*light.viewEdges,*projection,sliceFront,sliceBack);
+            if (visibleLightRectangle(screen)) append(light.index,screen,z,z);
+        }
+    }
+    unsigned columns,rows;
+    const auto span=[&](const PixelSpan& bin) {
+        const auto b=bin.pixels;
+        return Span{b.x0>>tileShift,b.x1>>tileShift,b.y0>>tileShift,b.y1>>tileShift,b.z0,b.z1};
     };
     std::size_t count,cells;
     for (;;) {
@@ -68,7 +105,7 @@ inline LightGrid buildLightGrid(std::span<const ProjectedLight> lights,unsigned 
         rows=(height+edge-1u)/edge;
         cells=std::size_t(columns)*rows*slices;
         count=0;
-        for (const auto& light:lights) {
+        for (const auto& light:spans) {
             const auto b=span(light);
             count+=std::size_t(b.x1-b.x0+1u)*(b.y1-b.y0+1u)*(b.z1-b.z0+1u);
         }
@@ -79,24 +116,25 @@ inline LightGrid buildLightGrid(std::span<const ProjectedLight> lights,unsigned 
     }
     ranges.assign(cells,{0u,0u});
     const auto visit=[&](auto&& record) {
-        for (const auto& light:lights) {
+        for (const auto& light:spans) {
             const auto b=span(light);
             for (unsigned z=b.z0;z<=b.z1;++z) for (unsigned y=b.y0;y<=b.y1;++y) {
                 auto* first=ranges.data()+(std::size_t(z)*rows+y)*columns+b.x0;
-                for (unsigned x=b.x0;x<=b.x1;++x,++first) record(*first,light.index);
+                for (unsigned x=b.x0;x<=b.x1;++x,++first) record(*first,light.light);
             }
         }
     };
     visit([](auto& range,unsigned) { ++range[1]; });
-    unsigned offset=0;
+    unsigned offset=0,peakLights=0;
     for (auto& range:ranges) {
+        peakLights=std::max(peakLights,range[1]);
         range[0]=offset;
         offset+=range[1];
         range[1]=0;
     }
     indices.resize(std::max(std::size_t{1},count));
     visit([&](auto& range,unsigned light) { indices[range[0]+range[1]++]=light; });
-    return {columns,rows,tileShift,slices,count};
+    return {columns,rows,tileShift,slices,count,peakLights};
 }
 
 } // namespace rf::gfx::detail

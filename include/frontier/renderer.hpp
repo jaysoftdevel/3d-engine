@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.121";
+inline constexpr const char *Version = "0.5.122";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;

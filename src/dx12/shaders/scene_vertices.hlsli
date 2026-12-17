@@ -108,10 +108,12 @@ SceneVertex worldVertex(VertexInput input, uint instanceID) {
 
 SceneVertex sceneVs(VertexInput input, uint instanceID : SV_InstanceID) {
     SceneVertex output = worldVertex(input, instanceID);
-    float bias = instances[output.instance].movement.w;
-    // Scale by floating-point depth precision. A fixed NDC delta grows into
-    // metres at the far end of reversed-Z and pulls overlays through other surfaces.
-    output.position.z += min(max(bias, 0.0), 4.0) * abs(output.position.z) * 9.53674316e-7;
+    float bias = clamp(instances[output.instance].movement.w, 0.0, 4.0);
+    // At most a few depth bits and three millimetres per bias unit in view
+    // space. A floating-point-scaled bias alone still grows with distance.
+    float precision = abs(output.position.z) * 9.53674316e-7;
+    float worldCap = 0.003 * temporalOptions.w / max(output.position.w, 0.001);
+    output.position.z += bias * min(precision, worldCap);
     return output;
 }
 

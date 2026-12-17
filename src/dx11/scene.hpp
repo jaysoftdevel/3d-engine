@@ -29,7 +29,6 @@ struct Candidate {
     const Draw* draw;
     const Mesh* mesh;
     Mat4 model;
-    VisibilityBounds bounds;
     float depth;
 };
 struct StructuredUpload {

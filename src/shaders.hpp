@@ -193,12 +193,22 @@ float panelWear(ivec2 damage,vec3 point,inout vec3 base,inout float rough,inout 
     return clamp(max(wear.x*.82,wear.z+wear.w*.28),0.,1.);
 }
 )GLSL";
+inline constexpr char overlayDepth[]=R"GLSL(
+uniform float overlayBias,overlayNear;
+vec4 offsetOverlay(vec4 clip){
+    float bias=clamp(overlayBias,0.,4.);
+    // Bound a D24-sized offset by the projected depth of a physical gap.
+    float w=max(clip.w,.001);
+    clip.z-=bias*min(w*1.1920929e-7,.006*overlayNear/w);
+    return clip;
+}
+)GLSL";
 inline const std::string meshVertex = std::string(R"GLSL(#version 460 core
 layout(location=0)in vec3 position;layout(location=1)in vec3 normal;layout(location=2)in vec4 color;layout(location=3)in vec2 uv;
 layout(location=4)in mat4 model;layout(location=8)in mat4 previousModel;layout(location=12)in vec4 instanceColor;
 layout(location=13)in vec4 normalX;layout(location=14)in vec4 normalY;layout(location=15)in vec4 normalZ;
 invariant gl_Position;uniform float windStrength,windTime;uniform int windWeightFromAlpha;uniform vec3 windVector;uniform mat4 vp,previousVP,view,previousView;out vec3 N,P,L;out vec4 tint,currentClip,previousClip;out vec2 texcoord;out vec2 linearDepths;flat out ivec2 panelDamage;
-)GLSL") + vertexWater + vertexTire + vertexPanelMarks + R"GLSL(
+)GLSL") + vertexWater + vertexTire + vertexPanelMarks + overlayDepth + R"GLSL(
 void main() {
     vec3 positionLocal=position,localNormal=normal;
     panelDamage=ivec2(-1,0);
@@ -241,7 +251,7 @@ void main() {
     currentClip=vp*world;
     previousClip=previousVP*old;
     linearDepths=vec2(-(previousView*old).z,-(view*world).z);
-    gl_Position=currentClip;
+    gl_Position=offsetOverlay(currentClip);
 }
 )GLSL";
 // The depth pass applies the same world displacement as the color pass.
@@ -250,7 +260,7 @@ layout(location=0)in vec3 position;layout(location=2)in vec4 color;layout(locati
 layout(location=4)in mat4 model;layout(location=12)in vec4 instanceColor;
 layout(location=13)in vec4 normalX;layout(location=14)in vec4 normalY;
 invariant gl_Position;uniform mat4 vp;uniform float windStrength,windTime;uniform int windWeightFromAlpha;out vec2 texcoord;out vec4 tint;flat out int instanceIndex;
-)GLSL") + vertexWater + vertexTire + vertexPanelMarks + R"GLSL(
+)GLSL") + vertexWater + vertexTire + vertexPanelMarks + overlayDepth + R"GLSL(
 void main() {
     vec3 positionLocal=position,unusedNormal=vec3(0,1,0);
     if(normalX.w<0.) positionLocal=damagedPanel(position,int(-normalX.w)-1,unusedNormal);
@@ -266,7 +276,7 @@ void main() {
         world.y+=wavesAt(world.xyz,windTime).x;
         texcoord+=waterUv(windTime);
     }
-    gl_Position=vp*world;
+    gl_Position=offsetOverlay(vp*world);
     tint=color*instanceColor;
     if (windWeightFromAlpha!=0) tint.a=instanceColor.a;
     instanceIndex=gl_InstanceID;
@@ -297,6 +307,12 @@ inline constexpr char emissionFilter[] =
 #undef JSD_EMISSION_TEXT
 
 inline constexpr char isotropicEmission[] = R"GLSL(
+uniform float emissionPresentationScale;
+float emissionFootprint(vec3 position, vec3 eye) {
+    vec3 delta=position-eye;
+    return distantEmissionScale(dot(delta,delta),max(length(dFdx(position)),length(dFdy(position))),
+        emissionPresentationScale);
+}
 vec4 footprintSample(sampler2D image, vec2 uv, vec2 dx, vec2 dy, float footprint) {
     if (footprint<=1.) return textureGrad(image,uv,dx,dy);
     vec2 resolution=vec2(textureSize(image,0));
@@ -354,8 +370,7 @@ if(localLightCount>0){
 }
 vec3 e=emissive*surfaceEmission();
 if(hasEmissive!=0){
- vec3 delta=P-eye;
- float footprint=filterDistantEmission!=0?distantEmissionScale(dot(delta,delta)):1.;
+ float footprint=filterDistantEmission!=0?emissionFootprint(P,eye):1.;
  e*=footprintSample(emissiveMap,uv,dFdx(uv),dFdy(uv),footprint).rgb;
 }
 lit+=e;
@@ -681,8 +696,7 @@ vec3 local=localLighting(base,n,v,r,metal);
  direct=vec4(clamp(local,vec3(0),vec3(60000)),scatterCode);lit+=local;reservoir=reservoirResult;
 vec3 e=emissive*surfaceEmission()*roomShade;
 if(hasEmissive!=0){
- vec3 delta=P-eye;
- float footprint=filterDistantEmission!=0?distantEmissionScale(dot(delta,delta)):1.;
+ float footprint=filterDistantEmission!=0?emissionFootprint(P,eye):1.;
  e*=mappedFiltered(emissiveMap,footprint).rgb;
 }
 lit+=e;

@@ -122,20 +122,32 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     // Keep the material attachment and ray budget bounded even at extreme supersampling scales.
     const bool reflections=frame.reflectionOptions[0]!=0 && !queue.opaque.empty() &&
         std::size_t(targets.width)*targets.height<=detail::reflectionSurfacePixels;
+    auto& reflectionHistory=state.reflections;
+    const bool preserveTrace=reflections && motionBuffer &&
+        frame.reflectionOptions[0]>=static_cast<unsigned>(Quality::High);
     if (reflections) {
         state.reflectionSurface.ensure(gpu,targets.width,targets.height,reflectionSurfaceFormat);
         const auto halfWidth=(targets.width+1u)/2u,halfHeight=(targets.height+1u)/2u;
         const float traceScale=std::min({1.f,1280.f/float(halfWidth),720.f/float(halfHeight)});
         const auto traceWidth=std::max(1u,static_cast<unsigned>(float(halfWidth)*traceScale));
         const auto traceHeight=std::max(1u,static_cast<unsigned>(float(halfHeight)*traceScale));
-        state.reflectionTrace.ensure(gpu,traceWidth,traceHeight);
+        const auto& previous=reflectionHistory.traces[reflectionHistory.slot];
+        if (preserveTrace && reflectionHistory.valid && state.temporal.valid &&
+            previous.width==traceWidth && previous.height==traceHeight) {
+            frame.reflectionOptions[3]=previous.srv.index;
+            frame.reflectionReprojection=reflectionHistory.reprojection;
+        }
+        reflectionHistory.slot=preserveTrace?1u-reflectionHistory.slot:0u;
+        auto& current=reflectionHistory.traces[reflectionHistory.slot];
+        current.ensure(gpu,traceWidth,traceHeight);
+        if (!preserveTrace) reflectionHistory.traces[1].release(gpu);
         frame.sceneFeatures[2]=state.reflectionSurface.srv.index;
-        frame.sceneFeatures[3]=state.reflectionTrace.srv.index;
+        frame.sceneFeatures[3]=current.srv.index;
         frame.reflectionOptions[1]=traceWidth;
         frame.reflectionOptions[2]=traceHeight;
     } else if (&targets==&state.scene && frame.reflectionOptions[0]==0) {
         state.reflectionSurface.release(gpu);
-        state.reflectionTrace.release(gpu);
+        for (auto& trace:reflectionHistory.traces) trace.release(gpu);
     }
     if (frame.bloomOptions[1]>.001f) {
         const auto w=(static_cast<unsigned>(width)+1u)/2u,h=(static_cast<unsigned>(height)+1u)/2u;
@@ -272,7 +284,7 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     if (stats) gpu.timestamp(TimingPoint::Reflections);
     if (reflections) {
         gpu.transition(targets.hdr.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        drawFullscreenTarget(gpu,state.reflectionTrace,state.traceReflection.Get());
+        drawFullscreenTarget(gpu,reflectionHistory.traces[reflectionHistory.slot],state.traceReflection.Get());
         gpu.transition(targets.hdr.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
         commands->OMSetRenderTargets(1,&color,FALSE,nullptr);
         viewport(commands,0,0,static_cast<int>(targets.width),static_cast<int>(targets.height));
@@ -284,6 +296,10 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
             stats->postPasses+=2;
             stats->screenReflectionPasses=2;
         }
+    }
+    if (&targets==&state.scene) {
+        reflectionHistory.valid=preserveTrace;
+        reflectionHistory.reprojection=frame.temporalOptions;
     }
     if (stats) gpu.timestamp(TimingPoint::Transparency);
     renderBatches(state,queue.transparent,ScenePass::Color,stats);

@@ -283,12 +283,6 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
     stats.preparationMilliseconds = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started).count();
 }
-void Renderer::Impl::setDepthBias(float bias) {
-    if (bias>0.f) {
-        gl.Enable(0x8037); // GL_POLYGON_OFFSET_FILL
-        gl.PolygonOffset(0.f,-bias);
-    } else gl.Disable(0x8037);
-}
 void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, bool transparent,
                                   bool depthOnly,std::span<const std::size_t> subset) {
     common(p, matrix);
@@ -318,7 +312,6 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
     const auto planes=gpuPass?frustumPlanes(matrix):FrustumPlanes{};
     const bool bindlessPass = p == sceneProgram && bindlessActive() && !shadow && !depthOnly;
     const bool refractionPass = transparent && p == surfaceProgram() && refractionActive();
-    float depthBias=0.f;
     const auto sameDepthState=[](const Material& a,const Material& b) {
         return a.alphaMode==AlphaMode::Opaque && b.alphaMode==AlphaMode::Opaque &&
             a.windStrength==b.windStrength && a.windWeightFromAlpha==b.windWeightFromAlpha &&
@@ -342,10 +335,6 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             gl.DepthMask(!opaque);
         }
         const auto& surface=first->source->material;
-        if (!shadow && surface.depthBias!=depthBias) {
-            depthBias=surface.depthBias;
-            setDepthBias(depthBias);
-        }
         unsigned shader=useVirtual && surface.virtualTexture.value?unsigned(virtualSceneProgram):p;
         if (useCompactOpaque && surface.alphaMode==AlphaMode::Opaque) {
             // Only solid fragments may write depth before shading. Masked leaves and grilles
@@ -368,6 +357,8 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         if (!boundMaterial || (!std::equal(first->key.begin(),first->key.end()-1,boundMaterial->key.begin()) &&
             !((depthOnly || shadow) && sameDepthState(surface,boundMaterial->source->material)))) {
             material(shader,surface);
+            if (depthOnly && shader==shadowProgram && !shadow && !probeCapture)
+                scalar(shader,"overlayBias",surface.depthBias);
             boundMaterial=first;
         }
         if (transparent && p == surfaceProgram())
@@ -476,7 +467,6 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         }
         first = nullptr;
     }
-    if (depthBias>0.f) setDepthBias(0.f);
     if (lateDepth) {
         gl.DepthFunc(0x0201);
         gl.DepthMask(1);

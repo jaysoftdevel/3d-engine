@@ -292,7 +292,7 @@ SceneState::~SceneState() {
         if (bloomTarget.color) gpu.retire(std::move(bloomTarget.color),bloomTarget.srv);
         motionFiltered.release(gpu);
         reflectionSurface.release(gpu);
-        reflectionTrace.release(gpu);
+        for (auto& trace:reflections.traces) trace.release(gpu);
     } catch (...) {}
 }
 

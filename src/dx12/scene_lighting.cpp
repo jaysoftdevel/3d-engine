@@ -36,14 +36,13 @@ void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights
     if (bounds.empty()) return;
     const bool depthSlices=projection.m[11]!=0.f && bounds.size()>3u;
     const auto grid=detail::buildLightGrid(bounds,targets.width,targets.height,5u,depthSlices?12u:1u,true,
-        1u<<20u,queue.tileRanges,queue.tileLights);
+        1u<<20u,queue.tileRanges,queue.tileLights,&projection);
     frame.lightGrid={grid.columns,grid.rows,1u<<grid.shift,grid.slices};
     if (stats) {
         stats->lightClusterDepthSlices=grid.slices;
         stats->lightTileReferences=static_cast<unsigned>(grid.references);
         stats->lightClusters=static_cast<unsigned>(queue.tileRanges.size());
-        for (const auto& range:queue.tileRanges)
-            stats->maxLightsPerCluster=std::max(stats->maxLightsPerCluster,range[1]);
+        stats->maxLightsPerCluster=std::max(stats->maxLightsPerCluster,grid.peakLights);
     }
 }
 

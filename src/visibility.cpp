@@ -69,17 +69,12 @@ void Renderer::Impl::drawVisibility() {
         std::vector<GpuInstance> instances;
         std::vector<VisibilityDraw> draws;
     } group;
-    float depthBias=0.f;
     const auto flush = [&] {
         if (!group.first)
             return;
         const auto &first = *group.first;
         integer(visibilityProgram, "batchId", int(visibilityBatches.size() + 1));
         material(visibilityProgram, first.source->material);
-        if (depthBias!=first.source->material.depthBias) {
-            depthBias=first.source->material.depthBias;
-            setDepthBias(depthBias);
-        }
         drawInstances(group.level ? first.mesh->lods[group.level - 1] : *first.mesh, group.instances, false);
         stats.visibilityDraws += unsigned(group.draws.size());
         ++stats.visibilityBatches;
@@ -109,7 +104,6 @@ void Renderer::Impl::drawVisibility() {
         group.draws.push_back({unsigned(index), draw.source->objectId, draw.instance});
     }
     flush();
-    if (depthBias>0.f) setDepthBias(0.f);
     countDraws = counted;
     visibilityInvVp = invVp;
     visibilityEye = camera.position;

@@ -73,11 +73,12 @@ cbuffer Frame : register(b0) {
     uint4 lightGrid;            // columns, rows, pixels per tile, depth slice count
     uint4 sceneFeatures;        // readable depth SRV, contact quality, reflection surface and trace SRVs
     column_major float4x4 previousViewProjection;
-    float4 temporalOptions;
+    float4 temporalOptions;    // current jitter UV, history weight, camera near plane
     uint4 temporalResources;
     uint4 froxelGrid;           // XY columns, depth slices, integration SRV
     float4 froxelOptions;       // range, logarithmic near scale, region count, unused
-    uint4 reflectionOptions;   // ray quality, trace width, trace height, reserved
+    uint4 reflectionOptions;   // ray quality, trace width, trace height, previous trace SRV
+    float4 reflectionReprojection; // previous jitter UV
     float4 postLens;           // focus depth, circle scale, maximum blur radius, near / far
     float4 postLensRange;      // near depth, tap limit, physical lens flag, reserved
     float4 postMotion;        // shutter fraction, radius in 1080p pixels, tap limit, reserved

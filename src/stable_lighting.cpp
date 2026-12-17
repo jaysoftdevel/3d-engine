@@ -47,17 +47,21 @@ void main(){
   sum+=c.rgb*weight;count+=weight;
  }
  vec3 filtered=sum/count;
- vec4 mv=texture(motion,texcoord);
+ vec4 mv=at(motion,ivec2(texcoord*vec2(textureSize(motion,0))));
  vec2 prev=texcoord-mv.xy;
- if(valid!=0&&all(greaterThan(prev,vec2(0)))&&all(lessThan(prev,vec2(1)))){
+ if(valid!=0&&mv.z>0.&&all(greaterThan(prev,vec2(0)))&&all(lessThan(prev,vec2(1)))){
   ivec2 pp=ivec2(prev*vec2(textureSize(prior,0)));
   vec4 last=at(prior,pp);
   vec4 held=at(history,pp);
   if(last.a>0.&&abs(last.a-mv.z)<max(.065,abs(mv.z)*.014)&&dot(n,last.rgb*2.-1.)>.90&&abs(held.a-sampleValue.a)<.13){
    float reactive=step(.5,at(surface,ivec2(texcoord*vec2(textureSize(surface,0)))).a);
    vec3 pad=(high-low)*.12+vec3(.0026,.0019,.0019);
-   vec3 old=temporalClip(temporalEncode(held.rgb),low-pad,high+pad);
-   float weight=historyWeight*exp(-length(mv.xy)*10.)*(1.-.77*reactive);
+   vec3 previousColor=temporalEncode(held.rgb);
+   vec3 old=temporalClip(previousColor,low-pad,high+pad);
+   float divergence=length(previousColor-old)/max(.035,length(old));
+   float agreement=1.-smoothstep(.15,.55,divergence);
+   float velocity=length(mv.xy*vec2(textureSize(current,0)));
+   float weight=historyWeight*agreement/(1.+.13*velocity)*(1.-.77*reactive);
    filtered=temporalDecode(mix(temporalEncode(filtered),old,weight));
   }
  }

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 include(cmake/ProjectGuards.cmake)
-jsd_guard_project(jsd.engine 0.5.121)
-project(JSDGameEngine VERSION 0.5.121 LANGUAGES C CXX)
+jsd_guard_project(jsd.engine 0.5.122)
+project(JSDGameEngine VERSION 0.5.122 LANGUAGES C CXX)
 set(JSD_ENGINE_STANDALONE OFF)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
  set(JSD_ENGINE_STANDALONE ON)
@@ -36,8 +36,13 @@ set(JSD_COMMON_SOURCES
  src/bc1.cpp src/block_compression.cpp src/light_units.cpp src/surface_damage.cpp)
 if(JSD_NATIVE_D3D11)
  set(JSD_DX11_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/dx11")
- set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/dx11/render.hlsl")
+ set(_jsd_dx11_emission "${CMAKE_CURRENT_SOURCE_DIR}/src/dx12/shaders/emission_filter.inc")
+ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/dx11/render.hlsl" "${_jsd_dx11_emission}")
+ file(READ "${_jsd_dx11_emission}" _jsd_dx11_emission_filter)
+ string(REGEX REPLACE "^JSD_EMISSION_TEXT[(][ \t\r\n]*|[)][ \t\r\n]*$" "" _jsd_dx11_emission_filter "${_jsd_dx11_emission_filter}")
  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/dx11/render.hlsl" JSD_DX11_HLSL)
+ string(PREPEND JSD_DX11_HLSL "${_jsd_dx11_emission_filter}\n")
  configure_file(src/dx11/shader_source.hpp.in "${JSD_DX11_GENERATED}/shader_source.hpp" @ONLY)
  set(JSD_WINDOWS_LIBS d3d11 dxgi dxguid advapi32)
  set(JSD_RENDERER_SOURCES src/platform_windows.cpp src/dx12/window_handle.cpp src/dx12/windows_version.cpp
@@ -208,6 +213,6 @@ install(FILES third_party/smaa/LICENSE.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/
 install(FILES third_party/cgltf/cgltf.h third_party/stb/stb_image.h DESTINATION ${CMAKE_INSTALL_DATADIR}/jsd-game-engine/licenses)
 
 install(FILES third_party/SDL2/LICENSE.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/jsd-game-engine/licenses RENAME SDL2-LICENSE.txt)
-jsd_install_receipt(jsd.engine 0.5.121)
+jsd_install_receipt(jsd.engine 0.5.122)
 endif()
 include(cmake/WindowsRuntime.cmake)

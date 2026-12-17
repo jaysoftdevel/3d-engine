@@ -443,7 +443,8 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     if (d.images.w != noImage) {
         Texture2D<float4> image = ResourceDescriptorHeap[NonUniformResourceIndex(d.images.w)];
         float3 delta = input.world - eyeTime.xyz;
-        float footprint = d.emission.w > 0.5 ? distantEmissionScale(dot(delta, delta)) : 1.0;
+        float footprint = d.emission.w > 0.5 ?
+            distantEmissionScale(dot(delta, delta), max(length(surfaceX), length(surfaceY)), upVector.w) : 1.0;
         emitted *= sampleMapFiltered(image, input, d, geometricNormal, uv, footprint).rgb;
     }
     irradiance = (irradiance + emitted) * roomGlow;

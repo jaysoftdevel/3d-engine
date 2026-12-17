@@ -1,4 +1,4 @@
-# JSD Game Engine 0.5.121
+# JSD Game Engine 0.5.122
 
 The OpenGL frame coordinator lives in `src/pipeline.cpp`. Its render targets,
 draw preparation, scene passes, resolve and readback are in `src/gl`. The
@@ -19,8 +19,10 @@ The Windows pipeline shades into a linear HDR target using PBR materials,
 automotive clear coat, image-based lighting and local lights with directional
 shadow maps. The display resolve applies HDR bloom, tone mapping and FXAA.
 It composites the HUD after the scene resolve, so scene capture can exclude it.
-Graphics settings report the passes available on the active renderer. Temporal
-effects, screen-space reflections and ambient occlusion still need Windows ports.
+Native Direct3D 12 supports temporal anti-aliasing, velocity-based motion blur
+and screen-space reflections. The Direct3D 11 compatibility renderer uses
+FXAA and HDR bloom. Graphics settings report the passes available on the
+active renderer.
 
 Linux desktop and offscreen rendering uses OpenGL 4.6 Core and GLSL 4.60.
 Linux prefers the hardware driver and can retry through EGL on X11. Its HDR
@@ -39,6 +41,11 @@ parallax room cards and GPU-evaluated particle trajectories. Existing render
 settings select the cost of the ambient occlusion and reflection passes.
 
 An independent native C++20 engine for Linux and Windows. The source SDK contains the engine, bundled dependencies and optional regression tests.
+
+Version 0.5.122 packs the four side frustum planes for simultaneous tests
+on x64 and AArch64. Hierarchy traversal can still skip individual planes.
+Parallel range jobs queue work in batches with one completion state and use
+the same worker pool as standalone jobs.
 
 Set `Environment::speedEffects` for radial zoom blur and animated peripheral streaks with variable width and length. The pass reads the HDR scene after temporal resolve and lens effects, before bloom and tone mapping. Both strengths default to zero.
 

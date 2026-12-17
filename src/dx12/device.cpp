@@ -1,5 +1,6 @@
 #include "device.hpp"
 #include "adapter_enumeration.hpp"
+#include "upload_page_cache.hpp"
 #include "windows_version.hpp"
 
 #include <algorithm>
@@ -18,7 +19,6 @@ constexpr unsigned frameCount=3;
 constexpr unsigned descriptorCount=32768;
 constexpr auto timingPointCount=static_cast<unsigned>(TimingPoint::Count);
 using TimingTicks=std::array<std::uint64_t,timingPointCount>;
-constexpr std::size_t uploadPageSize=4u*1024u*1024u;
 constexpr std::size_t uploadBatchBudget=48u*1024u*1024u;
 
 struct CloseEvent {
@@ -135,6 +135,8 @@ struct Device::Impl {
         ComPtr<ID3D12Resource> resource;
         std::byte* mapped{};
         std::size_t size{},used{};
+        D3D12_GPU_VIRTUAL_ADDRESS address{};
+        std::chrono::steady_clock::time_point lastUsed{};
     };
     struct Batch {
         ComPtr<ID3D12CommandAllocator> allocator;
@@ -392,7 +394,8 @@ void Device::Impl::beginCommands() {
     batch.timingFrame=0;
     batch.timingPoints=0;
     collect();
-    for (auto& page:batch.uploadPages) page.used=0;
+    if (!batch.uploadPages.empty())
+        recycleUploadPages(batch.uploadPages,std::chrono::steady_clock::now());
     uploadPageIndex=0;
     pendingUploadBytes=0;
     require(batch.allocator->Reset(),"Reset Direct3D 12 command allocator");
@@ -677,17 +680,18 @@ Upload Device::allocateUpload(std::size_t bytes,std::size_t alignment) {
         page.used=offset+bytes;
         state.uploadPageIndex=i;
         state.pendingUploadBytes+=alignedBytes;
-        return {page.resource.Get(),page.mapped+offset,page.resource->GetGPUVirtualAddress()+offset,offset};
+        return {page.resource.Get(),page.mapped+offset,page.address+offset,offset};
     }
     const auto size=alignUp(std::max(uploadPageSize,alignedBytes),D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
     auto resource=createBuffer(*state.gpu.Get(),size,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
     void* mapped=nullptr;
     const D3D12_RANGE noRead{0,0};
     require(resource->Map(0,&noRead,&mapped),"Map Direct3D 12 upload page");
-    auto& page=pages.emplace_back(Impl::UploadPage{std::move(resource),static_cast<std::byte*>(mapped),size,bytes});
+    const auto address=resource->GetGPUVirtualAddress();
+    auto& page=pages.emplace_back(Impl::UploadPage{std::move(resource),static_cast<std::byte*>(mapped),size,bytes,address});
     state.pendingUploadBytes+=alignedBytes;
     // Smaller previous pages may still serve future allocations this frame.
-    return {page.resource.Get(),page.mapped,page.resource->GetGPUVirtualAddress(),0};
+    return {page.resource.Get(),page.mapped,page.address,0};
 }
 
 ComPtr<ID3D12Resource> Device::uploadBuffer(std::span<const std::byte> bytes,D3D12_RESOURCE_STATES state,
