@@ -7,6 +7,7 @@
 #include "../src/streaming_budget.hpp"
 #include "../src/dx12/windows_version.hpp"
 
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -69,6 +70,141 @@ void textureCopyQueueTest(rf::gfx::Renderer& renderer) {
         renderer.destroyTexture(texture);
         renderer.check();
     }
+    renderer.setSettings(previous);
+}
+
+void cityRayQueryTest(rf::Platform& platform,rf::gfx::Renderer& renderer) {
+    using namespace rf::gfx;
+    const auto previous=renderer.settings().requested;
+    const auto caps=renderer.capabilities();
+    const bool dxr=caps.hardwareRayTracing;
+    require(!dxr || (caps.rayTracingTier>=11 && caps.shaderModel>=0x66 && caps.bindlessTextures),
+        "Inline DXR requires tier 1.1 and the native bindless renderer");
+    require(!platform.offscreen || (!caps.lowLatencyPresentation && !caps.maximumFrameLatency),
+        "An offscreen renderer must not wait on a DXGI swap chain");
+    auto settings=GraphicsSettings::minimal();
+    settings.antiAliasing=AntiAliasing::Off;
+    settings.textureQuality=TextureQuality::Ultra;
+    settings.shadows=settings.reflections=Quality::High;
+    settings.globalIllumination=GlobalIllumination::AmbientProbe;
+    settings.renderScale=1.f;
+    settings.sharpening=0.f;
+    const auto configure=[&](bool shadows,bool reflections) {
+        settings.worldRayShadows=shadows;
+        settings.worldRayReflections=reflections;
+        const auto effective=renderer.setSettings(settings).effective;
+        require(effective.worldRayShadows==(dxr && shadows) &&
+                effective.worldRayReflections==(dxr && reflections),
+            "The renderer must resolve both DXR switches independently for the active adapter");
+    };
+
+    // Neither proxy has a raster mesh. The tower is outside the left edge of the
+    // camera and the thin, emissive panel should appear only in the glossy road.
+    const std::array proxies{
+        ReflectionBox{{-8,2,1},{1,1.8f,1},.17f,{.4f,.4f,.4f,1}},
+        ReflectionBox{{0,3,6},{2,2,.08f},-.08f,{.9f,.01f,.01f,1},0,{8.f,.01f,.01f,1}}};
+    renderer.setReflectionGeometry(proxies);
+    const Camera camera{{0,2.4f,-5},rf::normalized(rf::V3{0,-.44f,1}),56.f,.08f};
+    Environment env;
+    env.sunDirection=rf::normalized(rf::V3{-4,1,0});
+    env.sunIntensity=6.f;
+    env.ambientIntensity=.15f;
+    env.shadowDistance=48.f;
+    env.contactShadows=false;
+    env.fogDensity=0.f;
+    env.useReflectionGeometry=true;
+    Material road;
+    road.albedo={.42f,.42f,.42f,1};
+    road.roughness=.12f;
+    road.clearcoat=.8f;
+    road.clearcoatRoughness=.08f;
+    road.castShadow=false;
+    const auto frame=[&](bool shadows,bool reflections,unsigned count,FramePixels* capture=nullptr) {
+        renderer.begin(camera,env);
+        renderer.primitive(Primitive::Box,{{0,-.5f,4},{24,1,24}},road);
+        renderer.primitive(Primitive::Box,{{3,1,3},{1,2,1}},{});
+        renderer.end();
+        const auto stats=renderer.statistics();
+        require(stats.dxrShadows==(dxr && shadows) && stats.dxrReflections==(dxr && reflections),
+            "DXR must follow the requested passes, sun, geometry and environment for this frame");
+        if (dxr && (shadows || reflections))
+            require(stats.dxrInstances==count && stats.dxrBytes>0,
+                "The active GPU acceleration structure must contain the current proxy set");
+        if (!dxr || !count || (!settings.worldRayShadows && !settings.worldRayReflections))
+            require(!stats.dxrInstances && !stats.dxrBytes,"No DXR geometry should remain after removal or fallback");
+        require(stats.screenReflectionPasses>=2 && (env.sunIntensity<=0.f || stats.shadowCascades>0),
+            "Visible geometry must retain screen reflections and mapped sun shadows alongside DXR");
+        if (capture) {
+            *capture=renderer.captureRgba();
+            require(capture->rgba.size()==std::size_t(platform.width)*platform.height*4u,
+                "The native output readback must contain a complete frame");
+        }
+        platform.present();
+        return stats;
+    };
+
+    FramePixels lit,shadowed,night,reflected;
+    configure(false,false);
+    frame(false,false,2,&lit);
+    configure(true,false);
+    frame(true,false,2,&shadowed);
+    configure(true,true);
+    const auto resident=frame(true,true,2).dxrBytes;
+    for (unsigned i=0;i<5;++i)
+        require(frame(true,true,2).dxrBytes==resident,"Static city geometry must stay stable across in-flight frames");
+    env.sunIntensity=0.f;
+    env.sunDirection={0,-1,0};
+    frame(false,true,2);
+    configure(false,true);
+    env.useReflectionGeometry=false;
+    frame(false,false,2,&night);
+    env.useReflectionGeometry=true;
+    frame(false,true,2,&reflected);
+    if (dxr) {
+        unsigned darker=0,redder=0;
+        for (std::size_t p=0;p<lit.rgba.size();p+=4) {
+            darker+=int(lit.rgba[p+1])>int(shadowed.rgba[p+1])+12;
+            redder+=int(reflected.rgba[p])>int(night.rgba[p])+15 &&
+                int(reflected.rgba[p])>int(reflected.rgba[p+1])+15;
+        }
+        require(darker>32,"An off-camera tower must cast a visible proxy shadow onto the road");
+        require(redder>32,"A proxy-only night sign must add red light to the glossy road");
+    }
+
+    configure(false,false);
+    frame(false,false,2);
+
+    // Request the native Quality ratio at a standard display size. The tiny
+    // test surface is below the driver minimum on some NGX versions.
+    const int width=platform.width,height=platform.height;
+    if (caps.vendorUpscaling && platform.offscreen) {
+        platform.width=1920;
+        platform.height=1080;
+    }
+    settings.antiAliasing=AntiAliasing::TAA;
+    settings.upscaler=Upscaler::Temporal;
+    settings.renderScale=2.f/3.f;
+    env.sunDirection=rf::normalized(rf::V3{-4,1,0});
+    env.sunIntensity=6.f;
+    configure(true,true);
+    for (int i=0;i<3;++i) {
+        const auto stats=frame(true,true,2);
+        require(stats.dlssActive==caps.vendorUpscaling && stats.renderWidth<stats.outputWidth &&
+                (stats.dlssActive || stats.temporalUpscaling),
+            "Quality reconstruction should use DLSS when available and temporal reconstruction otherwise");
+    }
+    platform.width=width;
+    platform.height=height;
+    settings.antiAliasing=AntiAliasing::Off;
+    settings.upscaler=Upscaler::Off;
+    settings.renderScale=1.f;
+    configure(false,true);
+    renderer.setReflectionGeometry(std::span<const ReflectionBox>(proxies).last(1));
+    require(!frame(false,true,1).dlssActive,"Native output must stop DLSS after a preset change");
+    renderer.setReflectionGeometry({});
+    frame(false,false,0);
+    renderer.waitForGpu();
+    renderer.check();
     renderer.setSettings(previous);
 }
 }
@@ -682,6 +818,7 @@ int main() {
             "A local spot light must scatter its color through froxel mist");
 
         renderer.destroyMesh(box);
+        cityRayQueryTest(platform,renderer);
         rf::gfx::meshStreamingBudgetTests(renderer,require);
         rf::gfx::lowBeamGraphicsTests(renderer,require);
         return 0;

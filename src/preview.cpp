@@ -200,7 +200,7 @@ TextureId Renderer::createMeshPreviews(int tileWidth,int tileHeight,V3 viewFrom,
                 vec("emissive",{m.emissive.r,m.emissive.g,m.emissive.b});
                 setMap("albedoMap","textured",m.albedoTexture,0);
                 setMap("normalMap","hasNormal",m.normalTexture,1);
-                gl.BindVertexArray(mesh.vao);
+                i.bindMesh(mesh);
                 if (mesh.ibo) gl.DrawElementsInstanced(GL_TRIANGLES,mesh.count,0x1405,nullptr,1);
                 else gl.DrawArrays(GL_TRIANGLES,0,mesh.count);
             }

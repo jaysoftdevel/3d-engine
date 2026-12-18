@@ -1,4 +1,5 @@
 #include "renderer_internal.hpp"
+#include "../stream_request_order.hpp"
 #include "../texture_blocks.hpp"
 #include "../texture_filter.hpp"
 
@@ -103,14 +104,16 @@ int textureTarget(const GraphicsSettings& settings,const dx11::Texture& map,int 
 
 std::size_t textureBytes(const dx11::Texture& map,int firstMip) {
     std::size_t bytes=0;
-    for (std::size_t i=std::size_t(firstMip);i<map.mips.size();++i) bytes+=map.mips[i].size();
+    for (std::size_t i=std::size_t(firstMip);i<map.mips.size();++i) bytes+=map.source(i).size();
     return bytes;
 }
 }
 
-void Renderer::Impl::upload(dx11::Mesh& mesh) {
+void Renderer::Impl::upload(unsigned id,dx11::Mesh& mesh) {
     if (mesh.vertices) return;
-    writeMesh(gpu,mesh,mesh.source,mesh.sourceIndices);
+    const auto data=meshArchive.read(mesh.backing,mesh.source,mesh.sourceIndices);
+    writeMesh(gpu,mesh,data.vertices,data.indices);
+    residentMeshes.insert(id);
     stagedMeshBytes+=mesh.bytes;
 }
 
@@ -140,6 +143,7 @@ MeshId Renderer::stageIndexedMesh(std::vector<Vertex> vertices,std::vector<unsig
     if (mesh.bytes>3u*MiB) throw std::invalid_argument("Divide staged meshes into batches of at most 3 MiB");
     const MeshId id{impl->nextMesh++};
     observeMesh(impl->observer,id,vertices,indices);
+    mesh.backing=impl->meshArchive.stage(vertices,indices);
     mesh.source=std::move(vertices);
     mesh.sourceIndices=std::move(indices);
     impl->meshes.emplace(id.value,std::move(mesh));
@@ -153,8 +157,7 @@ bool Renderer::requestMesh(MeshId id,float distance) {
     auto& mesh=found->second;
     mesh.lastUse=i.streamFrame;
     if (mesh.vertices) return true;
-    if (!std::isfinite(mesh.distance)) i.meshRequests.push_back(id.value);
-    mesh.distance=std::min(mesh.distance,distance);
+    mesh.demand.request(i.meshRequests,id.value,distance);
     return false;
 }
 bool Renderer::meshResident(MeshId id) const {
@@ -171,7 +174,7 @@ void Renderer::preloadMeshes(std::span<const MeshId> meshes) {
     if (impl->observer && impl->observer->recordOnly) return;
     for (const auto id:meshes) {
         auto& mesh=impl->meshes.at(id.value);
-        impl->upload(mesh);
+        impl->upload(id.value,mesh);
         mesh.lastUse=impl->streamFrame;
     }
 }
@@ -187,15 +190,14 @@ void Renderer::updateMesh(MeshId id,std::span<const Vertex> vertices) {
     dx11::require(context.Map(updated.vertices.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&mapped),"Map changing Direct3D 11 mesh");
     std::memcpy(mapped.pData,vertices.data(),vertices.size_bytes());
     context.Unmap(updated.vertices.Get(),0);
-    if (!mesh.source.empty() && mesh.vertices) impl->stagedMeshBytes-=mesh.bytes;
+    if (impl->residentMeshes.erase(id.value)) impl->stagedMeshBytes-=mesh.bytes;
     mesh=std::move(updated);
     observeMesh(impl->observer,id,vertices,{});
 }
 void Renderer::destroyMesh(MeshId id) {
     const auto found=impl->meshes.find(id.value);
     if (found==impl->meshes.end()) return;
-    if (found->second.vertices && !found->second.source.empty())
-        impl->stagedMeshBytes-=found->second.bytes;
+    if (impl->residentMeshes.erase(id.value)) impl->stagedMeshBytes-=found->second.bytes;
     impl->meshes.erase(found);
 }
 MeshId Renderer::createLodMesh(std::span<const Vertex> vertices,float) { return createMesh(vertices); }
@@ -216,7 +218,7 @@ void Renderer::Impl::upload(dx11::Texture& map,int firstMip) {
     for (unsigned level=0;level<desc.MipLevels;++level) {
         const int pitchWidth=std::max(1,w>>level);
         const auto pitch=UINT(bc?(pitchWidth+3)/4*blockBytes(map.format):pitchWidth*4);
-        initial[level]={map.mips[std::size_t(firstMip)+level].data(),pitch,0};
+        initial[level]={map.source(std::size_t(firstMip)+level).data(),pitch,0};
     }
     dx11::ComPtr<ID3D11Texture2D> texture;
     dx11::require(gpu.gpu().CreateTexture2D(&desc,initial.data(),texture.GetAddressOf()),"Upload Direct3D 11 mip chain");
@@ -242,6 +244,7 @@ TextureId Renderer::Impl::addTexture(dx11::ComPtr<ID3D11Texture2D> data,int widt
     map.width=width;
     map.height=height;
     map.data=std::move(data);
+    map.bytes=std::size_t(width)*std::size_t(height)*4u;
     map.format=format;
     dx11::require(gpu.gpu().CreateShaderResourceView(map.data.Get(),nullptr,map.view.GetAddressOf()),"Create rendered image view");
     const TextureId id{nextTexture++};
@@ -300,7 +303,7 @@ TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain raw,bool srgb,
     dx11::Texture map;
     map.width=w;
     map.height=h;
-    map.coarse=mipForEdge(map,std::min(coarse,textureEdgeLimit(TextureQuality::Lowest)));
+    map.coarse=mipForEdge(map,std::min(coarse,64));
     if (bc!=TextureBlocks::None) {
         const int topW=std::max(1,w>>map.coarse),topH=std::max(1,h>>map.coarse);
         if (topW%4 || topH%4 || !std::has_single_bit(unsigned(w)) || !std::has_single_bit(unsigned(h)))
@@ -324,6 +327,13 @@ TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain raw,bool srgb,
             w=std::max(1,w/2);
             h=std::max(1,h/2);
         }
+    }
+    const int cap=textureEdgeLimit(i.report.effective.textureQuality);
+    const int first=textureTarget(i.report.effective,map,cap);
+    map.backing.resize(std::size_t(first));
+    for (int level=0;level<first;++level) {
+        const auto index=static_cast<std::size_t>(level);
+        i.mipCache.stage(map.backing[index],map.mips[index],std::max(map.width,map.height)>>level,cap);
     }
     map.format=textureFormat(srgb,bc);
     map.normalXY=bc==TextureBlocks::BC5Normal;
@@ -349,10 +359,9 @@ void Renderer::requestTexture(TextureId id,int edge,float distance,TexturePriori
     const int goal=textureTarget(impl->report.effective,map,edge);
     map.lastUse=impl->streamFrame;
     if (goal>=map.resident) return;
-    if (!std::isfinite(map.distance)) impl->textureRequests.push_back(id.value);
+    map.demand.request(impl->textureRequests,id.value,distance);
     map.wanted=std::min(map.wanted,goal);
     map.visible|=priority==TexturePriority::Visible;
-    map.distance=std::min(map.distance,distance);
 }
 bool Renderer::textureMipReady(TextureId id,int edge) const {
     const auto found=impl->textures.find(id.value);
@@ -403,17 +412,19 @@ void Renderer::Impl::stream(bool preload) {
     const std::size_t meshBudget=(preload?34u:6u)*MiB, mipBudget=(preload?22u:4u)*MiB;
     std::size_t meshUploads=0,mipUploads=0,prefetchUploads=0;
     std::erase_if(meshRequests,[&](unsigned id) { return !meshes.contains(id); });
-    std::ranges::sort(meshRequests,[&](unsigned a,unsigned b) { return meshes.at(a).distance<meshes.at(b).distance; });
+    sortMeshRequests(meshRequests,meshRequestPriorities,[&](unsigned id) {
+        return meshes.at(id).demand.distance;
+    });
     unsigned allocations=0;
     for (const auto id:meshRequests) {
         auto& mesh=meshes.at(id);
-        mesh.distance=std::numeric_limits<float>::infinity();
+        mesh.demand={};
         if (mesh.vertices) continue;
         if (allocations>=(preload?256u:28u) || mesh.bytes>meshBudget-meshUploads) {
             ++stats.pendingStreamedMeshes;
             continue;
         }
-        upload(mesh);
+        upload(id,mesh);
         ++allocations;
         meshUploads+=mesh.bytes;
     }
@@ -422,10 +433,12 @@ void Renderer::Impl::stream(bool preload) {
     std::erase_if(textureRequests,[&](unsigned id) { return !textures.contains(id); });
     std::ranges::sort(textureRequests,[&](unsigned a,unsigned b) {
         const auto& x=textures.at(a); const auto& y=textures.at(b);
-        return std::tuple{!x.visible,x.distance,a}<std::tuple{!y.visible,y.distance,b};
+        return std::tuple{!x.visible,x.demand.distance,a}<std::tuple{!y.visible,y.demand.distance,b};
     });
+    const auto cap=textureEdgeLimit(report.effective.textureQuality);
     for (const auto id:textureRequests) {
         auto& map=textures.at(id);
+        map.wanted=std::max(map.wanted,textureTarget(report.effective,map,cap));
         const auto remaining=mipBudget-std::min(mipBudget,mipUploads);
         // Let predictions take idle bandwidth after visible requests have
         // been serviced. Never steal the reserve from a waiting visible map.
@@ -457,39 +470,62 @@ void Renderer::Impl::stream(bool preload) {
         }
         map.wanted=map.coarse;
         map.visible=false;
-        map.distance=std::numeric_limits<float>::infinity();
+        map.demand={};
     }
     textureRequests.clear();
     const auto memory=std::size_t(gpu.adapterInfo().dedicatedBytes);
     const auto meshLimit=std::clamp(memory/4u,192u*MiB,480u*MiB);
     if (stagedMeshBytes>meshLimit) {
-        for (auto& [id,mesh]:meshes) {
-            if (stagedMeshBytes<=meshLimit) break;
-            if (!mesh.vertices || mesh.source.empty() || streamFrame-mesh.lastUse<60u) continue;
-            mesh.vertices.Reset();
-            mesh.indices.Reset();
-            stagedMeshBytes-=mesh.bytes;
-        }
+        // Visit only uploaded, evictable meshes. Keep a little headroom
+        // after a cold sweep so each new sign need not trigger another.
+        const auto trim=[&](unsigned minAge,std::size_t target) {
+            for (auto it=residentMeshes.begin();it!=residentMeshes.end() && stagedMeshBytes>target;) {
+                auto& mesh=meshes.at(*it);
+                if (streamFrame-mesh.lastUse<minAge) { ++it; continue; }
+                mesh.vertices.Reset();
+                mesh.indices.Reset();
+                stagedMeshBytes-=mesh.bytes;
+                it=residentMeshes.erase(it);
+            }
+        };
+        trim(60u,meshLimit-meshLimit/8u);
+        // Long preloads can otherwise pin many windows of scenery.
+        // Keep this frame and the previous frame protected.
+        if (stagedMeshBytes>meshLimit) trim(2u,meshLimit);
     }
     const auto textureLimit=std::clamp(memory/7u,128u*MiB,384u*MiB);
     unsigned retired=0;
+    std::size_t totalBytes=0,compressedBytes=0;
     for (auto& [id,map]:textures) {
-        if (map.mips.empty()) continue;
+        if (map.mips.empty()) { totalBytes+=map.bytes; continue; }
         if (map.reveal.advance(preload?1.f:std::min(.06f,environment.deltaSeconds)))
             gpu.context().SetResourceMinLOD(map.data.Get(),map.reveal.minLod());
-        if (stagedTextureBytes>textureLimit && retired<8u && map.resident<map.coarse && streamFrame-map.lastUse>180u) {
-            stagedTextureBytes-=map.bytes;
-            upload(map,map.coarse);
-            stagedTextureBytes+=map.bytes;
+        // Lowering quality must also affect visible textures that were
+        // promoted on the previous preset. Spread recreations over frames.
+        const auto allowed=textureTarget(report.effective,map,cap);
+        const auto age=streamFrame-map.lastUse;
+        const bool cold=stagedTextureBytes>textureLimit && (age>180u ||
+            (age>2u && stagedTextureBytes>textureLimit+textureLimit/8u));
+        const auto target=cold?map.coarse:allowed;
+        if (retired<8u && map.resident<target) {
+            const auto previous=map.bytes;
+            upload(map,target);
+            stagedTextureBytes=stagedTextureBytes-previous+map.bytes;
             map.reveal={};
             ++retired;
         }
+        totalBytes+=map.bytes;
+        if (compressed(map.format)) compressedBytes+=map.bytes;
     }
+    stats.streamMeshLimitBytes=meshLimit;
+    stats.streamMipLimitBytes=textureLimit;
+    stats.streamedMeshes=static_cast<unsigned>(residentMeshes.size());
+    stats.compressedTextureBytes=compressedBytes;
     stats.streamedMeshBytes=stagedMeshBytes;
     stats.meshUploadBytes+=meshUploads;
     stats.mipUploadBytes+=mipUploads;
     stats.lookAheadMipUploadBytes+=prefetchUploads;
-    stats.textureBytes=unsigned(std::min(stagedTextureBytes,std::size_t(std::numeric_limits<unsigned>::max())));
+    stats.textureBytes=unsigned(std::min(totalBytes,std::size_t(std::numeric_limits<unsigned>::max())));
     stats.resourceStreamingCpuMilliseconds=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-started).count();
     ++streamFrame;

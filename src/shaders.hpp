@@ -326,18 +326,35 @@ inline const std::string minimalFragment = std::string(R"GLSL(#version 460 core
 in vec3 N,P;in vec4 tint;in vec2 texcoord;flat in ivec2 panelDamage;
 uniform vec3 eye,sun,sunColor,skyColor,groundColor,emissive;uniform float sunIntensity,ambientIntensity,viewDistance,storm,fogDensity,roughness,metallic,textureScale,alphaCutoff,normalScale;
 uniform sampler2D albedoMap,emissiveMap;uniform samplerBuffer lightData;
-uniform int textured,hasEmissive,textureProjection,doubleSided,localLightCount,physicalLighting;
+uniform int textured,hasEmissive,textureProjection,doubleSided,localLightCount;
 #ifdef JSD_COMPACT_OPAQUE
 layout(early_fragment_tests) in;
 const int alphaMode=0;
 #else
 uniform int alphaMode;
 #endif
-uniform float compactClearcoat;
+uniform float compactClearcoat,wetness,indirectSpecular,clearcoatRoughness,rainIntensity,rainFilmTime;
+uniform samplerCube environmentMap;
+uniform int iblEnabled;
+uniform float iblWeight,environmentRotation;
+uniform int surfaceWaterFilm;
 uniform int filterDistantEmission;
 layout(location=0)out vec4 color;
-)GLSL") + emissionFilter + isotropicEmission + grazingTransmission + lighting::reflectance + lighting::emitterShape + lighting::lightClusters + lighting::layerFog + R"GLSL(
+)GLSL") + surfaceWeather + emissionFilter + isotropicEmission + grazingTransmission + lighting::reflectance + lighting::emitterShape + lighting::lightClusters + lighting::layerFog + R"GLSL(
 vec3 safe(vec3 v,vec3 fallback){float d=dot(v,v);return d>1e-12?v*inversesqrt(d):fallback;}
+// Reuse the prefiltered panorama already bound by the scene. The sky
+// fades out after dusk, leaving the street lights and ground bounce.
+vec3 compactReflection(vec3 ray,float rough){
+ float sky=smoothstep(-.22,.19,ray.y);
+ vec3 value=mix(groundColor*.26,skyColor*(.48+.38*max(0.,ray.y)),sky);
+ if(iblEnabled!=0){
+  float c=cos(-environmentRotation),s=sin(-environmentRotation);
+  vec3 direction=vec3(c*ray.x+s*ray.z,ray.y,-s*ray.x+c*ray.z);
+  vec3 panorama=textureLod(environmentMap,direction,clamp(rough*7.,.85,7.)).rgb;
+  value=mix(value,panorama,iblWeight);
+ }
+ return value*ambientIntensity;
+}
 vec2 mapUV(){vec3 n=abs(N);return textureScale*(textureProjection==0?texcoord:n.y>=n.x&&n.y>=n.z?P.xz:n.x>=n.z?P.zy:P.xy);}
 vec3 shade(vec3 base,vec3 n,vec3 v,vec3 l,vec3 highlight,float pr,float pm,float wrap){
  float cosine=dot(n,l);
@@ -346,9 +363,43 @@ vec3 shade(vec3 base,vec3 n,vec3 v,vec3 l,vec3 highlight,float pr,float pm,float
  return base*mix(.31831,.18,clamp(pm,0.,1.))*wrappedDiffuse(cosine,wrap)+spec*(.025+.12*pm)*max(cosine,0.);
 }
 )GLSL" + proceduralSurfaceCode + panelScratches + R"GLSL(
-void main(){vec2 uv=mapUV();vec4 base=tint;if(textured!=0)base*=texture(albedoMap,uv);if(alphaMode==1&&base.a<alphaCutoff)discard;vec3 n=safe(N,vec3(0,1,0));if(doubleSided!=0&&!gl_FrontFacing)n=-n;float pr=roughness,pm=metallic;if(surfaceKind!=0)proceduralSurface(base.rgb,n,pr,pm);float wear=panelWear(panelDamage,L,base.rgb,pr,pm,base.a);base.rgb=physicalReflectance(base.rgb,alphaMode);vec3 v=safe(eye-P,n),sunRay=safe(sun,n);vec3 lit=base.rgb*(physicalLighting!=0?vec3(0):mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.5)+shade(base.rgb,n,v,sunRay,sunRay,pr,pm,diffuseWrap)*sunColor*sunIntensity;
+void main(){
+ vec2 uv=mapUV();
+ vec4 base=tint;
+ if(textured!=0)base*=texture(albedoMap,uv);
+ if(alphaMode==1&&base.a<alphaCutoff)discard;
+ vec3 n=safe(N,vec3(0,1,0));
+ if(doubleSided!=0&&!gl_FrontFacing)n=-n;
+ float pr=roughness,pm=metallic;
+ if(surfaceKind!=0)proceduralSurface(base.rgb,n,pr,pm);
+ float wear=panelWear(panelDamage,L,base.rgb,pr,pm,base.a);
+ base.rgb=physicalReflectance(base.rgb,alphaMode);
+ vec3 v=safe(eye-P,n),sunRay=safe(sun,n);
+ // The compact pass has no later GI resolve. Use the same hemispherical
+ // fill as the forward renderers, including when a physical sun is set.
+ float skySide=dot(n.xz,sunRay.xz)*clamp(sunIntensity,0.,1.);
+ vec3 hemiLight=mix(groundColor,skyColor,clamp(n.y*.5+.5+.135*skySide,0.,1.))*ambientIntensity;
+ float film=0.,coat=compactClearcoat*(1.-.91*wear),coatRough=clearcoatRoughness;
+ if(surfaceWaterFilm!=0 && wetness>.001){
+  // Opaque road alpha carries drainage. Keep this pass free of extra
+  // material maps by deriving small-scale retention from aggregate color.
+  float retention=clamp(.95-2.7*base.g,.24,.98);
+  if(alphaMode==0)retention=pavementRetention(retention,tint.a);
+  WaterFilm water=layeredWater(P,wetness,retention,n.y,rainIntensity,coat,coatRough);
+  film=water.pooling;
+  coat=water.coat;
+  coatRough=water.roughness;
+  base.rgb*=1.-water.darkening;
+  pr=mix(pr,.19,.68*film);
+  if(rainIntensity>.001) {
+   float footprint=max(length(dFdx(P)),length(dFdy(P)));
+   n=safe(n-rainFilmSlope(P,rainFilmTime,footprint,film*rainIntensity),n);
+  }
+ }
+ vec3 lit=base.rgb*hemiLight*(1.-.47*pm);
+ if(sunIntensity>0.)lit+=shade(base.rgb,n,v,sunRay,sunRay,pr,pm,diffuseWrap)*sunColor*sunIntensity;
 if(localLightCount>0){
- uvec2 range=clusterLights(0.);
+ uvec2 range=clusterLights(1./gl_FragCoord.w);
  vec3 reflected=reflect(-v,n);
  for(uint i=0u;i<range.y;i++){
   int index=int(texelFetch(lightIndices,int(range.x+i)).r)*lightTexels;
@@ -365,7 +416,22 @@ if(localLightCount>0){
   attenuation*=angular;
   vec4 b=texelFetch(lightData,index+1);
   vec3 highlight=safe(emitterAlongRay(index,d.y,delta,reflected),l);
-  lit+=shade(base.rgb,n,v,l,highlight,pr,pm,0.)*b.rgb*b.w*attenuation;
+  vec3 response=shade(base.rgb,n,v,l,highlight,pr,pm,0.);
+  if(coat>.001){
+   // A narrow source across the road and a broader slope distribution
+   // along the view give passing light pools a continuous reflection.
+   vec3 halfRay=safe(v+highlight,n);
+   float nh=clamp(dot(n,halfRay),0.,1.);
+   vec3 slope=cross(n,v);
+   float lateral=dot(halfRay,slope);
+   float spread=.012+.16*coatRough*coatRough;
+   float lobe=spread/(spread+max(0.,1.-nh*nh)+2.4*film*lateral*lateral);
+   float grazing=1.-clamp(dot(v,halfRay),0.,1.);
+   float fresnel=.04+.96*grazing*grazing*grazing*grazing*grazing;
+   float visibility=clamp(dot(n,l)*4.,0.,1.);
+   response+=coat*lobe*lobe*visibility*fresnel*(.20/spread);
+  }
+  lit+=response*b.rgb*b.w*attenuation;
  }
 }
 vec3 e=emissive*surfaceEmission();
@@ -374,16 +440,21 @@ if(hasEmissive!=0){
  e*=footprintSample(emissiveMap,uv,dFdx(uv),dFdy(uv),footprint).rgb;
 }
 lit+=e;
-if(compactClearcoat>0.){
+// Single-pass environment response for lacquer, glazing and shallow water.
+if(alphaMode<2 && (coat>.001 || pm>.12)){
  vec3 ray=reflect(-v,n);
- float coat=compactClearcoat*(1.-.91*wear)*(.04+.96*pow(1.-clamp(dot(n,v),0.,1.),5.));
- vec3 hemi=mix(groundColor*.22,skyColor*.62,smoothstep(-.25,.36,ray.y))*ambientIntensity;
- lit=mix(lit,hemi,coat*.74);
+ float f=1.-clamp(dot(n,v),0.,1.);
+ float fresnel=.04+.96*f*f*f*f*f;
+ float gloss=1.-clamp(pr,0.,1.);
+ float metal=pm*gloss*gloss;
+ vec3 hemi=compactReflection(ray,mix(pr,coatRough,coat));
+ float weight=clamp((coat*indirectSpecular)*fresnel+metal*(.18+.48*fresnel),0.,.83);
+ lit=lit*(1.-weight)+hemi*weight;
 }
 float opacity=glassAlpha(base.a,alphaMode,n,v);
 if(thinGlass(alphaMode)){
  vec3 ray=reflect(-v,n);
- vec3 reflected=mix(groundColor*.22,skyColor*.62,smoothstep(-.20,.29,ray.y))*ambientIntensity;
+ vec3 reflected=compactReflection(ray,pr);
  lit=thinGlassColor(lit,reflected,clamp(base.a,0.,1.),thinGlassReflection(n,v),opacity);
 }
 if(alphaMode>=2)lit=fogLayer(lit,P-eye,eye.y,alphaMode==3);
@@ -664,6 +735,11 @@ vec3 reflectionNormal=safeNormal(mix(n,coatNormal,coatDominance),n);
 vec3 v=safeNormal(eye-P,n);
 if(abs(anisotropy)>.001)layerFrame(n);
 bool glass=thinGlass(alphaMode);
+// Opaque window arrays retain depth, occlusion and instancing. Filtered coverage
+// keeps the coating on the glass even when several panes fit into one texel.
+float pane=alphaMode==0 && hasOrm!=0 && glassReflectance>.04 ?
+   orm.a*(glassReflectance-.04)*(1.-metal):0.;
+base*=1.-pane;
 vec3 lit=glass?base*mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.38:
  deferIndirect!=0?vec3(0):indirectLighting(base,reflectionNormal,v,r,metal,P,orm.r,coatAmount,coatRoughness,indirectSpecular,false,probeReflectionsOnly!=0);
 if(sunIntensity!=0.){
@@ -699,7 +775,15 @@ vec3 local=localLighting(base,n,v,r,metal);
  float scatterCode=0.;
  if(subsurface>0.){float q=floor(clamp(subsurface,0.,1.)*31.+.5);if(q>0.)scatterCode=q*32.+floor(clamp(subsurfaceRadius/.25,0.,1.)*31.+.5);}
  direct=vec4(clamp(local,vec3(0),vec3(60000)),scatterCode);lit+=local;reservoir=reservoirResult;
-vec3 e=emissive*surfaceEmission()*roomShade;
+// The standard BRDF already contributes dielectric F0 (including SSR).
+// Only the extra coating energy is resolved against the stable local environment.
+if(pane>0. && indirectSpecular>0.){
+ vec3 ray=reflect(-v,reflectionNormal);
+ vec3 incoming=probeSpecular(backgroundSpecular(ray,r),P,ray,r,probeWeights(P,true));
+ float facing=clamp(dot(reflectionNormal,v),0.,1.);
+ lit+=incoming*(pane*orm.r*indirectSpecular*(1.-pow(1.-facing,5.))*(1.-r*.55));
+}
+vec3 e=emissive*surfaceEmission()*roomShade*(1.-pane);
 if(hasEmissive!=0){
  float footprint=filterDistantEmission!=0?emissionFootprint(P,eye):1.;
  e*=mappedFiltered(emissiveMap,footprint).rgb;
@@ -880,7 +964,7 @@ void main(){
 }
 )GLSL";
 inline const char *tonemapFragment = R"GLSL(#version 460 core
-in vec2 texcoord;out vec4 outputColor;uniform sampler2D source,depthMap,normalMap,bloomMap,exposureMap,luminanceMap;uniform vec2 pixel,sceneJitter;uniform float fusion,bloomStrength,exposureEV,contrast,saturation,temperature,vignette,localExposure;uniform int toneMapper,autoExposure;
+in vec2 texcoord;out vec4 outputColor;uniform sampler2D source,depthMap,normalMap,bloomMap,exposureMap,luminanceMap;uniform vec2 pixel,sceneJitter;uniform float fusion,bloomStrength,exposureEV,contrast,saturation,temperature,vignette,localExposure;uniform int toneMapper,autoExposure,refinedMeter;
 const int MaxFlares=6;
 uniform int lensFlareCount;
 uniform vec4 flareSamples[MaxFlares],flareColor[MaxFlares];
@@ -1010,7 +1094,16 @@ float exposure=exp2(exposureEV)*(autoExposure!=0?texture(exposureMap,vec2(.5)).r
   float w=exp(-float(x*x+y*y)*.5-abs(otherDepth-linearDepth)/max(1.,linearDepth*.08));
   localLog+=meter.x/max(meter.y,.00001)*w;weights+=w;
  }
- float correction=clamp((globalLog-localLog/max(weights,.00001))*1.442695,-2.,2.);exposure*=exp2(correction*localExposure);
+ float deltaEV=(globalLog-localLog/max(weights,.00001))*1.442695;
+ float correction=clamp(deltaEV,-2.,2.);
+ if(refinedMeter!=0){
+  // Let local adaptation open midtone shadows, without lifting blacks,
+  // dimming neon cores or imprinting the sky onto dark windows.
+  float y=exposure*dot(color,vec3(.2126,.7152,.0722));
+  float response=smoothstep(.001,.016,y)*(1.-smoothstep(.22,1.65,y));
+  correction=clamp(deltaEV,-.55,1.36)*response;
+ }
+ exposure*=exp2(correction*localExposure);
 }
 float lensTransmission=1.-vignette*smoothstep(.26,.70,length(texcoord-.5));
 outputColor=vec4(sceneToDisplay(color*lensTransmission,toneMapper,exposure,contrast,saturation,temperature),1.0);

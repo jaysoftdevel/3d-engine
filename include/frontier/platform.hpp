@@ -45,6 +45,11 @@ struct GraphicsAdapter {
     unsigned d3d12ResourceBindingTier{};
     bool d3d12EnhancedBarriers{};
     unsigned d3d11FeatureLevel{};
+    // Driver capabilities. Zero latency means the swap chain uses normal presentation.
+    unsigned d3d12RayTracingTier{}, d3d12MaximumFrameLatency{};
+    bool d3d12HardwareRayTracing{}, d3d12MeshShaders{}, d3d12WaveOps{}, d3d12NativeFloat16{};
+    bool d3d12ShaderExecutionReordering{}, d3d12UnifiedMemory{};
+    std::uint64_t localVideoMemoryBudgetBytes{};
 };
 
 enum class DesktopRendering { Automatic, RequireHardware, PreferNative };

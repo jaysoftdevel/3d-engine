@@ -1,10 +1,12 @@
 #include "device.hpp"
 #include "adapter_enumeration.hpp"
 #include "upload_page_cache.hpp"
+#include "geometry_writes.hpp"
 #include "windows_version.hpp"
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -64,8 +66,33 @@ std::string adapterName(const wchar_t* name) {
     return result;
 }
 
-std::uint64_t adapterId(const LUID& luid) {
-    return (std::uint64_t(std::uint32_t(luid.HighPart))<<32u)|luid.LowPart;
+// A stale, invalid or unsupported LUID falls back to automatic selection.
+std::uint64_t requestedAdapter() {
+    char value[32]{};
+    const auto length=GetEnvironmentVariableA("JSD_D3D12_ADAPTER_LUID",value,sizeof(value));
+    if (!length || length>=sizeof(value)) return 0;
+    const bool hex=length>2 && value[0]=='0' && (value[1]=='x' || value[1]=='X');
+    std::uint64_t id{};
+    const auto parsed=std::from_chars(value+(hex?2:0),value+length,id,hex?16:10);
+    return parsed.ec==std::errc{} && parsed.ptr==value+length?id:0;
+}
+
+unsigned requestedFrameLatency() {
+    char value[2]{};
+    if (GetEnvironmentVariableA("JSD_D3D12_FRAME_LATENCY",value,sizeof(value))==1 &&
+        value[0]>='0' && value[0]<='2') return static_cast<unsigned>(value[0]-'0');
+    return 1;
+}
+
+enum class Preference { Unsupported, Integrated, IntegratedDxr, Discrete, DiscreteDxr, NvidiaDxr, Requested };
+
+Preference preference(const GraphicsAdapter& info,std::uint64_t requested) {
+    if (info.software || !info.supportsD3D12) return Preference::Unsupported;
+    if (requested && requested==info.nativeId) return Preference::Requested;
+    if (info.d3d12UnifiedMemory)
+        return info.d3d12HardwareRayTracing?Preference::IntegratedDxr:Preference::Integrated;
+    if (!info.d3d12HardwareRayTracing) return Preference::Discrete;
+    return info.vendorId==0x10deu?Preference::NvidiaDxr:Preference::DiscreteDxr;
 }
 
 unsigned shaderModel(ID3D12Device& device) {
@@ -77,6 +104,53 @@ unsigned shaderModel(ID3D12Device& device) {
         if (status!=E_INVALIDARG) break;
     }
     return 0;
+}
+
+void inspectAdapterFeatures(ID3D12Device& device,GraphicsAdapter& info) {
+    const auto supports=[&](D3D12_FEATURE feature,auto& data) {
+        return SUCCEEDED(device.CheckFeatureSupport(feature,&data,sizeof(data)));
+    };
+    constexpr std::array supported{D3D_FEATURE_LEVEL_12_2,D3D_FEATURE_LEVEL_12_1,minimumFeatureLevel};
+    D3D12_FEATURE_DATA_FEATURE_LEVELS levels{static_cast<UINT>(supported.size()),supported.data(),minimumFeatureLevel};
+    info.d3d12FeatureLevel=supports(D3D12_FEATURE_FEATURE_LEVELS,levels)
+        ?static_cast<unsigned>(levels.MaxSupportedFeatureLevel):static_cast<unsigned>(minimumFeatureLevel);
+    info.d3d12ShaderModel=shaderModel(device);
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS binding{};
+    info.d3d12ResourceBindingTier=supports(D3D12_FEATURE_D3D12_OPTIONS,binding)
+        ?static_cast<unsigned>(binding.ResourceBindingTier):0u;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 modern{};
+    info.d3d12EnhancedBarriers=supports(D3D12_FEATURE_D3D12_OPTIONS12,modern) && modern.EnhancedBarriersSupported;
+    info.supportsD3D12=!info.software && info.d3d12FeatureLevel>=minimumFeatureLevel &&
+        info.d3d12ShaderModel>=0x66 && info.d3d12ResourceBindingTier>=D3D12_RESOURCE_BINDING_TIER_3;
+
+    D3D12_FEATURE_DATA_ARCHITECTURE1 arch{};
+    info.d3d12UnifiedMemory=supports(D3D12_FEATURE_ARCHITECTURE1,arch) && arch.UMA;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
+    info.d3d12WaveOps=supports(D3D12_FEATURE_D3D12_OPTIONS1,waves) && waves.WaveOps;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 fp16{};
+    info.d3d12NativeFloat16=supports(D3D12_FEATURE_D3D12_OPTIONS4,fp16) && fp16.Native16BitShaderOpsSupported;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 meshes{};
+    info.d3d12MeshShaders=info.d3d12ShaderModel>=0x65 && supports(D3D12_FEATURE_D3D12_OPTIONS7,meshes) &&
+        meshes.MeshShaderTier>=D3D12_MESH_SHADER_TIER_1;
+
+    // Keep the advertised tier separate from eligibility for our inline RayQuery shaders.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 ray{};
+    info.d3d12RayTracingTier=0;
+    if (supports(D3D12_FEATURE_D3D12_OPTIONS5,ray)) {
+        if (ray.RaytracingTier>=D3D12_RAYTRACING_TIER_1_1) info.d3d12RayTracingTier=11;
+        else if (ray.RaytracingTier>=D3D12_RAYTRACING_TIER_1_0) info.d3d12RayTracingTier=10;
+    }
+    ComPtr<ID3D12Device5> dxr;
+    info.d3d12HardwareRayTracing=info.supportsD3D12 && info.d3d12RayTracingTier>=11 &&
+        SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(dxr.GetAddressOf())));
+    info.d3d12ShaderExecutionReordering=false;
+#if defined(D3D12_SDK_VERSION) && D3D12_SDK_VERSION >= 619 && D3D12_SDK_VERSION < 700
+    // SM 6.9 accepts SER instructions even on devices where reordering is a no-op.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS22 ser{};
+    info.d3d12ShaderExecutionReordering=info.d3d12HardwareRayTracing && info.d3d12ShaderModel>=0x69 &&
+        supports(D3D12_FEATURE_D3D12_OPTIONS22,ser) && ser.ShaderExecutionReorderingActuallyReorders;
+#endif
 }
 
 std::size_t alignUp(std::size_t size,std::size_t alignment) {
@@ -113,21 +187,26 @@ void require(HRESULT result,const char* operation) {
     throw std::runtime_error(error.str());
 }
 
-void inspectAdapterFeatures(ID3D12Device& device,GraphicsAdapter& info) {
-    constexpr std::array supported{D3D_FEATURE_LEVEL_12_2,D3D_FEATURE_LEVEL_12_1,minimumFeatureLevel};
-    D3D12_FEATURE_DATA_FEATURE_LEVELS levels{static_cast<UINT>(supported.size()),supported.data(),minimumFeatureLevel};
-    info.d3d12FeatureLevel=SUCCEEDED(device.CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS,&levels,sizeof(levels)))
-        ?static_cast<unsigned>(levels.MaxSupportedFeatureLevel):static_cast<unsigned>(minimumFeatureLevel);
-    info.d3d12ShaderModel=shaderModel(device);
+ComPtr<ID3D12Device> probeAdapter(const ComPtr<IDXGIAdapter1>& adapter,const DXGI_ADAPTER_DESC1& desc,
+                                 GraphicsAdapter& info) {
+    info={};
+    info.name=adapterName(desc.Description);
+    info.vendorId=desc.VendorId;
+    info.deviceId=desc.DeviceId;
+    info.dedicatedBytes=desc.DedicatedVideoMemory;
+    info.nativeId=adapterId(desc.AdapterLuid);
+    info.software=(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)!=0;
+    ComPtr<ID3D12Device> candidate;
+    if (info.software || FAILED(D3D12CreateDevice(adapter.Get(),minimumFeatureLevel,
+        IID_PPV_ARGS(candidate.GetAddressOf())))) return {};
 
-    D3D12_FEATURE_DATA_D3D12_OPTIONS binding{};
-    info.d3d12ResourceBindingTier=SUCCEEDED(device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS,&binding,sizeof(binding)))
-        ?static_cast<unsigned>(binding.ResourceBindingTier):0u;
-    D3D12_FEATURE_DATA_D3D12_OPTIONS12 modern{};
-    info.d3d12EnhancedBarriers=SUCCEEDED(device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12,&modern,sizeof(modern))) &&
-        modern.EnhancedBarriersSupported;
-    info.supportsD3D12=!info.software && info.d3d12FeatureLevel>=minimumFeatureLevel &&
-        info.d3d12ShaderModel>=0x66 && info.d3d12ResourceBindingTier>=D3D12_RESOURCE_BINDING_TIER_3;
+    inspectAdapterFeatures(*candidate.Get(),info);
+    ComPtr<IDXGIAdapter3> budgetAdapter;
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (SUCCEEDED(adapter.As(&budgetAdapter)) &&
+        SUCCEEDED(budgetAdapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&local)))
+        info.localVideoMemoryBudgetBytes=local.Budget;
+    return candidate;
 }
 
 struct Device::Impl {
@@ -151,11 +230,15 @@ struct Device::Impl {
     Impl(HWND window,int width,int height,bool offscreen);
     void check() const;
     void wait(std::uint64_t value);
+    void waitForFrameSlot();
     void collect();
     bool prepareTiming();
     void collectTiming();
     void sampleMemory();
     void beginCommands();
+    GeometryWrites<ID3D12Resource*> geometryWrites;
+    void publishGeometry(std::span<ID3D12Resource* const> pages);
+    void finishGeometryWrites();
     void submit(bool wait);
     void createOutputs(int width,int height);
     void transitionOutput(D3D12_RESOURCE_STATES state);
@@ -183,7 +266,7 @@ struct Device::Impl {
     double queueWaitMilliseconds{};
     std::chrono::steady_clock::time_point lastQueueWait{};
     bool trackQueueWait{};
-    Event event;
+    Event event,frameSlot;
     std::array<Batch,frameCount> batches;
     std::array<ComPtr<ID3D12Resource>,frameCount> outputs;
     std::array<D3D12_RESOURCE_STATES,frameCount> outputStates{};
@@ -223,26 +306,26 @@ Device::Impl::Impl(HWND window,int initialWidth,int initialHeight,bool offscreen
         factoryStatus=CreateDXGIFactory2(0,IID_PPV_ARGS(factory.GetAddressOf()));
     require(factoryStatus,"Create DXGI factory");
     AdapterEnumeration adapters(*factory.Get());
+    const auto requested=requestedAdapter();
+    auto best=Preference::Unsupported;
     for (UINT index=0;;++index) {
         ComPtr<IDXGIAdapter1> candidate;
         const auto status=adapters.next(index,candidate);
-        if (status==DXGI_ERROR_NOT_FOUND) break;
+        if (status==DXGI_ERROR_NOT_FOUND || (FAILED(status) && gpu)) break;
         require(status,"Enumerate DXGI adapters");
         DXGI_ADAPTER_DESC1 desc{};
         if (FAILED(candidate->GetDesc1(&desc)) || (desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)!=0) continue;
-        ComPtr<ID3D12Device> selected;
-        if (FAILED(D3D12CreateDevice(candidate.Get(),minimumFeatureLevel,IID_PPV_ARGS(selected.GetAddressOf())))) continue;
-        inspectAdapterFeatures(*selected.Get(),info);
-        if (!info.supportsD3D12) continue;
+        GraphicsAdapter properties;
+        auto selected=probeAdapter(candidate,desc,properties);
+        const auto rank=preference(properties,requested);
+        // DXGI's high-performance ordering breaks ties. Keep the first viable fallback.
+        if (rank<=best) continue;
+        best=rank;
         adapter=std::move(candidate);
         gpu=std::move(selected);
-        info.name=adapterName(desc.Description);
-        info.vendorId=desc.VendorId;
-        info.deviceId=desc.DeviceId;
-        info.dedicatedBytes=desc.DedicatedVideoMemory;
+        info=std::move(properties);
         info.current=true;
-        info.nativeId=adapterId(desc.AdapterLuid);
-        break;
+        if (best==Preference::Requested || (!requested && best==Preference::NvidiaDxr)) break;
     }
     if (!gpu) throw std::runtime_error(
         "No hardware Direct3D 12 adapter with Feature Level 12_0, Shader Model 6.6, and Resource Binding Tier 3");
@@ -262,6 +345,11 @@ Device::Impl::Impl(HWND window,int initialWidth,int initialHeight,bool offscreen
     require(list->Close(),"Close initial Direct3D 12 command list");
 
     info.d3d12EnhancedBarriers=info.d3d12EnhancedBarriers && SUCCEEDED(list.As(&enhanced));
+    ComPtr<ID3D12GraphicsCommandList4> rayList;
+    info.d3d12HardwareRayTracing=info.d3d12HardwareRayTracing && SUCCEEDED(list.As(&rayList));
+    info.d3d12ShaderExecutionReordering&=info.d3d12HardwareRayTracing;
+    ComPtr<ID3D12GraphicsCommandList6> meshList;
+    info.d3d12MeshShaders=info.d3d12MeshShaders && SUCCEEDED(list.As(&meshList));
     D3D12_FEATURE_DATA_D3D12_OPTIONS6 shadingRate{};
     ComPtr<ID3D12GraphicsCommandList5> vrsList;
     vrs=SUCCEEDED(gpu->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6,&shadingRate,sizeof(shadingRate))) &&
@@ -296,11 +384,36 @@ Device::Impl::Impl(HWND window,int initialWidth,int initialHeight,bool offscreen
         desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount=frameCount;
         desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        desc.Flags=swapFlags;
+        const auto latency=requestedFrameLatency();
+        if (latency) swapFlags|=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         ComPtr<IDXGISwapChain1> created;
-        require(factory->CreateSwapChainForHwnd(queue.Get(),window,&desc,nullptr,nullptr,
-            created.GetAddressOf()),"Create Direct3D 12 flip-model swap chain");
+        const auto createSwap=[&] {
+            desc.Flags=swapFlags;
+            return factory->CreateSwapChainForHwnd(queue.Get(),window,&desc,nullptr,nullptr,
+                created.ReleaseAndGetAddressOf());
+        };
+        auto result=createSwap();
+        // Some DXGI implementations reject waitable flip chains or tearing. Preserve
+        // the successful flags across ResizeBuffers and never wait on a normal chain.
+        if (FAILED(result) && latency) {
+            swapFlags&=~static_cast<unsigned>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+            result=createSwap();
+        }
+        if (FAILED(result) && swapFlags) {
+            swapFlags=0;
+            result=createSwap();
+        }
+        require(result,"Create Direct3D 12 flip-model swap chain");
         require(created.As(&swap),"Get Direct3D 12 swap-chain interface");
+        if ((swapFlags&DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) &&
+            SUCCEEDED(swap->SetMaximumFrameLatency(latency))) {
+            const auto handle=swap->GetFrameLatencyWaitableObject();
+            if (handle && handle!=INVALID_HANDLE_VALUE) {
+                frameSlot.reset(handle);
+                info.d3d12MaximumFrameLatency=latency;
+                waitForFrameSlot();
+            }
+        }
         require(factory->MakeWindowAssociation(window,DXGI_MWA_NO_ALT_ENTER),"Set Direct3D 12 window association");
     }
     createOutputs(initialWidth,initialHeight);
@@ -308,6 +421,19 @@ Device::Impl::Impl(HWND window,int initialWidth,int initialHeight,bool offscreen
 
 void Device::Impl::check() const {
     require(gpu->GetDeviceRemovedReason(),"Direct3D 12 device");
+}
+
+void Device::Impl::waitForFrameSlot() {
+    // Pace *before* polling input for the next frame. Bound the wait so a display
+    // mode change or a suspended window cannot strand the event loop. This is
+    // distinct from fence contention tracked by the upload scheduler.
+    if (!frameSlot) return;
+    const auto status=WaitForSingleObject(frameSlot.get(),50);
+    if (status==WAIT_TIMEOUT) check();
+    else if (status!=WAIT_OBJECT_0) {
+        frameSlot.reset();
+        info.d3d12MaximumFrameLatency=0;
+    }
 }
 
 void Device::Impl::wait(std::uint64_t value) {
@@ -407,6 +533,7 @@ void Device::Impl::beginCommands() {
 
 void Device::Impl::submit(bool waitForGpu) {
     if (recording) {
+        finishGeometryWrites();
         require(list->Close(),"Close Direct3D 12 command list");
         ID3D12CommandList* lists[]{list.Get()};
         queue->ExecuteCommandLists(1,lists);
@@ -635,8 +762,10 @@ void Device::present(bool vsync) {
     state.submit(false);
     if (flip) {
         const UINT flags=!vsync && (state.swapFlags&DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)?DXGI_PRESENT_ALLOW_TEARING:0;
-        require(state.swap->Present(vsync?1u:0u,flags),"Present Direct3D 12 frame");
+        const auto status=state.swap->Present(vsync?1u:0u,flags);
+        require(status,"Present Direct3D 12 frame");
         state.targetIndex=state.swap->GetCurrentBackBufferIndex();
+        if (status!=DXGI_STATUS_OCCLUDED) state.waitForFrameSlot();
     }
     state.outputActive=false;
 }
@@ -681,12 +810,14 @@ Upload Device::allocateUpload(std::size_t bytes,std::size_t alignment) {
         state.submit(false);
     state.beginCommands();
     auto& pages=state.batches[state.batchIndex].uploadPages;
-    for (std::size_t i=state.uploadPageIndex;i<pages.size();++i) {
+    const bool bulk=alignedBytes>uploadPageSize;
+    for (std::size_t i=bulk?0u:state.uploadPageIndex;i<pages.size();++i) {
         auto& page=pages[i];
+        if (!matchingUploadPage(page.size,alignedBytes)) continue;
         const auto offset=alignUp(page.used,alignment);
         if (offset>page.size || bytes>page.size-offset) continue;
         page.used=offset+bytes;
-        state.uploadPageIndex=i;
+        if (!bulk) state.uploadPageIndex=i;
         state.pendingUploadBytes+=alignedBytes;
         return {page.resource.Get(),page.mapped+offset,page.address+offset,offset};
     }
@@ -700,6 +831,38 @@ Upload Device::allocateUpload(std::size_t bytes,std::size_t alignment) {
     state.pendingUploadBytes+=alignedBytes;
     // Smaller previous pages may still serve future allocations this frame.
     return {page.resource.Get(),page.mapped,page.address,0};
+}
+
+ComPtr<ID3D12Resource> Device::geometryPage(std::size_t bytes) {
+    return createBuffer(*device(),bytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
+}
+
+void Device::Impl::publishGeometry(std::span<ID3D12Resource* const> pages) {
+    std::array<D3D12_RESOURCE_BARRIER,GeometryWrites<ID3D12Resource*>::capacity> barriers{};
+    const auto read=D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+    for (std::size_t i=0;i<pages.size();++i) {
+        barriers[i].Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barriers[i].Transition={pages[i],D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COPY_DEST,read};
+    }
+    list->ResourceBarrier(static_cast<UINT>(pages.size()),barriers.data());
+}
+
+void Device::Impl::finishGeometryWrites() {
+    geometryWrites.flush([this](auto pages) { publishGeometry(pages); });
+}
+
+void Device::finishGeometryWrites() { impl->finishGeometryWrites(); }
+
+void Device::copyGeometry(ID3D12Resource* resource,unsigned offset,const Upload& upload,std::size_t bytes,bool fresh) {
+    auto* list=commands();
+    // The slot pool owns the page while in use. If the last slot is
+    // released before flushing, retire() holds it through this list's fence.
+    const bool first=impl->geometryWrites.begin(resource,[this](auto pages) { impl->publishGeometry(pages); });
+    if (first && !fresh) {
+        const auto read=D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        transition(resource,read,D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    list->CopyBufferRegion(resource,offset,upload.resource,upload.offset,bytes);
 }
 
 ComPtr<ID3D12Resource> Device::uploadBuffer(std::span<const std::byte> bytes,D3D12_RESOURCE_STATES state,

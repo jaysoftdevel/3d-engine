@@ -1,3 +1,7 @@
+#if defined(JSD_DXR)
+#include "scene_dxr.hlsli"
+#endif
+
 float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 projection,
                        float4 filter, uint descriptor, uint penumbraQuality, out float weight) {
     weight = 0.0;

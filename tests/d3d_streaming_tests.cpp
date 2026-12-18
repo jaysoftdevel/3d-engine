@@ -1,0 +1,162 @@
+#include "../src/dx11/stream_demand.hpp"
+#include "../src/dx12/geometry_pages.hpp"
+#include "../src/dx12/geometry_writes.hpp"
+#include "../src/dx12/residency_budget.hpp"
+#include "../src/dx12/upload_page_cache.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <iostream>
+#include <limits>
+#include <set>
+#include <stdexcept>
+#include <vector>
+
+using namespace rf::gfx;
+namespace {
+void require(bool ok,const char* why) {
+    if (!ok) throw std::runtime_error(why);
+}
+
+void firstRequest() {
+    dx11::StreamDemand demand;
+    std::vector<unsigned> queue;
+    for (unsigned frame=0;frame<1000u;++frame) {
+        demand.request(queue,42u,std::numeric_limits<float>::max());
+        require(queue.size()==1u && queue[0]==42u,"first request was lost");
+        demand.request(queue,42u,100.f);
+        demand.request(queue,42u,12.f);
+        demand.request(queue,42u,60.f);
+        require(queue.size()==1u && demand.distance==12.f,"nearest demand must win once");
+        queue.clear();
+        demand={};
+    }
+}
+
+void localResidency() {
+    using namespace dx12;
+    constexpr auto mib=detail::streamMiB;
+    constexpr auto gib=1024ull*mib;
+    const auto plan=[](std::uint64_t dedicated,std::uint64_t budget,std::uint64_t usage,
+                       bool nvidia=true,bool uma=false) {
+        return residencyBudget(dedicated,budget,usage,320u*mib,960u*mib,nvidia,uma);
+    };
+    for (auto fallback:{plan(12*gib,0,0),plan(4*gib,3*gib,0),plan(12*gib,10*gib,2*gib,true,true)}) {
+        require(fallback.limits.meshes==96u*mib && fallback.limits.textureDetail==384u*mib &&
+            fallback.limits.meshUpload==3u*mib && fallback.limits.copyMipUpload==0u,
+            "unknown, small or unified memory did not retain the bounded fallback");
+    }
+    const auto ordinary=plan(12*gib,10*gib,4*gib,false).limits;
+    const auto roomy=plan(12*gib,10*gib,4*gib).limits;
+    require(ordinary.meshes==640u*mib && ordinary.copyMipUpload==24u*mib &&
+        roomy.meshes>ordinary.meshes && roomy.textureDetail>ordinary.textureDetail &&
+        roomy.copyMipUpload==32u*mib && roomy.directMipUpload==4u*mib,
+        "healthy discrete cache and transfer rates");
+    const auto smaller=plan(8*gib,7*gib,3*gib).limits;
+    require(smaller.copyMipUpload==24u*mib && smaller.meshUpload==8u*mib,
+        "prepared 4K block-compressed level can fit the mid-tier copy lane");
+    const auto squeezed=plan(12*gib,10*gib,9*gib);
+    require(!squeezed.pressure && squeezed.limits.meshes==320u*mib &&
+        squeezed.limits.textureDetail==960u*mib && !squeezed.limits.copyMipUpload,
+        "transient reserve dip must stop expansion without flushing warm data");
+    for (auto pressure:{plan(12*gib,10*gib,11*gib),plan(8*gib,12*gib,8*gib)}) {
+        require(pressure.pressure && pressure.limits.meshes==288u*mib &&
+            pressure.limits.textureDetail==864u*mib && !pressure.limits.copyMipUpload,
+            "pressure must honor both DXGI and physical capacity, trimming cold data in steps");
+    }
+    for (unsigned used=0;used<=13000;used+=7) {
+        auto p=plan(12*gib,10*gib,used*mib);
+        const auto free=10*gib-std::min<std::uint64_t>(10*gib,used*mib);
+        const auto growth=remainingBytes(p.limits.meshes,320u*mib)+remainingBytes(p.limits.textureDetail,960u*mib);
+        require(growth<=remainingBytes(free,10*gib/6u)*7u/8u,"combined cache grant exceeded available room");
+    }
+    const auto first=copyAllowance(roomy.copyMipUpload,0,0,false);
+    require(first.fits(16u*mib,22u*mib) && !first.fits(64u*mib,86u*mib),
+        "oversized levels must go directly to sliced uploads");
+    const auto second=copyAllowance(roomy.copyMipUpload,1,70u*mib,false);
+    require(second.upload==16u*mib && second.destinations==10u*mib && !second.fits(8u*mib,11u*mib),
+        "a second batch must fit both the upload and destination windows");
+    require(!copyAllowance(roomy.copyMipUpload,2,20u*mib,false).upload &&
+        !copyAllowance(roomy.copyMipUpload,1,10u*mib,true).upload &&
+        copyAllowance(roomy.copyMipUpload,0,0,true).upload==8u*mib &&
+        !copyAllowance(smaller.copyMipUpload,1,70u*mib,false).destinations,
+        "backpressure or a smaller budget must stop additional copy submissions");
+    const auto preferred=[](unsigned a,unsigned b) { return a%9u==b%9u?a<b:a%9u>b%9u; };
+    std::vector<unsigned> candidates;
+    for (unsigned i=0;i<1024;++i) candidates.push_back((i*37u)%1024u);
+    auto expected=candidates;
+    std::ranges::sort(expected,preferred);
+    for (unsigned count:{0u,4u,48u,1024u,~0u}) {
+        auto ordered=candidates;
+        orderForEviction(ordered,count,preferred);
+        const auto n=std::min<std::size_t>(ordered.size(),count);
+        require(std::equal(ordered.rbegin(),ordered.rbegin()+n,expected.rbegin()),
+            "partial pressure trim changed the deterministic eviction order");
+    }
+}
+
+void uploadLifetime() {
+    using namespace dx12;
+    using Clock=std::chrono::steady_clock;
+    const auto now=Clock::time_point{}+std::chrono::seconds(30);
+    struct Page { std::size_t size,used; Clock::time_point lastUsed; };
+    static_assert(!matchingUploadPage(32u*uploadPageSize,256u));
+    static_assert(!matchingUploadPage(32u*uploadPageSize,2u*uploadPageSize));
+    static_assert(matchingUploadPage(2u*uploadPageSize,uploadPageSize+100u));
+    static_assert(matchingUploadPage(uploadPageSize,256u));
+    std::vector<Page> pages(24u,Page{uploadPageSize,uploadPageSize,{}});
+    pages.insert(pages.begin(),{32u*uploadPageSize,32u*uploadPageSize,{}});
+    recycleUploadPages(pages,now);
+    require(pages.size()==25u,"recently used upload pages must survive");
+    recycleUploadPages(pages,now+std::chrono::milliseconds(20));
+    std::size_t reserved=0;
+    for (const auto& page:pages) reserved+=page.size;
+    require(reserved<=2u*uploadPageSize+spareUploadBytes,"idle burst escaped the spare limit");
+    recycleUploadPages(pages,now+uploadPageIdleLimit);
+    require(pages.size()==2u,"expired upload pages were retained");
+}
+
+void pageCopies() {
+    dx12::GeometryPages<unsigned> pool;
+    dx12::GeometryWrites<unsigned> writes;
+    unsigned generated=0,previous=0,barriers=0,publications=0;
+    std::set<unsigned> writing;
+    const auto publish=[&](std::span<const unsigned> pages) {
+        require(!pages.empty() && pages.size()<=writes.capacity,"invalid page batch");
+        for (auto page:pages) require(writing.erase(page)==1u,"invalid read transition");
+        require(writing.empty(),"missing page at boundary");
+        ++publications;
+        barriers+=static_cast<unsigned>(pages.size());
+    };
+    const auto copy=[&](unsigned size,bool staged) {
+        const auto part=pool.acquire(size,staged,[&](unsigned){ return ++generated; });
+        const bool changed=writes.begin(part.resource,publish);
+        require(changed==writing.insert(part.resource).second,"duplicate write transition");
+        previous+=part.fresh?1u:2u;
+        if (changed && !part.fresh) ++barriers;
+        return part.slot;
+    };
+    // Exercise page reuse, bounded publication, draws and upload-list splits.
+    // These are synthetic writes, not timing samples from a GPU.
+    for (unsigned i=0;i<50000u;++i) {
+        const auto slot=copy(144u*(1u+(i*37u)%64u),i%3u==0u);
+        if (i%7u==0u) pool.release(slot);
+        if (i%1019u==0u) {
+            writes.flush(publish);
+            require(writing.empty(),"page still writable at draw");
+        }
+    }
+    writes.flush(publish);
+    writes.flush(publish);
+    require(writing.empty() && barriers<previous/2u,"geometry barriers were not batched");
+    std::cout<<"50000 modeled pooled mesh copies: "<<previous<<" individual barriers, "
+             <<barriers<<" grouped barriers, "<<publications<<" publication calls\n";
+}
+}
+int main() {
+    firstRequest();
+    localResidency();
+    pageCopies();
+    uploadLifetime();
+    std::cout<<"Request order, residency limits, copy backpressure, eviction, recycling and draw boundaries passed\n";
+}

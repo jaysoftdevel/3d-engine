@@ -8,7 +8,7 @@
 
 namespace rf {
 class Platform;
-namespace gfx { struct RendererStartup; struct ShaderBuildProgress; }
+namespace gfx { struct FramePixels; struct RendererStartup; struct ShaderBuildProgress; }
 }
 
 namespace jsd::shell {
@@ -118,7 +118,7 @@ class Window {
                      std::optional<float> completion = {});
     // The opening fraction runs from zero to one independently of loading progress.
     void presentLoading(std::string_view phase, int percent, const StartupFrame& backdrop = {},
-                        float opening = 1.f);
+                        float opening = 1.f, rf::gfx::FramePixels* capture = nullptr);
     // Display a decoded frame without the scene renderer, preserving its aspect ratio.
     void presentFilm(const StartupFrame&,std::string_view hint={});
     // Optionally play the remainder of the opening when loading completes early.

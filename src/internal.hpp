@@ -1,4 +1,6 @@
 #pragma once
+#include "mesh_archive.hpp"
+#include "mip_backing.hpp"
 #include "frontier/jobs.hpp"
 #include "frontier/renderer.hpp"
 #include "frontier/culling.hpp"
@@ -47,7 +49,11 @@ public:
     friend bool operator==(unsigned id,const ShaderProgram& program) { return id!=0 && id==program.handle; }
 };
 struct GpuMesh {
-    unsigned vao = 0, vbo = 0, ibo = 0;
+    unsigned vbo = 0, ibo = 0;
+    // Small indexed meshes keep indices at byte zero, followed by vertices.
+    std::size_t vertexOffset() const noexcept {
+        return ibo && ibo==vbo?std::size_t(count)*sizeof(unsigned):0u;
+    }
     int count = 0;
     unsigned uniqueVertices = 0;
     unsigned revision = 0;
@@ -74,6 +80,10 @@ struct GpuTexture {
         int width, height;
         std::vector<unsigned char> bytes;
         std::shared_ptr<const std::vector<unsigned char>> softwareBlocks{};
+        detail::MipBacking backing{};
+        std::span<const unsigned char> view() const noexcept {
+            return backing.view(softwareBlocks?*softwareBlocks:bytes);
+        }
     };
     unsigned object = 0;
     int width = 0, height = 0, uploadedWidth = 0, uploadedHeight = 0;
@@ -150,6 +160,10 @@ struct Renderer::Impl {
     SettingsReport report;
     Statistics stats;
     std::map<unsigned, GpuMesh> meshes;
+    // The vertex format is common to all regular draws. Cache only a bounded
+    // set of recently used array bindings, keyed by each mesh's unique VBO.
+    struct VertexBinding { unsigned vao{},vbo{}; };
+    std::array<VertexBinding,4096> meshBindings{};
     std::map<unsigned, GpuTexture> textures;
     unsigned nextMesh = 1, nextTexture = 1;
     std::array<MeshId, 3> primitives{};
@@ -276,7 +290,7 @@ struct Renderer::Impl {
     unsigned oitAccum = 0, oitReveal = 0, oitFbo = 0;
     ShaderProgram oitSceneProgram, oitCompositeProgram;
     // Spatial upscaling and frame interpolation share one output-resolution set of targets.
-    ShaderProgram spatialUpscaleProgram, sharpenProgram, interpolateProgram;
+    ShaderProgram spatialUpscaleProgram, compactUpscaleProgram, sharpenProgram, interpolateProgram;
     // Software ray-traced sun visibility against ReflectionBox proxies, sampled by the scene shader on unit 18.
     ShaderProgram rtShadowProgram;
     TargetBuffer rtShadowMask;
@@ -607,12 +621,17 @@ struct Renderer::Impl {
     void destroy(Tile &);
     GpuMesh upload(std::span<const Vertex>);
     GpuMesh upload(std::span<const Vertex>, std::span<const unsigned>);
-    void describeVertexArray(unsigned vao, unsigned vbo, unsigned ibo);
+    void describeVertexArray(unsigned vao, unsigned vbo, unsigned ibo, std::size_t offset=0);
+    void bindMesh(const GpuMesh &);
+    void releaseMeshBuffers(GpuMesh &);
     void upload(GpuTexture &);
+    detail::MeshArchive meshArchive;
+    detail::MipCache mipCache;
     struct StreamMesh {
         std::vector<Vertex> vertices;
         std::vector<unsigned> indices;
-        std::size_t bytes() const { return vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned); }
+        detail::MeshArchive::Ref backing{};
+        std::size_t bytes() const { return backing.bytes()+vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned); }
         unsigned requestedFrame=0;
         float distance=0;
         bool requested=false;

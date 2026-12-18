@@ -1,6 +1,9 @@
 #pragma once
 
 #include "scene_frame.hpp"
+#include "dxr_city.hpp"
+#include "dlss.hpp"
+#include "scene_order.hpp"
 #include "pipeline_cache.hpp"
 
 #include <frontier/culling.hpp>
@@ -34,9 +37,9 @@ struct ColorTarget {
     unsigned width{},height{};
     ComPtr<ID3D12Resource> color;
     ComPtr<ID3D12DescriptorHeap> rtv;
-    Descriptor srv;
+    Descriptor srv,uav;
     D3D12_CPU_DESCRIPTOR_HANDLE view() const { return rtv->GetCPUDescriptorHandleForHeapStart(); }
-    void ensure(Device& gpu,unsigned w,unsigned h,DXGI_FORMAT format=hdrFormat);
+    void ensure(Device& gpu,unsigned w,unsigned h,DXGI_FORMAT format=hdrFormat,bool writable=false);
     void release(Device& gpu);
 };
 
@@ -89,6 +92,8 @@ struct RenderQueue {
 struct FrameScratch {
     RenderQueue queue;
     std::vector<Candidate> candidates;
+    SceneOrder order;
+    std::vector<std::array<Float4,3>> packedDecals;
     std::vector<Uint4> damage;
     std::vector<detail::ProjectedLight> projectedLights;
     std::vector<std::pair<float,Sprite>> transparentSprites;
@@ -123,6 +128,18 @@ struct SceneState {
     PipelineCache cache;
     std::uint64_t rootKey{};
     SceneTargets scene,preview;
+    DxrCity dxrCity;
+    Dlss dlss;
+    ColorTarget dlssMotionTarget;
+    bool dlssFrame{},dxrSurface{},dxrBlocked{},dlssBlocked{};
+    ComPtr<ID3D12PipelineState> dlssVelocity,dlssPublish,dxrTrace;
+    std::array<ComPtr<ID3D12PipelineState>,8> dxrSurfacePipelines;
+    std::array<ComPtr<ID3D12PipelineState>,4> dxrMesh,dxrRead,dxrOpaqueMotion,dxrReflectiveMotion;
+    bool prepareRays(bool shadow,bool reflection,bool prepass,bool motion,bool reflective);
+    bool prepareDlssPipelines();
+    bool waveDepthChecked{};
+    ComPtr<ID3D12PipelineState> waveDepth;
+    bool prepareWaveDepth();
     SunTarget sun,sunFar;
     ColorTarget bloomPrefilterTarget,bloomTarget,motionFiltered;
     ColorTarget exposureTiles;

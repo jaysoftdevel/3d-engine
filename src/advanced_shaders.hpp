@@ -135,7 +135,7 @@ void main() {
 inline const std::string taa = std::string(R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;
 uniform sampler2D source,history,motionMap,surfaceMap;
-uniform vec2 pixel;uniform vec4 jitter;uniform float weight;uniform int valid,upscale;
+uniform vec2 pixel;uniform vec4 jitter;uniform float weight;uniform int valid,upscale,detailed;
 )GLSL")+temporal::colorSpace+R"GLSL(
 vec3 reconstruct(vec2 uv,ivec2 size){
  // Use the central 2x2 footprint to limit ringing at HDR silhouettes.
@@ -157,16 +157,37 @@ void main(){
  ivec2 size=textureSize(motionMap,0),at=clamp(ivec2(floor(uv*vec2(size))),ivec2(0),size-1);
  vec3 current=upscale!=0?reconstruct(uv,size):texture(source,uv).rgb;
  vec4 motion=texelFetch(motionMap,at,0);
- if(upscale!=0&&motion.w>0.){
-  // Favor the nearest surface where several projected edge pixels share a bilinear footprint.
-  ivec2 origin=ivec2(floor(uv*vec2(size)-.5));
+ // Decode the reactive bit BEFORE filtering. Ordinary low-specular asphalt
+ // and planar water carry unrelated material flags in the lower seven bits.
+ vec2 footprint=uv*vec2(size)-.5,phase=fract(footprint);
+ vec4 taps=vec4(1.-phase.x,phase.x,phase.x,1.-phase.x)*vec4(phase.yy,1.-phase.yy);
+ vec4 flags=textureGather(surfaceMap,uv,3);
+ bool reactive=dot(taps,step(vec4(.5),flags))>.001;
+ // Mark rejected history too, so spray or a passing headlamp cannot leak
+ // into the first frame after the underlying opaque surface is uncovered.
+ color=vec4(current,reactive?-1.:motion.w);
+ if(reactive||valid==0||motion.z<=0.||motion.w<=0.)return;
+ float separation=0.;
+ if(upscale!=0||detailed!=0){
+  ivec2 origin=ivec2(floor(footprint));
+  vec4 primary=motion;
   for(int j=0;j<2;++j)for(int i=0;i<2;++i){
    vec4 tap=texelFetch(motionMap,clamp(origin+ivec2(i,j),ivec2(0),size-1),0);
-   if(tap.w>0.&&tap.w<motion.w&&tap.w>motion.w*.90)motion=tap;
+   if(detailed!=0){
+    // A road and a moving car can share a depth at the contact patch.
+    // Detect conflicting motion without penalizing coherent camera pans.
+    float w=(i==0?1.-phase.x:phase.x)*(j==0?1.-phase.y:phase.y);
+    // The sky has no object velocity. A stationary pole against the
+    // sky should still accumulate partial coverage under camera jitter.
+    vec2 neighbour=tap.w>0.&&tap.z>0.?tap.xy:jitter.xy-jitter.zw;
+    vec2 delta=(neighbour-primary.xy)/pixel;
+    float conflict=smoothstep(.36,9.,dot(delta,delta));
+    separation=max(separation,conflict*smoothstep(.005,.2,w));
+   }else if(tap.w>0.&&tap.w<motion.w&&tap.w>motion.w*.90)motion=tap;
   }
  }
- color=vec4(current,motion.w);
- if(valid==0||motion.z<=0.||motion.w<=0.)return;
+ color.a=motion.w;
+ if(motion.z<=0.)return;
  vec2 velocity=motion.xy-jitter.xy+jitter.zw,oldUV=texcoord-velocity;
  if(any(isnan(oldUV))||any(lessThan(oldUV,vec2(0)))||any(greaterThan(oldUV,vec2(1))))return;
 
@@ -175,39 +196,62 @@ void main(){
  vec2 p=oldUV*vec2(historySize)-.5,f=fract(p);
  ivec2 origin=ivec2(floor(p));
  float depthTolerance=max(.06,motion.z*.014),coverage=0.;
- vec3 oldColor=vec3(0);
+ vec3 oldColor=vec3(0),fringeColor=vec3(0);
+ float fringeCoverage=0.;
  for(int y=0;y<2;++y)for(int x=0;x<2;++x){
   vec4 tap=texelFetch(history,clamp(origin+ivec2(x,y),ivec2(0),historySize-1),0);
   float tapWeight=(x==0?1.-f.x:f.x)*(y==0?1.-f.y:f.y);
+  if(tap.a<0.)continue;
+  // Filter in bounded HDR space so a fractional overlap with a bright
+  // sign cannot dominate the entire reprojected pixel.
+  vec3 radiance=detailed!=0?temporalEncode(tap.rgb):tap.rgb;
+  fringeColor+=radiance*tapWeight;
+  fringeCoverage+=tapWeight;
   tapWeight*=1.-smoothstep(depthTolerance,depthTolerance*2.,abs(tap.a-motion.z));
-  oldColor+=tap.rgb*tapWeight;
+  oldColor+=radiance*tapWeight;
   coverage+=tapWeight;
  }
- float motionPixels=length(velocity/pixel);
+ float motionPixels=length(velocity*vec2(historySize));
  // Retain partial coverage on static hairlines that move in and out of a sample with jitter.
  float silhouette=(1.-coverage)*.52*(1.-smoothstep(.08,.85,motionPixels));
- if(silhouette>0.){
-  oldColor+=texture(history,oldUV).rgb*silhouette;
-  coverage+=silhouette;
+ if(detailed!=0){
+  // Do not refill holes from unrelated geometry. Only a jittered,
+  // partially matched static edge benefits from a little extra coverage.
+  silhouette*=smoothstep(.02,.35,coverage)*(1.-separation);
+  if(all(equal(jitter.xy,jitter.zw)))silhouette=0.;
  }
+ oldColor+=fringeColor*silhouette;
+ coverage+=fringeCoverage*silhouette;
  if(coverage<.06)return;
  vec3 center=temporalEncode(current),low=center,high=center,mean=vec3(0),square=vec3(0);
  for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
   vec3 tap=temporalEncode(texture(source,uv+vec2(x,y)*pixel).rgb);
   low=min(low,tap);high=max(high,tap);mean+=tap/9.;square+=tap*tap/9.;
  }
- vec3 spread=sqrt(max(vec3(0),square-mean*mean))*1.65+vec3(.006,.004,.004);
- vec3 previous=temporalEncode(oldColor/coverage);
- vec3 bounded=temporalClip(previous,min(center,max(low,mean-spread)),max(center,min(high,mean+spread)));
+ float radius=mix(1.65,.96,separation);
+ vec3 spread=sqrt(max(vec3(0),square-mean*mean))*radius+vec3(.006,.004,.004);
+ vec3 previous=detailed!=0?oldColor/coverage:temporalEncode(oldColor/coverage);
+ vec3 minimum=min(center,max(low,mean-spread)),maximum=max(center,min(high,mean+spread));
+ vec3 bounded=temporalClip(previous,minimum,maximum);
+ if(detailed!=0){
+  // Clip along the actual chroma transition rather than toward the center
+  // of the box. A red light crossing a blue sign must not leave new hues.
+  vec3 delta=previous-center;
+  vec3 room=mix(center-minimum,maximum-center,step(vec3(0),delta));
+  vec3 amount=mix(vec3(1),clamp(room/max(abs(delta),vec3(.00001)),0.,1.),step(vec3(.00001),abs(delta)));
+  bounded=center+delta*min(amount.x,min(amount.y,amount.z));
+ }
  // A clipped bright trail must not be re-used at the trailing edge of a pan.
  // Preserve converged street markings when the reprojected colour agrees.
  float correction=abs(previous.x-bounded.x)/max(.045,max(center.x,bounded.x));
  float agreement=1.-smoothstep(.14,.62,correction);
  float movingEdge=smoothstep(.72,5.,motionPixels)*smoothstep(.09,.31,high.x-low.x);
  agreement*=1.-.50*movingEdge*smoothstep(.08,.38,abs(previous.x-center.x));
- // Color is bilinearly reconstructed. Any reactive tap invalidates the combined history sample.
- float reactive=step(.001,texture(surfaceMap,uv).a);
- float blend=weight*sqrt(coverage)*(1.-reactive)*agreement/(1.+motionPixels*.051);
+ if(detailed!=0){
+  float tintChange=length(previous.yz-bounded.yz);
+  agreement*=(1.-.84*separation)*(1.-smoothstep(.035,.22,tintChange));
+ }
+ float blend=weight*sqrt(coverage)*agreement/(1.+motionPixels*.051);
  color.rgb=temporalDecode(mix(center,bounded,blend));
 })GLSL";
 inline const char *upscale = R"GLSL(#version 460 core
@@ -266,7 +310,7 @@ vec2 edgeOffset(float m,float r,float l,float s,float n){
 void main(){
  vec3 base=texture(source,texcoord).rgb;
  // Additive particles are already filtered and do not have valid opaque-surface edges.
- if(edgeStrength>0.&&texture(reactiveMap,texcoord+sceneJitter).a>.25){color=vec4(base,1);return;}
+ if(edgeStrength>0.&&texture(reactiveMap,texcoord+sceneJitter).a>=.5){color=vec4(base,1);return;}
  if(sameSize!=0&&sharpening<=0.&&edgeStrength<=0.){color=vec4(base,1);return;}
  vec3 a=texture(source,texcoord+vec2(pixel.x,0)).rgb,b=texture(source,texcoord-vec2(pixel.x,0)).rgb;
  vec3 c=texture(source,texcoord+vec2(0,pixel.y)).rgb,d=texture(source,texcoord-vec2(0,pixel.y)).rgb;
@@ -334,16 +378,21 @@ void main(){color=vec4(clamp(bloomScatter(texcoord,pixel,quality),vec3(0),vec3(6
 )GLSL";
 inline const char *luminance = R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source,depthMap;uniform vec2 sceneJitter;
+uniform int roadMeter;
 void main(){float l=dot(max(texture(source,texcoord).rgb,vec3(0)),vec3(.2126,.7152,.0722));
- vec2 p=texcoord-.5;float weight=(.15+exp(-dot(p,p)*9.))*(texture(depthMap,texcoord+sceneJitter).r>=.999999?.05:1.);
+ // GL uses a bottom-left origin. Meter below the horizon as on D3D12.
+ vec2 p=texcoord-vec2(.5,roadMeter!=0?.40:.5);
+ float weight=(.15+exp(-dot(p,p)*9.))*(texture(depthMap,texcoord+sceneJitter).r>=.999999?.05:1.);
+ if(roadMeter!=0)weight*=1.-.76*smoothstep(.66,6.,l);
  // Deep black paint and tiny intense emitters should not drive the whole view.
  weight*=clamp(l/(l+.03)/(1.+l/64.),.025,1.);
  float value=log(clamp(l,.000244140625,4096.));color=vec4(value*weight,weight,value,1);})GLSL";
 inline const char *exposure = R"GLSL(#version 460 core
-in vec2 texcoord;out vec4 color;uniform sampler2D source,previous;uniform float level,dt,speed,minEV,maxEV;uniform int valid;
+in vec2 texcoord;out vec4 color;uniform sampler2D source,previous;uniform float level,dt,speed,minEV,maxEV,exposureKey;uniform int valid,roadMeter;
 void main(){vec2 meter=textureLod(source,vec2(.5),level).rg;float logAverage=meter.x/max(meter.y,.00001);
- float target=clamp(log2(.18)-logAverage*1.442695,minEV,maxEV),old=log2(max(texture(previous,vec2(.5)).r,.000001));
- float rate=speed*(target>old?.45:1.),value=valid!=0?mix(old,target,1.-exp(-dt*rate)):target;color=vec4(exp2(value),0,0,1);})GLSL";
+ float target=clamp(log2(exposureKey)-logAverage*1.442695,minEV,maxEV),old=log2(max(texture(previous,vec2(.5)).r,.000001));
+ float rate=speed*(roadMeter!=0?(target>old?.70:1.35):(target>old?.45:1.));
+ float value=valid!=0?mix(old,target,1.-exp(-dt*rate)):target;color=vec4(exp2(value),0,0,1);})GLSL";
 inline const char *environment = R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source;uniform int face,irradiance;uniform float roughness;
 float radical(uint bits){bits=(bits<<16u)|(bits>>16u);bits=((bits&0x55555555u)<<1u)|((bits&0xAAAAAAAAu)>>1u);bits=((bits&0x33333333u)<<2u)|((bits&0xCCCCCCCCu)>>2u);bits=((bits&0x0F0F0F0Fu)<<4u)|((bits&0xF0F0F0F0u)>>4u);bits=((bits&0x00FF00FFu)<<8u)|((bits&0xFF00FF00u)>>8u);return float(bits)*2.3283064365386963e-10;}

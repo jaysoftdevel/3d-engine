@@ -17,11 +17,15 @@ void viewport(ID3D12GraphicsCommandList* commands,int x,int y,int width,int heig
 
 void renderBatches(SceneState& state,std::span<const Batch> batches,ScenePass pass,Statistics* stats) {
     auto* commands=state.gpu.commands();
+    // Resolve each variant once per pass. The same index may refer to a
+    // different pipeline on the next pass, preview or scene.
+    std::array<ID3D12PipelineState*,16> pipelines{};
     ID3D12PipelineState* previousPipeline=nullptr;
     const Mesh* previousMesh=nullptr;
     for (const auto& batch:batches) {
         const auto& mesh=*batch.mesh;
-        auto* pso=pass==ScenePass::Shadow?state.shadowPipeline(batch.pipeline):
+        auto*& pso=pipelines[batch.pipeline];
+        if (!pso) pso=pass==ScenePass::Shadow?state.shadowPipeline(batch.pipeline):
             pass==ScenePass::Depth?state.cameraDepthPipeline(batch.pipeline):
             pass==ScenePass::MotionDepth?state.motionPipeline(batch.pipeline):
             pass==ScenePass::OpaqueWithMotion || pass==ScenePass::ReflectiveOpaqueWithMotion?
@@ -113,6 +117,8 @@ void bindFrameConstants(Device& gpu,const Frame& frame) {
 void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,const RenderQueue& queue,
     D3D12_CPU_DESCRIPTOR_HANDLE destination,int x,int y,int width,int height,bool shadeSkyCoarsely,Statistics* stats) {
     auto& gpu=state.gpu;
+    // Covers both scene rendering and preview draws on the direct list.
+    gpu.finishGeometryWrites();
     auto frame=input;
     frame.displaySize={float(width),float(height),1.f/float(width),1.f/float(height)};
     const bool motionBuffer=frame.temporalResources[0]!=noIndex;
@@ -174,7 +180,19 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     const bool fusedMotion=motionBuffer && !depthPrepass;
     const bool depthBeforeTranslucency=reflections || ambientOcclusion ||
         (frame.froxelGrid[0]!=0 && queue.lightSpriteStart!=0);
-    const bool lateDepth=!depthPrepass && !depthBeforeTranslucency && frame.postLens[2]>0.f;
+    const bool neural=temporal && (&targets==&state.scene) && state.dlssFrame;
+    const bool lateDepth=!depthPrepass && !depthBeforeTranslucency && (frame.postLens[2]>0.f || neural);
+    const bool traceRays=reflections && (frame.rayResources[2]&1u);
+    const bool shadowRays=!queue.opaque.empty() && (frame.rayResources[2]&2u);
+    const bool rayActive=state.prepareRays(shadowRays,traceRays,depthPrepass,motionBuffer,reflections);
+    const bool waveDepth=hierarchy && rayActive && traceRays && state.prepareWaveDepth();
+    if (!rayActive) frame.rayResources={noIndex,noIndex,0u,0u};
+    if (stats) {
+        stats->dxrReflections=rayActive && traceRays;
+        stats->worldReflectionTracing=stats->dxrReflections;
+        stats->dxrShadows=rayActive && shadowRays;
+        stats->rayTracedShadows=stats->dxrShadows;
+    }
     if (depthPrepass) frame.sceneFeatures[0]=targets.depthSrv.index;
     const auto frameConstants=bindQueue(state,frame,queue,stats);
     auto* commands=gpu.commands();
@@ -293,22 +311,43 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
         if (hierarchy) {
             auto& fine=state.reflectionDepthFine;
             auto& coarse=state.reflectionDepthCoarse;
-            fine.ensure(gpu,(targets.width+3u)/4u,(targets.height+3u)/4u,DXGI_FORMAT_R32_FLOAT);
-            coarse.ensure(gpu,(fine.width+3u)/4u,(fine.height+3u)/4u,DXGI_FORMAT_R32_FLOAT);
-            // The input is the full scene depth for the first level, then the
-            // first level when reducing to the coarser sixteen-pixel blocks.
-            frame.reflectionDepthHierarchy[2]=targets.depthSrv.index;
-            bindFrameConstants(gpu,frame);
-            drawFullscreenTarget(gpu,fine,state.reduceReflectionDepth.Get());
-            frame.reflectionDepthHierarchy[2]=fine.srv.index;
-            bindFrameConstants(gpu,frame);
-            drawFullscreenTarget(gpu,coarse,state.reduceReflectionDepth.Get());
+            fine.ensure(gpu,(targets.width+3u)/4u,(targets.height+3u)/4u,DXGI_FORMAT_R32_FLOAT,waveDepth);
+            coarse.ensure(gpu,(fine.width+3u)/4u,(fine.height+3u)/4u,DXGI_FORMAT_R32_FLOAT,waveDepth);
+            if (waveDepth) {
+                // Both levels are produced by one wave per 16x16 tile. The only
+                // dependency is the original opaque depth, still bound as a DSV.
+                commands->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
+                constexpr auto pixel=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                constexpr auto compute=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                constexpr auto write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                gpu.transition(targets.depth.Get(),sampledDepth,compute);
+                gpu.transition(fine.color.Get(),pixel,write);
+                gpu.transition(coarse.color.Get(),pixel,write);
+                frame.reflectionDepthHierarchy={fine.uav.index,coarse.uav.index,targets.depthSrv.index,0u};
+                const auto constants=gpu.allocateUpload(sizeof(Frame),D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+                std::memcpy(constants.cpu,&frame,sizeof(Frame));
+                commands->SetComputeRootSignature(state.root.Get());
+                commands->SetComputeRootConstantBufferView(0,constants.gpu);
+                commands->SetPipelineState(state.waveDepth.Get());
+                commands->Dispatch(coarse.width,coarse.height,1u);
+                gpu.transition(fine.color.Get(),write,pixel);
+                gpu.transition(coarse.color.Get(),write,pixel);
+                gpu.transition(targets.depth.Get(),compute,sampledDepth);
+            } else {
+                frame.reflectionDepthHierarchy[2]=targets.depthSrv.index;
+                bindFrameConstants(gpu,frame);
+                drawFullscreenTarget(gpu,fine,state.reduceReflectionDepth.Get());
+                frame.reflectionDepthHierarchy[2]=fine.srv.index;
+                bindFrameConstants(gpu,frame);
+                drawFullscreenTarget(gpu,coarse,state.reduceReflectionDepth.Get());
+            }
             frame.reflectionDepthHierarchy[0]=fine.srv.index;
             frame.reflectionDepthHierarchy[1]=coarse.srv.index;
             bindFrameConstants(gpu,frame);
         }
         gpu.transition(targets.hdr.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        drawFullscreenTarget(gpu,reflectionHistory.traces[reflectionHistory.slot],state.traceReflection.Get());
+        drawFullscreenTarget(gpu,reflectionHistory.traces[reflectionHistory.slot],
+            rayActive && traceRays?state.dxrTrace.Get():state.traceReflection.Get());
         gpu.transition(targets.hdr.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
         commands->OMSetRenderTargets(1,&color,FALSE,nullptr);
         viewport(commands,0,0,static_cast<int>(targets.width),static_cast<int>(targets.height));
@@ -316,8 +355,8 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
         commands->DrawInstanced(3,1,0,0);
         commands->OMSetRenderTargets(1,&color,FALSE,&depthRead);
         if (stats) {
-            const unsigned passes=hierarchy?4u:2u;
-            stats->drawCalls+=passes;
+            const unsigned passes=waveDepth?3u:hierarchy?4u:2u;
+            stats->drawCalls+=waveDepth?2u:passes;
             stats->postPasses+=passes;
             stats->screenReflectionPasses=passes;
         }
@@ -387,7 +426,30 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
             resolveFrame.displaySize=historySize;
             bindFrameConstants(gpu,resolveFrame);
         }
-        drawFullscreenTarget(gpu,history,state.temporalResolve.Get());
+        bool neuralOutput=false;
+        if (neural) {
+            drawFullscreenTarget(gpu,state.dlssMotionTarget,state.dlssVelocity.Get());
+            commands->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
+            neuralOutput=state.dlss.evaluate(targets.hdr.Get(),targets.depth.Get(),state.dlssMotionTarget.color.Get(),
+                frame.temporalOptions[0],frame.temporalOptions[1],frame.temporalResources[1]==noIndex);
+            // NGX owns command-list state during evaluation, even on failure.
+            // Fullscreen passes use the bindless heap, frame CBV and draw index.
+            ID3D12DescriptorHeap* heaps[]={gpu.srvHeap()};
+            commands->SetDescriptorHeaps(1,heaps);
+            commands->SetGraphicsRootSignature(state.root.Get());
+            commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            commands->SetGraphicsRoot32BitConstant(1,0,0);
+            auto publish=frame;
+            publish.displaySize=historySize;
+            if (neuralOutput) publish.temporalResources[2]=state.dlss.outputSrv();
+            bindFrameConstants(gpu,publish);
+            if (stats) {
+                stats->dlssActive=neuralOutput;
+                ++stats->postPasses;
+                ++stats->drawCalls;
+            }
+        }
+        drawFullscreenTarget(gpu,history,neuralOutput?state.dlssPublish.Get():state.temporalResolve.Get());
         frame.resources[2]=history.srv.index;
         frame.sourceSize=historySize;
         frame.upVector[3]=1.f;
@@ -443,6 +505,7 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     viewport(commands,x,y,width,height);
     commands->SetPipelineState(state.resolve.Get());
     commands->DrawInstanced(3,1,0,0);
+    state.dxrSurface=false;
     if (depthPrepass || depthBeforeTranslucency || lateDepth)
         gpu.transition(targets.depth.Get(),sampledDepth,D3D12_RESOURCE_STATE_DEPTH_WRITE);
     if (stats) {

@@ -106,6 +106,9 @@ std::size_t TextureCopyQueue::pendingTextureBytes() const noexcept {
     for (const auto& batch:batches_) for (const auto& texture:batch.textures) bytes+=texture.textureBytes;
     return bytes;
 }
+unsigned TextureCopyQueue::pendingBatches() const noexcept {
+    return static_cast<unsigned>(std::ranges::count_if(batches_,[](const Batch& b) { return b.submitted!=0; }));
+}
 unsigned TextureCopyQueue::pendingTextures() const noexcept {
     unsigned count=0;
     for (const auto& batch:batches_) count+=static_cast<unsigned>(batch.textures.size());

@@ -6,7 +6,7 @@ All presets use the native output resolution (`render_scale=1`) and textured mod
 
 | General engine preset | AA | Texture tier | Shadows | AO | Depth of field | View distance |
 | --- | --- | --- | --- | --- | --- | --- |
-| Minimal | Off | Lowest (64 px) | Off | Off | Off | 320 m |
+| Minimal | Off | Lowest (256 px) | Off | Off | Off | 320 m |
 | Low | FXAA | Low | Low | Off | Off | 100 m |
 | Medium | FXAA | High | Medium | Medium | Off | 200 m |
 | High | TAA | High | High | High | Off | 300 m |

@@ -12,20 +12,28 @@ namespace rf::gfx {
 
 namespace dx12 {
 namespace {
-void validateVertices(std::span<const Vertex> vertices) {
+void validateMesh(std::span<const Vertex> vertices,std::span<const unsigned> indices={},MeshBounds* staged=nullptr) {
+    if (vertices.empty() || (indices.empty() && (vertices.size()%3 || vertices.size()>3000000)) ||
+        (!indices.empty() && (indices.size()%3 || indices.size()>3000000 || vertices.size()>1000000 ||
+         std::ranges::any_of(indices,[&](unsigned index){return index>=vertices.size();}))))
+        throw std::invalid_argument("Mesh must contain bounded triangle data");
+    auto low=vertices.front().p,high=low;
     for (const auto& vertex:vertices) {
         for (auto v:{vertex.p.x,vertex.p.y,vertex.p.z,vertex.n.x,vertex.n.y,vertex.n.z,
                      vertex.c.r,vertex.c.g,vertex.c.b,vertex.c.a,vertex.u,vertex.v})
             if (!std::isfinite(v)) throw std::invalid_argument("Mesh contains nonfinite vertices");
         if (dot(vertex.n,vertex.n)<1e-12f) throw std::invalid_argument("Mesh contains a zero-length normal");
+        if (staged) {
+            low={std::min(low.x,vertex.p.x),std::min(low.y,vertex.p.y),std::min(low.z,vertex.p.z)};
+            high={std::max(high.x,vertex.p.x),std::max(high.y,vertex.p.y),std::max(high.z,vertex.p.z)};
+        }
     }
-}
-void validateMesh(std::span<const Vertex> vertices,std::span<const unsigned> indices={}) {
-    if (vertices.empty() || (indices.empty() && (vertices.size()%3 || vertices.size()>3000000)) ||
-        (!indices.empty() && (indices.size()%3 || indices.size()>3000000 || vertices.size()>1000000 ||
-         std::ranges::any_of(indices,[&](unsigned index){return index>=vertices.size();}))))
-        throw std::invalid_argument("Mesh must contain bounded triangle data");
-    validateVertices(vertices);
+    // Staged meshes use the exact box for culling and have no generated
+    // LOD chain. A conservative sphere avoids a second pass during upload.
+    if (staged) {
+        const auto half=(high-low)*.5f;
+        *staged={(high+low)*.5f,half,length(half)};
+    }
 }
 void observeMesh(SceneObserver* observer,MeshId id,std::span<const Vertex> vertices,std::span<const unsigned> indices={}) {
     if (!observer) return;
@@ -98,14 +106,25 @@ std::vector<Vertex> clusterMesh(std::span<const Vertex> vertices,float cell) {
     }
     return result;
 }
-Mesh uploadGeometry(Device& gpu,std::span<const Vertex> vertices,std::span<const unsigned> indices,std::size_t capacity) {
+Mesh uploadGeometry(Device& gpu,MeshPages& pages,std::span<const Vertex> vertices,
+                    std::span<const unsigned> indices,std::size_t capacity,bool streamed) {
     Mesh mesh;
     static_assert(sizeof(Vertex)%sizeof(unsigned)==0);
     constexpr auto vertexRead=D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
     auto state=indices.empty()?vertexRead:vertexRead | D3D12_RESOURCE_STATE_INDEX_BUFFER;
-    // Both views share one default-heap buffer and one copy into it.
-    mesh.geometry=gpu.uploadBuffer(std::as_bytes(vertices),state,capacity,std::as_bytes(indices));
-    const auto address=mesh.geometry->GetGPUVirtualAddress();
+    const auto size=vertices.size_bytes()+indices.size_bytes();
+    if (!capacity && size<=MeshPages::limit) {
+        const auto upload=gpu.allocateUpload(size,16);
+        std::memcpy(upload.cpu,vertices.data(),vertices.size_bytes());
+        if (!indices.empty()) std::memcpy(upload.cpu+vertices.size_bytes(),indices.data(),indices.size_bytes());
+        auto part=pages.acquire(size,streamed,[&](unsigned bytes){return gpu.geometryPage(bytes);});
+        mesh.geometry=std::move(part.resource);
+        mesh.slot=part.slot;
+        gpu.copyGeometry(mesh.geometry.Get(),mesh.slot.offset,upload,size,part.fresh);
+    } else {
+        mesh.geometry=gpu.uploadBuffer(std::as_bytes(vertices),state,capacity,std::as_bytes(indices));
+    }
+    const auto address=mesh.geometry->GetGPUVirtualAddress()+mesh.slot.offset;
     mesh.vb={address,static_cast<UINT>(vertices.size_bytes()),sizeof(Vertex)};
     if (!indices.empty())
         mesh.ib={address+vertices.size_bytes(),static_cast<UINT>(indices.size_bytes()),DXGI_FORMAT_R32_UINT};
@@ -115,20 +134,22 @@ Mesh uploadGeometry(Device& gpu,std::span<const Vertex> vertices,std::span<const
 }
 }
 
-Mesh uploadMesh(Device& gpu,std::span<const Vertex> vertices,std::span<const unsigned> indices,std::size_t capacity) {
-    auto mesh=uploadGeometry(gpu,vertices,indices,capacity);
+Mesh uploadMesh(Device& gpu,MeshPages& pages,std::span<const Vertex> vertices,std::span<const unsigned> indices,std::size_t capacity) {
+    auto mesh=uploadGeometry(gpu,pages,vertices,indices,capacity,false);
     setBounds(mesh,findBounds(vertices));
     return mesh;
 }
-Mesh uploadMesh(Device& gpu,MeshSource& source) {
-    auto mesh=uploadGeometry(gpu,source.vertices,source.indices,0);
-    if (!source.bounds) source.bounds=findBounds(source.vertices);
-    setBounds(mesh,*source.bounds);
+Mesh uploadMesh(Device& gpu,MeshPages& pages,MeshSource& source,detail::MeshArchive& archive) {
+    const auto data=archive.read(source.backing,source.vertices,source.indices);
+    auto mesh=uploadGeometry(gpu,pages,data.vertices,data.indices,0,true);
+    setBounds(mesh,source.bounds);
     return mesh;
 }
-void retireMesh(Device& gpu,Mesh& mesh) {
-    for (auto& level:mesh.lods) retireMesh(gpu,level);
-    if (mesh.geometry) gpu.retire(std::move(mesh.geometry));
+void retireMesh(Device& gpu,MeshPages& pages,Mesh& mesh) {
+    for (auto& level:mesh.lods) retireMesh(gpu,pages,level);
+    if (mesh.geometry && (!mesh.slot.page || pages.release(mesh.slot))) gpu.retire(std::move(mesh.geometry));
+    mesh.geometry.Reset();
+    mesh.slot={};
 }
 
 } // namespace dx12
@@ -140,8 +161,8 @@ MeshId Renderer::createMesh(std::span<const Vertex> vertices) {
     const MeshId id{impl->nextMesh++};
     const auto indexed=indexTriangleSoup(vertices);
     if (indexed.vertices.size()*sizeof(Vertex)+indexed.indices.size()*sizeof(unsigned)<vertices.size_bytes())
-        impl->meshes.emplace(id.value,uploadMesh(impl->gpu,indexed.vertices,indexed.indices));
-    else impl->meshes.emplace(id.value,uploadMesh(impl->gpu,vertices));
+        impl->meshes.emplace(id.value,uploadMesh(impl->gpu,impl->geometryPages,indexed.vertices,indexed.indices));
+    else impl->meshes.emplace(id.value,uploadMesh(impl->gpu,impl->geometryPages,vertices));
     observeMesh(impl->observer,id,vertices);
     return id;
 }
@@ -149,28 +170,33 @@ MeshId Renderer::createIndexedMesh(std::span<const Vertex> vertices,std::span<co
     if (indices.empty()) throw std::invalid_argument("Indexed mesh requires triangle indices");
     validateMesh(vertices,indices);
     const MeshId id{impl->nextMesh++};
-    impl->meshes.emplace(id.value,uploadMesh(impl->gpu,vertices,indices));
+    impl->meshes.emplace(id.value,uploadMesh(impl->gpu,impl->geometryPages,vertices,indices));
     observeMesh(impl->observer,id,vertices,indices);
     return id;
 }
 MeshId Renderer::stageMesh(std::vector<Vertex> vertices) {
-    validateMesh(vertices);
+    MeshBounds bounds{};
+    validateMesh(vertices,{},&bounds);
     if (vertices.size()*sizeof(Vertex)>stagedMeshMaximum) throw std::invalid_argument("Divide staged meshes into batches of at most 3 MiB");
     const MeshId id{impl->nextMesh++};
     observeMesh(impl->observer,id,vertices);
     if (vertices.capacity()>vertices.size()+vertices.size()/8u) vertices.shrink_to_fit();
-    assets(*impl).meshes.emplace(id.value,MeshSource{std::move(vertices),{}});
+    MeshSource source{std::move(vertices),{}};
+    source.bounds=bounds;
+    source.backing=assets(*impl).meshArchive.stage(source.vertices,source.indices);
+    assets(*impl).meshes.emplace(id.value,std::move(source));
     return id;
 }
 MeshId Renderer::stageIndexedMesh(std::vector<Vertex> vertices,std::vector<unsigned> indices) {
     if (indices.empty()) throw std::invalid_argument("Indexed mesh requires triangle indices");
-    validateMesh(vertices,indices);
     MeshSource source{std::move(vertices),std::move(indices)};
+    validateMesh(source.vertices,source.indices,&source.bounds);
     if (source.bytes()>stagedMeshMaximum) throw std::invalid_argument("Divide staged indexed meshes into batches of at most 3 MiB");
     const MeshId id{impl->nextMesh++};
     observeMesh(impl->observer,id,source.vertices,source.indices);
     if (source.vertices.capacity()>source.vertices.size()+source.vertices.size()/8u) source.vertices.shrink_to_fit();
     if (source.indices.capacity()>source.indices.size()+source.indices.size()/8u) source.indices.shrink_to_fit();
+    source.backing=assets(*impl).meshArchive.stage(source.vertices,source.indices);
     assets(*impl).meshes.emplace(id.value,std::move(source));
     return id;
 }
@@ -217,7 +243,7 @@ void Renderer::updateMesh(MeshId id,std::span<const Vertex> vertices) {
     if (found==impl->meshes.end()) throw std::invalid_argument("Unknown mesh handle");
     validateMesh(vertices);
     auto& mesh=found->second;
-    if (mesh.geometry && !mesh.ib.BufferLocation && mesh.lods.empty() &&
+    if (mesh.geometry && !mesh.slot.page && !mesh.ib.BufferLocation && mesh.lods.empty() &&
         mesh.geometry->GetDesc().Width>=vertices.size_bytes()) {
         auto& gpu=impl->gpu;
         const auto upload=gpu.allocateUpload(vertices.size_bytes(),16);
@@ -230,29 +256,27 @@ void Renderer::updateMesh(MeshId id,std::span<const Vertex> vertices) {
         mesh.bytes=vertices.size_bytes();
         setBounds(mesh,findBounds(vertices));
     } else {
-        const auto previous=mesh.geometry && !mesh.ib.BufferLocation?
+        const auto previous=mesh.geometry && !mesh.slot.page && !mesh.ib.BufferLocation?
             static_cast<std::size_t>(mesh.geometry->GetDesc().Width):std::size_t(mesh.vb.SizeInBytes);
         const auto bytes=std::max(vertices.size_bytes(),previous+previous/2u);
         constexpr std::size_t page=D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
         const auto capacity=(bytes+page-1u)&~(page-1u);
-        auto next=uploadMesh(impl->gpu,vertices,{},capacity);
-        retireMesh(impl->gpu,mesh);
+        auto next=uploadMesh(impl->gpu,impl->geometryPages,vertices,{},capacity);
+        retireMesh(impl->gpu,impl->geometryPages,mesh);
         mesh=std::move(next);
     }
     auto& a=assets(*impl);
-    a.meshes.erase(id.value); // Mutable geometry stays resident under its existing handle.
-    a.residentMeshes.erase(id.value);
+    a.forgetMesh(id.value); // Mutable geometry stays resident under its existing handle.
 }
 void Renderer::destroyMesh(MeshId id) {
     if (id.value && std::ranges::find(impl->primitives,id)!=impl->primitives.end())
         throw std::invalid_argument("Built-in primitive meshes are engine-owned");
     if (const auto it=impl->meshes.find(id.value);it!=impl->meshes.end()) {
-        retireMesh(impl->gpu,it->second);
+        retireMesh(impl->gpu,impl->geometryPages,it->second);
         impl->meshes.erase(it);
     }
     auto& a=assets(*impl);
-    a.meshes.erase(id.value);
-    a.residentMeshes.erase(id.value);
+    a.forgetMesh(id.value);
 }
 MeshId Renderer::createLodMesh(std::span<const Vertex> vertices,float error) {
     if (!std::isfinite(error) || error<.25f || error>8.f) throw std::invalid_argument("Invalid mesh screen error");
@@ -268,7 +292,7 @@ MeshId Renderer::createLodMesh(std::span<const Vertex> vertices,float error) {
         if (level.size()<12 || double(level.size())>=double(previous)*.85 ||
             (preserveClosure && !detail::closedSurface(level))) continue;
         const auto indexed=indexTriangleSoup(level);
-        auto lod=uploadMesh(impl->gpu,indexed.vertices,indexed.indices);
+        auto lod=uploadMesh(impl->gpu,impl->geometryPages,indexed.vertices,indexed.indices);
         lod.lodError=cell*1.733f;
         mesh.lods.push_back(std::move(lod));
         previous=level.size();

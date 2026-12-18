@@ -19,10 +19,7 @@ int mipForEdge(const TextureMipSource& source,int edge) {
     return detail::streamedMipForEdge(std::max(first.width,first.height),static_cast<unsigned>(edge));
 }
 std::size_t tailBytes(const TextureMipSource& source,int from) {
-    std::size_t bytes=0;
-    for (std::size_t level=static_cast<std::size_t>(from);level<source.levels.size();++level)
-        bytes+=source.levels[level].data.size();
-    return bytes;
+    return source.tail[static_cast<std::size_t>(from)];
 }
 static D3D12_RESOURCE_DESC textureDescription(const Mip& mip,DXGI_FORMAT format,UINT16 levels) {
     D3D12_RESOURCE_DESC description{};
@@ -70,7 +67,7 @@ static PreparedTextureUpload prepareUpload(ID3D12Device& device,const Mip& mip,D
     UINT rows=0;
     UINT64 rowBytes=0,bytes=0;
     device.GetCopyableFootprints(&description,0,1,0,&result.layout,&rows,&rowBytes,&bytes);
-    if (!rows || bytes==std::numeric_limits<UINT64>::max() || rowBytes*rows!=mip.data.size())
+    if (!rows || bytes==std::numeric_limits<UINT64>::max() || rowBytes*rows!=mip.view().size())
         throw std::invalid_argument("Invalid Direct3D 12 upload footprint");
 
     D3D12_HEAP_PROPERTIES heap{};
@@ -87,7 +84,7 @@ static PreparedTextureUpload prepareUpload(ID3D12Device& device,const Mip& mip,D
     const D3D12_RANGE noRead{0,0};
     void* mapped=nullptr;
     require(result.resource->Map(0,&noRead,&mapped),"Map prepared texture upload");
-    packUploadRows(static_cast<std::byte*>(mapped),result.layout.Footprint.RowPitch,mip.data.data(),
+    packUploadRows(static_cast<std::byte*>(mapped),result.layout.Footprint.RowPitch,mip.view().data(),
         static_cast<std::size_t>(rowBytes),rows);
     result.resource->Unmap(0,nullptr);
     return result;
@@ -123,7 +120,7 @@ bool copyRows(Device& gpu,const Mip& mip,ID3D12Resource& texture,UINT targetLeve
         return true;
     }
     const auto upload=gpu.allocateUpload(std::size_t(pitch)*rows,D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-    packUploadRows(upload.cpu,pitch,mip.data.data()+std::size_t(first)*copy.rowBytes,copy.rowBytes,rows);
+    packUploadRows(upload.cpu,pitch,mip.view().data()+std::size_t(first)*copy.rowBytes,copy.rowBytes,rows);
     copy.layout.Offset=upload.offset;
     if (rows!=copy.rows)
         copy.layout.Footprint.Height=std::min(copy.layout.Footprint.Height-first*blockHeight,rows*blockHeight);
@@ -148,9 +145,12 @@ void uploadMipGroup(Device& gpu,const TextureMipSource& source,int first,int end
     if (std::ranges::any_of(prepared,[](const auto* upload) { return upload!=nullptr; })) {
         for (int level=first;level<end;++level) {
             const auto target=static_cast<UINT>(level-first);
-            const auto& mip=source.levels[static_cast<std::size_t>(level)];
-            const auto copy=rowsFor(gpu,resource,target);
-            copyRows(gpu,mip,resource,target,copy,0u,copy.rows,blockCompressed(source),prepared[target]);
+            // The worker has already queried and packed the full footprint.
+            // Avoid repeating GetDesc/GetCopyableFootprints on the render thread.
+            if (const auto* upload=prepared[target]) {
+                recordTextureCopy(gpu,*upload->resource.Get(),resource,upload->layout,target,0u);
+                gpu.retire(upload->resource);
+            } else uploadMip(gpu,source,level,first,resource);
         }
         return;
     }
@@ -172,7 +172,7 @@ void uploadMipGroup(Device& gpu,const TextureMipSource& source,int first,int end
         auto& layout=layouts[level];
         const auto& mip=source.levels[static_cast<std::size_t>(first)+level];
         packUploadRows(upload.cpu+static_cast<std::size_t>(layout.Offset),layout.Footprint.RowPitch,
-            mip.data.data(),static_cast<std::size_t>(rowBytes[level]),rows[level]);
+            mip.view().data(),static_cast<std::size_t>(rowBytes[level]),rows[level]);
         layout.Offset+=upload.offset;
         recordTextureCopy(gpu,*upload.resource,resource,layout,level,0);
     }
@@ -391,7 +391,7 @@ TextureId Renderer::stageTextureMips(int width,int height,PreparedMipChain level
     const TextureId id{impl->nextTexture++};
     const int cap=std::min(impl->caps.maxTextureSize,textureEdgeLimit(impl->report.effective.textureQuality));
     if (compression==TextureBlocks::BC1) {
-        const int coarse=std::min({coarseEdge,cap,textureEdgeLimit(TextureQuality::Lowest)});
+        const int coarse=std::min({coarseEdge,cap,64});
         int w=width,h=height;
         while (std::max(w,h)>coarse) { w=std::max(1,w/2); h=std::max(1,h/2); }
         if (!std::has_single_bit(unsigned(width)) || !std::has_single_bit(unsigned(height)) || w<4 || h<4)
@@ -412,7 +412,9 @@ TextureId Renderer::stageTextureMips(int width,int height,PreparedMipChain level
     for (std::size_t level=0;level<count;++level) {
         auto data=compression==TextureBlocks::None?std::move(levels[level]):
             prepared.empty()?compressTextureBlocks(compression,w,h,levels[level]):std::move(prepared[level]);
-        mips.push_back({static_cast<unsigned>(w),static_cast<unsigned>(h),std::move(data)});
+        Mip mip{static_cast<unsigned>(w),static_cast<unsigned>(h),std::move(data)};
+        assets(*impl).mipCache.stage(mip.backing,mip.data,std::max(w,h),cap);
+        mips.push_back(std::move(mip));
         w=std::max(1,w/2);
         h=std::max(1,h/2);
     }
@@ -455,10 +457,10 @@ void Renderer::prepareTexture(TextureId id,int edgePixels,float distanceMetres,T
     const int goal=std::max(source.residentTop-2,mipForEdge(source,std::min(cap,std::max(32,edgePixels))));
     for (int level=source.residentTop-1;level>=goal;--level) {
         const auto& mip=source.levels[static_cast<std::size_t>(level)];
-        if (mip.data.size()<16u*1024u) continue;
+        if (mip.view().size()<16u*1024u) continue;
         const auto rows=blockCompressed(source)?(mip.height+3u)/4u:mip.height;
         const auto pitch=std::size_t(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-        const auto stride=(mip.data.size()/rows+pitch-1u)&~(pitch-1u);
+        const auto stride=(mip.view().size()/rows+pitch-1u)&~(pitch-1u);
         const auto alignment=std::size_t(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
         const auto bytes=(stride*rows+alignment-1u)&~(alignment-1u);
         a.preparedTextures.stage(id.value,level,a.frame,bytes,distanceMetres,priority==TexturePriority::Visible,

@@ -2,6 +2,7 @@
 #include "dx12_shaders.hpp"
 
 #include <cstddef>
+#include <cstdio>
 
 namespace rf::gfx::dx12 {
 
@@ -45,6 +46,7 @@ ComPtr<ID3D12RootSignature> createRoot(Device& gpu,std::uint64_t& key) {
     samplers[6].MaxAnisotropy=4;
     samplers[7].MaxAnisotropy=8;
     samplers[2].ComparisonFunc=D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    samplers[1].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
     samplers[2].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
     samplers[3].AddressU=D3D12_TEXTURE_ADDRESS_MODE_WRAP;
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
@@ -287,6 +289,20 @@ void SceneState::prepareConfiguredPipelines(const GraphicsSettings& settings) {
             if (reflective) opaqueMotionPipeline(index,true);
         }
     }
+    if (settings.worldRayReflections || settings.worldRayShadows) {
+        // Warm both common depth layouts while loading a city or changing
+        // presets. First contact-shadow use must not compile a new MRT layout.
+        const bool reflective=settings.reflections!=Quality::Off;
+        const auto warm=[&](bool prepass) {
+            prepareRays(settings.worldRayShadows,settings.worldRayReflections,prepass,
+                needsMotionPipelines(settings),reflective);
+            dxrSurface=false;
+        };
+        warm(false);
+        if (settings.worldRayShadows && settings.shadows>=Quality::High) warm(true);
+        if (settings.worldRayReflections && !dxrBlocked && settings.reflections>=Quality::High)
+            prepareWaveDepth();
+    }
     if (!settings.wireframe) return;
     for (unsigned index=8;index<meshPipelines.size();++index) {
         pipeline(index);
@@ -297,8 +313,72 @@ void SceneState::prepareConfiguredPipelines(const GraphicsSettings& settings) {
     }
 }
 
+bool SceneState::prepareRays(bool shadow,bool reflection,bool prepass,bool motion,bool reflective) {
+    dxrSurface=false;
+    if (dxrBlocked || (!shadow && !reflection)) return false;
+    try {
+        // Create the exact MRT and depth layout before starting any draw. An
+        // unsupported variant can still fall back for the entire current frame.
+        if (reflection && !dxrTrace)
+            dxrTrace=makePipeline(*this,"dxr-reflection-trace",bytecode(fullscreenVs),
+                bytecode(dxr_screenReflectionPs),hdrFormat,Depth::Off);
+        dxrSurface=shadow;
+        if (shadow) {
+            for (unsigned index=0;index<4;++index) {
+                if (motion && !prepass) opaqueMotionPipeline(index,reflective);
+                else if (reflective) reflectionPipeline(index,prepass);
+                else pipeline(index,prepass);
+            }
+        }
+        return true;
+    } catch (const std::exception& e) {
+        dxrSurface=false;
+        dxrBlocked=true;
+        if (FAILED(gpu.device()->GetDeviceRemovedReason())) throw;
+        std::fprintf(stderr,"DXR pipelines disabled. %s\n",e.what());
+        return false;
+    }
+}
+
+bool SceneState::prepareWaveDepth() {
+    if (waveDepthChecked) return waveDepth.Get()!=nullptr;
+    waveDepthChecked=true;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
+    if (FAILED(gpu.device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&waves,sizeof(waves))) ||
+        !waves.WaveOps || waves.WaveLaneCountMin>32 || waves.WaveLaneCountMax<32) return false;
+    try {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC description{};
+        description.pRootSignature=root.Get();
+        description.CS=bytecode(reduceReflectionDepthCs);
+        waveDepth=cache.create("reflection-depth-wave32",description,rootKey);
+        return true;
+    } catch (const std::exception& e) {
+        if (FAILED(gpu.device()->GetDeviceRemovedReason())) throw;
+        std::fprintf(stderr,"Using raster reflection depth reduction. %s\n",e.what());
+        return false;
+    }
+}
+
+bool SceneState::prepareDlssPipelines() {
+    if (dlssBlocked) return false;
+    try {
+        if (!dlssVelocity) dlssVelocity=makePipeline(*this,"dlss-motion",bytecode(fullscreenVs),
+            bytecode(dlssMotionPs),DXGI_FORMAT_R16G16_FLOAT,Depth::Off);
+        if (!dlssPublish) dlssPublish=makePipeline(*this,"dlss-publish",bytecode(fullscreenVs),
+            bytecode(dlssPublishPs),hdrFormat,Depth::Off);
+        return true;
+    } catch (const std::exception& e) {
+        dlssBlocked=true;
+        if (FAILED(gpu.device()->GetDeviceRemovedReason())) throw;
+        std::fprintf(stderr,"DLSS pipelines disabled. %s\n",e.what());
+        return false;
+    }
+}
+
 SceneState::~SceneState() {
     try {
+        dxrCity.suspend(gpu);
+        dlssMotionTarget.release(gpu);
         scene.release(gpu);
         preview.release(gpu);
         froxels.release(gpu);
@@ -311,6 +391,8 @@ SceneState::~SceneState() {
         if (bloomTarget.color) gpu.retire(std::move(bloomTarget.color),bloomTarget.srv);
         motionFiltered.release(gpu);
         reflectionSurface.release(gpu);
+        reflectionDepthFine.release(gpu);
+        reflectionDepthCoarse.release(gpu);
         for (auto& trace:reflections.traces) trace.release(gpu);
         exposureTiles.release(gpu);
         for (auto& meter:exposureMeters) meter.release(gpu);
@@ -319,10 +401,13 @@ SceneState::~SceneState() {
 }
 
 ID3D12PipelineState* SceneState::reflectionPipeline(unsigned index,bool depthReadOnly) {
-    auto& handle=reflectionSurfacePipelines[(index&3u)+(depthReadOnly?0u:4u)];
+    auto& handle=(dxrSurface?dxrSurfacePipelines:reflectionSurfacePipelines)[(index&3u)+(depthReadOnly?0u:4u)];
     if (!handle) {
-        const auto pixel=(index&2u)!=0?bytecode(reflectionSurfaceMaskPs):bytecode(reflectionSurfacePs);
-        handle=makePipeline(*this,(depthReadOnly?"reflection-surface-":"reflection-write-depth-")+std::to_string(index&3u),
+        const bool cutout=(index&2u)!=0;
+        const auto pixel=dxrSurface?
+            (cutout?bytecode(dxr_reflectionSurfaceMaskPs):bytecode(dxr_reflectionSurfacePs)):
+            (cutout?bytecode(reflectionSurfaceMaskPs):bytecode(reflectionSurfacePs));
+        handle=makePipeline(*this,std::string(dxrSurface?"dxr-":"")+(depthReadOnly?"reflection-surface-":"reflection-write-depth-")+std::to_string(index&3u),
             bytecode(sceneVs),pixel,hdrFormat,depthReadOnly?Depth::Read:Depth::Write,Blend::Opaque,true,
             (index&1u)!=0,false,Attachment::ReflectionSurface);
     }
@@ -333,11 +418,15 @@ ID3D12PipelineState* SceneState::pipeline(unsigned index,bool depthReadOnly) {
     const auto alpha=static_cast<AlphaMode>((index/2)%4);
     const bool blended=alpha==AlphaMode::Blend || alpha==AlphaMode::Additive;
     const bool readVariant=depthReadOnly && !blended;
-    auto& handle=readVariant?readDepthPipelines[(index&3u)+(index>=8u?4u:0u)]:meshPipelines[index];
+    const bool ray=dxrSurface && !blended && index<4u;
+    auto& handle=ray?(readVariant?dxrRead[index]:dxrMesh[index]):
+        readVariant?readDepthPipelines[(index&3u)+(index>=8u?4u:0u)]:meshPipelines[index];
     if (!handle) {
         const bool cutout=alpha==AlphaMode::Mask;
-        handle=makePipeline(*this,(readVariant?"mesh-read-depth-":"mesh-")+std::to_string(index),
-            bytecode(sceneVs),cutout?bytecode(sceneMaskPs):bytecode(scenePs),hdrFormat,
+        const auto pixel=ray?(cutout?bytecode(dxr_sceneMaskPs):bytecode(dxr_scenePs)):
+            (cutout?bytecode(sceneMaskPs):bytecode(scenePs));
+        handle=makePipeline(*this,std::string(ray?"dxr-":"")+(readVariant?"mesh-read-depth-":"mesh-")+std::to_string(index),
+            bytecode(sceneVs),pixel,hdrFormat,
             blended || readVariant?Depth::Read:Depth::Write,blended?alpha:Blend::Opaque,true,(index&1)!=0,index>=8);
     }
     return handle.Get();
@@ -365,14 +454,19 @@ ID3D12PipelineState* SceneState::motionPipeline(unsigned index) {
 }
 
 ID3D12PipelineState* SceneState::opaqueMotionPipeline(unsigned index,bool reflective) {
-    auto& handle=reflective?reflectiveMotionPipelines[index&3u]:
+    const bool ray=dxrSurface && index<4u;
+    auto& handle=ray?(reflective?dxrReflectiveMotion[index]:dxrOpaqueMotion[index]):
+        reflective?reflectiveMotionPipelines[index&3u]:
         opaqueMotionPipelines[(index&3u)+(index>=8u?4u:0u)];
     if (!handle) {
         const bool cutout=(index&2u)!=0;
-        const auto pixel=reflective
+        const auto pixel=ray?
+            (reflective?(cutout?bytecode(dxr_temporalReflectionSurfaceMaskPs):bytecode(dxr_temporalReflectionSurfacePs)):
+                (cutout?bytecode(dxr_temporalSceneMaskPs):bytecode(dxr_temporalScenePs))):
+            reflective
             ?(cutout?bytecode(temporalReflectionSurfaceMaskPs):bytecode(temporalReflectionSurfacePs))
             :(cutout?bytecode(temporalSceneMaskPs):bytecode(temporalScenePs));
-        handle=makePipeline(*this,(reflective?"reflective-opaque-motion-":"opaque-motion-")+std::to_string(index),
+        handle=makePipeline(*this,std::string(ray?"dxr-":"")+(reflective?"reflective-opaque-motion-":"opaque-motion-")+std::to_string(index),
             bytecode(motionVs),pixel,hdrFormat,Depth::Write,Blend::Opaque,true,(index&1u)!=0,index>=8u,
             reflective?Attachment::ReflectionSurfaceMotion:Attachment::Motion);
     }

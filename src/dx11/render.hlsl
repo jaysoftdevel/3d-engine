@@ -153,13 +153,19 @@ float3 skyRadiance(float3 direction) {
         horizonRadiance(direction,horizonDirection.xyz,horizonLight.rgb);
 }
 float3 lightResponse(float3 base,float3 normal,float3 coatNormal,float3 towardEye,float3 towardLight,
-                     float rough,float metal,float coat,float coatRough) {
+                     float rough,float metal,float coat,float coatRough,float pavementPool) {
     float wrap=finish.w;
     float diffuse=saturate((dot(normal,towardLight)+wrap)/(1.0+wrap));
     float3 halfway=safeNormalize(towardEye+towardLight,normal);
     float gloss=pow(saturate(dot(normal,halfway)),lerp(104.0,3.0,rough));
     float3 f0=lerp(float3(.04,.04,.04),base,metal);
     float fresnel=coat*(.04+.96*pow(1.0-saturate(dot(halfway,towardEye)),5.0));
+    [branch] if (pavementPool>=0.0) {
+        fresnel=coat*pavementFresnel(dot(halfway,towardEye),pavementPool);
+        float through=1.0-fresnel;
+        float top=fresnel*pavementSpecular(coatNormal,towardEye,towardLight,halfway,coatRough*coatRough,pavementPool);
+        return (base*(1.0-metal)*.76+f0*gloss*lerp(2.2,.3,rough)*through)*(through*diffuse)+top;
+    }
     float lobe=pow(saturate(dot(coatNormal,halfway)),lerp(340.0,7.0,coatRough));
     return diffuse*((base*(1.0-metal)*.76+f0*gloss*lerp(2.2,.3,rough))*(1.0-fresnel)+
         fresnel*lobe*lerp(9.0,1.3,coatRough));
@@ -210,13 +216,23 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     float wet=saturate(finish.z*lerp(1.0,orm.a*drainage,optics.z));
     WaterFilm film={0.0,wet*.20,max(optics.x,wet*.68),optics.y};
     bool pavedFilm=weather.x>.5 && finish.z>.001;
-    if (pavedFilm) film=layeredWater(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y);
+    bool detailedFilm=pavedFilm && weather.x>1.5;
+    float wetFootprint=max(length(ddx(input.world)),length(ddy(input.world)))*viewport.w;
+    [branch] if (detailedFilm)
+        film=detailedPavement(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y,wetFootprint);
+    else if (pavedFilm) film=layeredWater(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y);
+    float pavementPool=detailedFilm?film.pooling:-1.0;
     float coat=film.coat;
     float coatRough=sqrt(saturate(film.roughness*film.roughness+variance*(.32-.22*film.pooling)));
     float leveling=pavedFilm?max(wet*.46,film.pooling*.91):max(optics.x*.60,wet*.66);
+    if (detailedFilm) leveling=max(wet*.31,film.pooling*.965);
     float3 coatNormal=safeNormalize(lerp(normal,geometric,leveling),normal);
-    if (pavedFilm) coatNormal=safeNormalize(coatNormal-rainFilmSlope(input.world,eye.w,
-        max(length(ddx(input.world)),length(ddy(input.world)))*viewport.w,film.pooling*horizonLight.w),coatNormal);
+    if (pavedFilm) {
+        float impact=film.pooling*horizonLight.w;
+        float3 tilt=rainFilmSlope(input.world,eye.w,wetFootprint,impact);
+        if (detailedFilm) tilt=.53*tilt+pavementSlope(input.world,eye.w,wetFootprint,impact);
+        coatNormal=safeNormalize(coatNormal-tilt,coatNormal);
+    }
     float rough=sqrt(saturate(pow(clamp(dryRough*(1.0-.47*wet),.095,1.0),2.0)+variance));
     color*=1.0-film.darkening;
     [loop] for (uint j=0;j<(uint)car.x;++j) {
@@ -229,6 +245,8 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
         coat*=1.0-.82*abrasion;
     }
     float metal=saturate(finish.y*orm.b);
+    float pane=max(0.0,weather.y-.04)*orm.a*(1.0-metal);
+    color*=1.0-pane;
     float skySide=dot(normal.xz,sun.xz)*saturate(sun.w);
     float3 ambient=lerp(ground.rgb,sky.rgb,saturate(normal.y*.5+.5+.135*skySide))*sky.a;
     if (irradianceOrigin.w>0.0) {
@@ -239,7 +257,7 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     float3 lit=color*ambient*orm.r*(1.0-metal);
     float nDotSun=saturate(dot(normal,sun.xyz));
     if (sun.w>0 && nDotSun+.15>0)
-        lit+=lightResponse(color,normal,coatNormal,view,sun.xyz,rough,metal,coat,coatRough)*
+        lit+=lightResponse(color,normal,coatNormal,view,sun.xyz,rough,metal,coat,coatRough,pavementPool)*
             sunColor.rgb*sun.w*shadow(input,normal,nDotSun);
     if (lightGrid.x!=0u) {
         uint2 coordinate=min((uint2)input.clip.xy/lightGrid.z,lightGrid.xy-1u);
@@ -258,16 +276,16 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
             if (lamp.shape.z<.5) weight=fade*fade;
             weight*=lightAngularWeight((int)lamp.shape.y,-ray,lamp.directionCone.xyz,lamp.shape.x,lamp.directionCone.w);
             local+=lamp.colorIntensity.rgb*(lamp.colorIntensity.w*weight)*
-                lightResponse(color,normal,coatNormal,view,ray,rough,metal,coat,coatRough);
+                lightResponse(color,normal,coatNormal,view,ray,rough,metal,coat,coatRough,pavementPool);
         }
         lit+=local/(1.0+max(max(local.r,local.g),local.b)*.075);
     }
     float grazing=pow(1.0-saturate(dot(normal,view)),5.0);
-    float3 f0=lerp(float3(.04,.04,.04),color,metal);
-    float coatF=coat*(.04+.96*grazing);
+    float3 f0=lerp(float3(.04,.04,.04),color,metal)+pane;
+    float coatF=coat*(detailedFilm?pavementFresnel(dot(coatNormal,view),pavementPool):.04+.96*grazing);
     lit+=skyRadiance(reflect(-view,normal))*(f0+(1.0-f0)*grazing)*(1.0-.70*rough)*(1.0-coatF);
     lit+=skyRadiance(reflect(-view,coatNormal))*coatF*(1.0-.55*coatRough);
-    float3 emitted=emission.rgb;
+    float3 emitted=emission.rgb*(1.0-pane);
     if (any(emitted>0)) {
         float footprint=emission.w>0.5?distantEmissionScale(dot(fromEye,fromEye),
             max(length(ddx(input.world)),length(ddy(input.world))),viewport.w):1.0;
@@ -329,7 +347,13 @@ float4 resolvePs(Screen input) : SV_Target {
             float2 wing=float2(8.0,1.3)*sourceSize.xy;
             float3 glare=bloomHighlight(radiance(uv+wing),tone.x,tone.z)+
                 bloomHighlight(radiance(uv-wing),tone.x,tone.z);
-            bloom=bloom*.91+glare*.045;
+            if (speedOptions.w>=4.0) {
+                // Approximate the wider Ultra shoulder in the single-pass renderer.
+                float2 innerWing=float2(5.0,-0.5)*sourceSize.xy;
+                float3 innerGlow=bloomHighlight(radiance(uv+innerWing),tone.x,tone.z)+
+                    bloomHighlight(radiance(uv-innerWing),tone.x,tone.z);
+                bloom=bloom*.89+innerGlow*.036+glare*.019;
+            } else bloom=bloom*.91+glare*.045;
         }
         center+=bloom*tone.w;
     }

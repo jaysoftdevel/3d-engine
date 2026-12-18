@@ -1,4 +1,5 @@
 #include "scene_state.hpp"
+#include "dxr_layout.hpp"
 #include <frontier/detail/reflection_extent.hpp>
 #include "../tire_decals.hpp"
 
@@ -6,6 +7,9 @@
 #include <chrono>
 #include <limits>
 #include <stdexcept>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace rf::gfx {
 
@@ -64,7 +68,8 @@ Instance packInstance(const auto& impl,const Candidate& candidate,std::span<cons
     const unsigned anisotropy=std::bit_width(static_cast<unsigned>(std::max(1,settings.anisotropy)))-1u;
     unsigned flags=(m.doubleSided?1u:0u)|(m.receiveShadow?2u:0u)|(m.surfaceWorld?4u:0u)|
         (m.surfaceUV?8u:0u)|(m.interiorDepthMetres>0.f && !lowest?16u:0u)|(std::min(anisotropy,4u)<<5u)|
-        (m.windWeightFromAlpha?1024u:0u)|(m.surfaceWaterFilm?2048u:0u);
+        (m.windWeightFromAlpha?1024u:0u)|(m.surfaceWaterFilm?2048u:0u)|
+        (m.surfaceWaterFilm && settings.reflections==Quality::Ultra?4096u:0u);
     Uint4 damage{};
     if (draw.surfaceDamage.marks.value && draw.surfaceDamage.marks.value<=marks.size())
         damage=marks[draw.surfaceDamage.marks.value-1];
@@ -95,7 +100,7 @@ Instance packInstance(const auto& impl,const Candidate& candidate,std::span<cons
     if (normal && normal->normalXY) flags|=512u;
     return {candidate.model,normalMatrix(candidate.model),color4(m.albedo),color4(m.emissive,float(m.filterDistantEmission)),
         {m.roughness,m.metallic,m.occlusionStrength,m.alphaCutoff},
-        {lowest?0.f:m.clearcoat,m.clearcoatRoughness,m.wetness,m.normalScale},
+        {m.clearcoat,m.clearcoatRoughness,m.wetness,m.normalScale},
         {m.textureScale,lowest?0.f:m.macroVariation,m.diffuseWrap,m.indirectSpecular},
         movement,
         {m.glassIOR,m.glassReflectance,m.grazingOpacity,m.interiorDepthMetres},
@@ -132,6 +137,25 @@ void accumulateBatch(std::vector<Batch>& batches,const Mesh* mesh,unsigned first
     batches.push_back({mesh,first,1,pipeline,nearDepth});
 }
 
+#if defined(__SSE2__) || defined(_M_X64)
+// After grouping by mesh, adjacent slots often reference unrelated city
+// blocks. Fetch the candidate first, then its draw, ahead of the linear
+// instance writes. Both distances refer to the current frame's index list.
+void prefetchInstance(const FrameScratch& scratch,std::size_t slot) {
+    const auto& order=scratch.order.indices;
+    constexpr std::size_t lead=16u;
+    if (slot+2u*lead>=order.size()) return;
+    const auto& candidate=scratch.candidates[order[slot+2u*lead]];
+    _mm_prefetch(reinterpret_cast<const char*>(&candidate),_MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(&candidate.pipeline),_MM_HINT_T0);
+    const auto& draw=*scratch.candidates[order[slot+lead]].draw;
+    for (std::size_t offset=0;offset<sizeof(Material);offset+=64u)
+        _mm_prefetch(reinterpret_cast<const char*>(&draw.material)+offset,_MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(&draw.objectId),_MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(&draw.tireContact),_MM_HINT_T0);
+}
+#endif
+
 void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,const Camera& camera,
     const GraphicsSettings& settings,const CullingFrustum* cameraFrustum,
     const CullingFrustum* shadowFrustum,unsigned renderHeight,Statistics* stats,const TemporalState* temporalState=nullptr,
@@ -140,7 +164,7 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
     queue.reset();
     bool decals=false;
     if (cameraFrustum && settings.textureQuality!=TextureQuality::Lowest && !impl.projectedTires.empty()) {
-        std::vector<detail::TireDecalRecord> packed;
+        auto& packed=scratch.packedDecals;
         detail::binTireDecals(camera.position,impl.projectedTires,packed);
         queue.damage.reserve(packed.size());
         for (const auto& words:packed) queue.damage.push_back({words[0],words[1],words[2]});
@@ -196,19 +220,17 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
         candidates.push_back({&draw,selected,model,viewDepth,nearDepth,style(material,settings.wireframe),inCamera,casts,
             castsFar,blended});
     }
-    std::ranges::sort(candidates,[](const Candidate& a,const Candidate& b) {
-        if (a.inCamera!=b.inCamera) return a.inCamera;
-        if (a.blended!=b.blended) return !a.blended;
-        if (a.blended) {
-            if (a.viewDepth!=b.viewDepth) return a.viewDepth>b.viewDepth;
-        } else {
-            if (a.pipeline!=b.pipeline) return a.pipeline<b.pipeline;
-            if (a.mesh!=b.mesh) return std::less{}(a.mesh,b.mesh);
-        }
-        return a.draw<b.draw;
-    });
-    queue.instances.reserve(candidates.size());
-    for (const auto& candidate:candidates) {
+    scratch.order.build(std::span<const Candidate>(candidates));
+    // Let capacity grow geometrically while driving into dense cells. Reserving
+    // exactly the current count would reallocate on every new high-water mark.
+    const auto capacity=queue.instances.capacity();
+    if (candidates.size()>capacity)
+        queue.instances.reserve(std::max(candidates.size(),capacity+capacity/2u));
+    for (const auto index:scratch.order.indices) {
+#if defined(__SSE2__) || defined(_M_X64)
+        prefetchInstance(scratch,queue.instances.size());
+#endif
+        const auto& candidate=candidates[index];
         const auto& draw=*candidate.draw;
         const auto markId=draw.surfaceDamage.marks.value;
         if (markId && markId<=damage.size() && damage[markId-1][1]==0u) {
@@ -234,8 +256,7 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
     }
     // Keep each instanced batch intact. Nearer batches build up depth coverage for the far scene.
     if (cameraFrustum) std::ranges::sort(queue.opaque,[](const Batch& a,const Batch& b) {
-        if (a.nearDepth!=b.nearDepth) return a.nearDepth<b.nearDepth;
-        return a.first<b.first;
+        return opaqueBatchBefore(a,b);
     });
 }
 
@@ -371,7 +392,29 @@ void Renderer::Impl::drawScene() {
     const bool blurActive=!settings.wireframe && settings.motionBlur!=Quality::Off && shutterFraction>.001f;
     const bool motionActive=temporalActive || blurActive;
     if (settings.wireframe || settings.motionBlur==Quality::Off) state.motionFiltered.release(gpu);
+    // A lower preset must release the previous preset's attachments,
+    // including display-sized histories after changing to spatial scaling.
+    // Keep resources for temporarily inactive passes (e.g. a dark sun).
+    if (!temporalActive)
+        for (auto& history:temporal.history) history.release(gpu);
+    if (settings.shadows==Quality::Off) state.sun.release(gpu);
+    if (settings.bloom==Quality::Off) {
+        state.bloomPrefilterTarget.release(gpu);
+        state.bloomTarget.release(gpu);
+    }
+    if (settings.ambientOcclusion==Quality::Off) {
+        for (auto& target:state.occlusion.targets) target.release(gpu);
+        state.occlusion.valid=false;
+    }
+    if (settings.volumetricFog<Quality::Medium) state.froxels.release(gpu);
     const bool temporalUpscaling=belowNative && settings.upscaler==Upscaler::Temporal;
+    state.dlssFrame=ray_layout::requestQuality(settings,caps.vendorUpscaling,temporalUpscaling) &&
+        state.prepareDlssPipelines() && state.dlss.prepare(width,height,displayWidth,displayHeight);
+    if (state.dlssFrame) state.dlssMotionTarget.ensure(gpu,width,height,DXGI_FORMAT_R16G16_FLOAT);
+    else {
+        state.dlss.disable();
+        state.dlssMotionTarget.release(gpu);
+    }
     // At native size the motion resolve is TAA. If the player chose spatial
     // scaling, filter the smaller scene first and keep the scaler separate.
     const bool internalHistory=belowNative && !temporalUpscaling;
@@ -392,6 +435,16 @@ void Renderer::Impl::drawScene() {
         camera.nearPlane,cameraRasterFar(camera.nearPlane,farPlane));
     const float presentationScale=std::max(float(width)/float(outputWidth),float(height)/float(outputHeight));
     auto frame=makeFrame(*this,camera,environment,settings,cameraProjection*view,view,state.scene,false,presentationScale);
+    if ((!settings.worldRayReflections && !settings.worldRayShadows) || state.dxrBlocked)
+        state.dxrCity.suspend(gpu);
+    else if (environment.useReflectionGeometry && !settings.wireframe && caps.hardwareRayTracing) {
+        const unsigned mask=(settings.worldRayReflections && frame.reflectionOptions[0]?1u:0u) |
+            (settings.worldRayShadows && settings.shadows!=Quality::Off && frame.sunColorIntensity[3]>.005f?2u:0u);
+        if (mask && state.dxrCity.ensure(gpu))
+            frame.rayResources={state.dxrCity.sceneIndex(),state.dxrCity.surfaceIndex(),mask,320u};
+    }
+    stats.dxrBytes=state.dxrCity.bytes();
+    stats.dxrInstances=state.dxrCity.instances();
     frame.displayModes[2]=belowNative && settings.upscaler==Upscaler::Spatial?1u:0u;
     if (motionActive) {
         temporal.motion.ensure(gpu,width,height);
@@ -420,7 +473,7 @@ void Renderer::Impl::drawScene() {
                 }
                 return value;
             };
-            if (temporal.stationaryFrames<16) {
+            if (state.dlssFrame || temporal.stationaryFrames<16) {
                 const unsigned sample=temporal.sequence++%16u+1u;
                 auto projection=cameraProjection;
                 frame.temporalOptions[0]=(.5f-halton(sample,2))/float(width);
@@ -432,7 +485,8 @@ void Renderer::Impl::drawScene() {
             }
             frame.temporalOptions[2]=settings.temporalWeight;
             frame.temporalResources[1]=temporal.valid?temporal.history[temporal.slot].srv.index:noIndex;
-            frame.temporalResources[3]=1u;
+            // Nonzero enables TAA. Ultra also filters HDR history per tap.
+            frame.temporalResources[3]=settings.textureQuality==TextureQuality::Ultra?2u:1u;
         }
         if (blurActive && temporal.valid) {
             const auto quality=static_cast<unsigned>(settings.motionBlur);
@@ -444,6 +498,7 @@ void Renderer::Impl::drawScene() {
         temporal.previousCamera=camera;
     } else {
         temporal.motion.release(gpu);
+        temporal.models.clear();
     }
     const auto quality=static_cast<unsigned>(settings.shadows);
     auto shadowEdge=std::array{0u,512u,1024u,2048u,3072u}[quality];

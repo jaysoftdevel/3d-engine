@@ -6,6 +6,65 @@
 #include <set>
 #include "process_id.hpp"
 
+// More than one full rotation of the regular GL vertex binding cache. Draw
+// unique coordinates from both storage layouts, then edit some packed meshes
+// and force the remaining lookups to revisit conflicting bindings.
+template<class Check>
+void meshBindingTests(rf::gfx::Renderer& renderer,Check check) {
+    using namespace rf;
+    using namespace rf::gfx;
+    const auto initial=renderer.settings().requested;
+    renderer.setSettings(GraphicsSettings::minimal());
+    Environment env;
+    env.sunIntensity=env.ambientIntensity=env.fogDensity=0.f;
+    env.skyColor=env.groundColor={0,0,0,1};
+    const Camera camera{{0,0,0},{0,0,1},90.f,.1f};
+    renderer.begin(camera,env);
+    renderer.end();
+    const auto size=renderer.captureRgba();
+    constexpr unsigned columns=128,rows=64,count=columns*rows;
+    const float step=2.f/float(size.height);
+    const auto center=[](unsigned index,int extent,unsigned cells) {
+        return int((float(index)+.5f)*float(extent)/float(cells));
+    };
+    const auto x=[&](unsigned i){ return center(i%columns,size.width,columns); };
+    const auto y=[&](unsigned i){ return center(i/columns,size.height,rows); };
+    const auto triangle=[&](unsigned i) {
+        const float u=(.5f*float(size.width)-float(x(i))-.5f)*step;
+        const float v=(.5f*float(size.height)-float(y(i))-.5f)*step;
+        const float radius=step*1.9f;
+        return std::array<Vertex,3>{{{{u-radius,v-radius,1},{0,0,-1}},{{u+radius,v-radius,1},{0,0,-1}},
+                                      {{u,v+radius,1},{0,0,-1}}}};
+    };
+    std::vector<MeshId> meshes;
+    meshes.reserve(count);
+    for (unsigned i=0;i<count;++i) {
+        const auto vertices=triangle(i);
+        meshes.push_back(i<count/2?renderer.createIndexedMesh(vertices,std::array{0u,1u,2u}):
+                                   renderer.createMesh(vertices));
+    }
+    const auto covered=[&] {
+        renderer.begin(camera,env);
+        Material surface;
+        surface.doubleSided=true;
+        surface.emissive={.7f,.06f,.025f,1.f};
+        for (auto id:meshes) renderer.submit({id,{},surface});
+        renderer.end();
+        const auto pixels=renderer.captureRgba();
+        for (unsigned i=0;i<count;++i) {
+            const auto offset=4u*(std::size_t(y(i))*size.width+x(i));
+            if (pixels.rgba[offset]<125 || pixels.rgba[offset]<pixels.rgba[offset+2]+55) return false;
+        }
+        return true;
+    };
+    check(covered(),"8192 packed indexed and unindexed triangles retain their vertex bindings");
+    for (unsigned i=0;i<count/2;i+=31u) renderer.updateMesh(meshes[i],triangle(i));
+    check(covered(),"collisions and edits preserve all screen positions across binding reuse");
+    for (auto id:meshes) renderer.destroyMesh(id);
+    renderer.check();
+    renderer.setSettings(initial);
+}
+
 template<class Check>
 void visibilityGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     using namespace rf;

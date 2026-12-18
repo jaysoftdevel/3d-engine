@@ -2,15 +2,16 @@
 #include "../texture_filter.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 namespace rf::gfx {
 
 using namespace vl;
 
-void Renderer::Impl::describeVertexArray(unsigned vao, unsigned vbo, unsigned ibo) {
+void Renderer::Impl::describeVertexArray(unsigned vao, unsigned vbo, unsigned ibo, std::size_t vertexOffset) {
     constexpr GLuint vertexBinding=0, instanceBinding=1;
-    gl.VertexArrayVertexBuffer(vao,vertexBinding,vbo,0,GLsizei(sizeof(Vertex)));
+    gl.VertexArrayVertexBuffer(vao,vertexBinding,vbo,GLintptr(vertexOffset),GLsizei(sizeof(Vertex)));
     gl.VertexArrayVertexBuffer(vao,instanceBinding,instanceBuffer,0,GLsizei(sizeof(GpuInstance)));
     gl.VertexArrayBindingDivisor(vao,instanceBinding,1);
     gl.VertexArrayElementBuffer(vao,ibo);
@@ -32,6 +33,31 @@ void Renderer::Impl::describeVertexArray(unsigned vao, unsigned vbo, unsigned ib
     attribute(12,4,offsetof(GpuInstance,color),instanceBinding);
     for (GLuint col=0;col<3;++col)
         attribute(13u+col,4,offsetof(GpuInstance,normal)+col*columnBytes,instanceBinding);
+}
+void Renderer::Impl::bindMesh(const GpuMesh &m) {
+    auto& binding=meshBindings[m.vbo%meshBindings.size()];
+    if (!binding.vao) {
+        gl.CreateVertexArrays(1,&binding.vao);
+        describeVertexArray(binding.vao,m.vbo,m.ibo,m.vertexOffset());
+    } else if (binding.vbo!=m.vbo) {
+        // A collision only replaces the two storage bindings. The common
+        // vertex format and the shared instance binding remain intact.
+        gl.VertexArrayVertexBuffer(binding.vao,0,m.vbo,GLintptr(m.vertexOffset()),GLsizei(sizeof(Vertex)));
+        gl.VertexArrayElementBuffer(binding.vao,m.ibo);
+    }
+    binding.vbo=m.vbo;
+    gl.BindVertexArray(binding.vao);
+}
+void Renderer::Impl::releaseMeshBuffers(GpuMesh &m) {
+    auto& binding=meshBindings[m.vbo%meshBindings.size()];
+    if (m.vbo && binding.vbo==m.vbo) {
+        // Drop the VAO's references before GL can recycle the buffer name.
+        gl.DeleteVertexArrays(1,&binding.vao);
+        binding={};
+    }
+    if (m.ibo && m.ibo!=m.vbo) gl.DeleteBuffers(1,&m.ibo);
+    if (m.vbo) gl.DeleteBuffers(1,&m.vbo);
+    m.vbo=m.ibo=0;
 }
 GpuMesh Renderer::Impl::upload(std::span<const Vertex> v) {
     // Deduplicate complete vertices: UV/normal/color seams remain distinct.
@@ -69,14 +95,25 @@ GpuMesh Renderer::Impl::upload(std::span<const Vertex> v, std::span<const unsign
     GpuMesh m;
     m.count=GLsizei(indices.empty()?v.size():indices.size());
     m.uniqueVertices=unsigned(v.size());
-    gl.CreateVertexArrays(1,&m.vao);
-    gl.CreateBuffers(1,&m.vbo);
-    gl.NamedBufferStorage(m.vbo,GLsizeiptr(v.size_bytes()),v.data(),0);
-    if (!indices.empty()) {
-        gl.CreateBuffers(1,&m.ibo);
-        gl.NamedBufferStorage(m.ibo,GLsizeiptr(indices.size_bytes()),indices.data(),0);
+    const auto bytes=v.size_bytes()+indices.size_bytes();
+    if (!indices.empty() && bytes<=(128u<<10)) {
+        // Bind the index prefix at zero for both direct and indirect draws.
+        // The vertex binding starts immediately after the final 32-bit index.
+        static_assert(sizeof(unsigned)%alignof(float)==0);
+        std::vector<std::byte> packed(bytes);
+        std::memcpy(packed.data(),indices.data(),indices.size_bytes());
+        std::memcpy(packed.data()+indices.size_bytes(),v.data(),v.size_bytes());
+        gl.CreateBuffers(1,&m.vbo);
+        gl.NamedBufferStorage(m.vbo,GLsizeiptr(bytes),packed.data(),0);
+        m.ibo=m.vbo;
+    } else {
+        gl.CreateBuffers(1,&m.vbo);
+        gl.NamedBufferStorage(m.vbo,GLsizeiptr(v.size_bytes()),v.data(),0);
+        if (!indices.empty()) {
+            gl.CreateBuffers(1,&m.ibo);
+            gl.NamedBufferStorage(m.ibo,GLsizeiptr(indices.size_bytes()),indices.data(),0);
+        }
     }
-    describeVertexArray(m.vao,m.vbo,m.ibo);
     V3 lo = v[0].p, hi = lo;
     for (auto &p : v) {
         lo = {std::min(lo.x, p.p.x), std::min(lo.y, p.p.y), std::min(lo.z, p.p.z)};
@@ -102,12 +139,7 @@ void Renderer::Impl::destroyMeshlets(GpuMesh &m) {
 void Renderer::Impl::destroy(GpuMesh &m) {
     for(auto &lod:m.lods)destroy(lod);
     destroyMeshlets(m);
-    if (m.ibo)
-        gl.DeleteBuffers(1, &m.ibo);
-    if (m.vbo)
-        gl.DeleteBuffers(1, &m.vbo);
-    if (m.vao)
-        gl.DeleteVertexArrays(1, &m.vao);
+    releaseMeshBuffers(m);
     m = {};
 }
 void Renderer::Impl::destroy(Tile &t) {

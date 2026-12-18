@@ -71,6 +71,27 @@ void antiAliasingGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     check(difference<=1,"a settled edge remains stable from frame to frame");
     drawBar(1.1f);
     check(middle(capture())<8,"temporal history releases a newly exposed surface on the first frame");
+
+    // At Max, a lower indirect-specular coefficient occupies the same packed
+    // byte as the reactive flag. In a dark room that coefficient cannot
+    // change the reconstruction of a self-lit strip. Match jitter phases.
+    settings.textureQuality=TextureQuality::Ultra;
+    renderer.setSettings(settings);
+    const auto strip=[&](float specular) {
+        renderer.resetHistory();
+        white.indirectSpecular=specular;
+        for (int i=0;i<16;++i) drawBar(0.f);
+        return capture();
+    };
+    const auto polished=strip(1.f),matte=strip(.2f);
+    unsigned changed=0;
+    for (std::size_t i=0;i<matte.rgba.size();i+=4)
+        changed+=unsigned(std::abs(int(matte.rgba[i])-int(polished.rgba[i]))>2);
+    check(partial(matte)>hardEdges+130,"Max temporal reconstruction retains partial coverage on a matte diagonal");
+    check(changed<=2,"reducing indirect specular preserves Max temporal history on opaque surfaces");
+    drawBar(1.1f);
+    check(middle(capture())<8,"Max temporal reconstruction releases moving emissive silhouettes immediately");
+    settings.textureQuality=GraphicsSettings::legacy().textureQuality;
     renderer.destroyMesh(thin);
 
     settings.antiAliasing=AntiAliasing::Off;

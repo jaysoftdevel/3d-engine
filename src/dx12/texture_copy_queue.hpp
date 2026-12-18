@@ -34,6 +34,7 @@ public:
     std::size_t pendingBytes() const noexcept;
     std::size_t pendingTextureBytes() const noexcept;
     unsigned pendingTextures() const noexcept;
+    unsigned pendingBatches() const noexcept;
 
 private:
     struct Batch {

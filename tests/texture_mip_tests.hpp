@@ -72,7 +72,6 @@ template<class Check>
 void packedBc7UploadTest(Renderer& renderer,Check check) {
     const auto previous=renderer.settings().requested;
     auto settings=GraphicsSettings::minimal();
-    settings.textureQuality=TextureQuality::Medium;
     renderer.setSettings(settings);
 
     PreparedMipChain packed;
@@ -86,6 +85,12 @@ void packedBc7UploadTest(Renderer& renderer,Check check) {
         packed.push_back(compressTextureBlocks(TextureBlocks::BC7,edge,edge,rgba));
     }
     const auto texture=renderer.stageTextureMips(512,512,{},true,TextureBlocks::BC7,128,std::move(packed));
+    // A cold 512px source must survive raising quality after registration.
+    const auto minimalBytes=renderer.textureFootprint(texture).targetBytes;
+    settings.textureQuality=TextureQuality::Medium;
+    renderer.setSettings(settings);
+    check(minimalBytes>0 && renderer.textureFootprint(texture).targetBytes>3u*minimalBytes,
+          "Raising texture quality restores the source level budget");
     Material panel;
     panel.emissive={1,1,1,1};
     panel.emissiveTexture=texture;

@@ -1,3 +1,4 @@
+#include "scene_state.hpp"
 #include "resource_state.hpp"
 #include "reflection_atlas.hpp"
 
@@ -127,6 +128,15 @@ void Renderer::setReflectionGeometry(std::span<const ReflectionBox> geometry) {
     if (impl->localReflections.image.value) destroyTexture(impl->localReflections.image);
     const bool changed=impl->localReflections.image.value || next.image.value;
     impl->localReflections=next;
+    if (impl->caps.hardwareRayTracing) {
+        auto& state=*impl->sceneState;
+        state.dxrCity.replace(impl->gpu,geometry);
+        const auto& settings=impl->report.effective;
+        if (!geometry.empty() && (settings.worldRayReflections || settings.worldRayShadows)) {
+            state.prepareConfiguredPipelines(settings);
+            if (impl->caps.vendorUpscaling) state.prepareDlssPipelines();
+        }
+    }
     if (changed) resetHistory(false);
 }
 

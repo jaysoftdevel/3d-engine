@@ -7,6 +7,8 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "dx12/dxr_layout.hpp"
+
 namespace rf::gfx {
 const char *name(GraphicsPreset preset) {
     static const char *names[] = {"minimal", "low", "medium", "high", "max"};
@@ -81,7 +83,7 @@ const char *name(Denoiser q) {
     static const char *n[] = {"basic", "a-trous"};
     return n[std::clamp(int(q), 0, 1)];
 }
-int textureEdgeLimit(TextureQuality q){return std::array{512,1024,2048,4096,64}[std::clamp(int(q),0,4)];}
+int textureEdgeLimit(TextureQuality q){return std::array{512,1024,2048,4096,256}[std::clamp(int(q),0,4)];}
 GraphicsSettings GraphicsSettings::legacy() {
     GraphicsSettings s;
     s.antiAliasing = AntiAliasing::Off;
@@ -193,8 +195,10 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
         unavailable(s.subsurfaceScattering,Quality::Off,"Subsurface blur");
         unavailable(s.stochasticLighting,false,"Stochastic lighting");
         unavailable(s.reservoirLighting,false,"Reservoir lighting");
-        unavailable(s.worldRayShadows,false,"World-ray shadows");
-        unavailable(s.worldRayReflections,false,"World-ray reflections");
+        if (!dx12::ray_layout::supportsQueries(c) || s.wireframe) {
+            unavailable(s.worldRayShadows,false,"World-ray shadows");
+            unavailable(s.worldRayReflections,false,"World-ray reflections");
+        }
         unavailable(s.multiBounceIllumination,false,"Multi-bounce illumination");
         unavailable(s.worldIllumination,false,"World radiance volumes");
         unavailable(s.screenSpaceRefraction,false,"Screen-space refraction");
@@ -233,7 +237,10 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
     number(s.motionBlurStrength, 0, 2, .5f);
     number(s.fogDensity, 0, .2f, .015f);
     number(s.fogHeightFalloff, 0, 2, .12f);
-    number(s.renderScale, .5f, 2, 1);
+    // Allow a sub-50% internal viewport for the low-end frame budget.
+    // Custom settings and other quality tiers retain their previous floor.
+    const bool adaptiveLow=s.textureQuality==TextureQuality::Lowest && s.gpuTargetHz==30;
+    number(s.renderScale,adaptiveLow?.20f:.50f,2,1);
     number(s.sharpening, 0, 1, .15f);
     number(s.temporalWeight, 0, .97f, .9f);
     number(s.bloomThreshold, 0, 20, 1);
@@ -244,6 +251,10 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
     if(s.minExposureEV>s.maxExposureEV){std::swap(s.minExposureEV,s.maxExposureEV);note("Exposure range endpoints swapped");}
     number(s.localExposure,0,1,0);
     s.gpuTargetHz=s.gpuTargetHz<=0?0:std::clamp(s.gpuTargetHz,20,240);
+    if (c.nativeDirect3D12 && s.worldRayShadows && s.shadows==Quality::Off) {
+        s.worldRayShadows=false;
+        note("World-ray shadows require sun shadows");
+    }
     if (s.worldRayReflections && s.reflections==Quality::Off) {
         s.worldRayReflections=false;
         note("World rays use the reflection pass and require reflections to be enabled");
@@ -252,7 +263,7 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
         s.orderIndependentTransparency=false;
         note("Order-independent transparency needs per-attachment blending; sorted blending selected");
     }
-    if (s.worldRayShadows && c.maxFragmentTextureUnits < 19) {
+    if (s.worldRayShadows && !c.nativeDirect3D12 && c.maxFragmentTextureUnits < 19) {
         s.worldRayShadows = false;
         note("Ray-traced sun shadows need nineteen fragment texture units; shadow maps only");
     }
@@ -362,7 +373,10 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
         if (s.renderScale>1.f) limit(s.renderScale,1.f,"Render scale");
         if (s.textureQuality==TextureQuality::Ultra) limit(s.textureQuality,TextureQuality::High,"Texture quality");
         if (s.shadows>Quality::Medium) limit(s.shadows,Quality::Medium,"Sun shadow range and resolution");
-        if (s.bloom>Quality::Low) limit(s.bloom,Quality::Low,"Bloom quality");
+        // The compatibility resolve has a single-pass Ultra glare kernel.
+        // Keep the cheaper existing fallback on the lower game presets.
+        if (s.bloom>Quality::Low && s.bloom!=Quality::Ultra)
+            limit(s.bloom,Quality::Low,"Bloom quality");
         if (s.globalIllumination!=GlobalIllumination::Off)
             limit(s.globalIllumination,GlobalIllumination::Off,"Global illumination");
         limit(s.reflections,Quality::Off,"Screen-space reflections");

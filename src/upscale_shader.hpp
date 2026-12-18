@@ -1,5 +1,29 @@
 #pragma once
 namespace rf::gfx::shader {
+// Five bilinear samples in one pass. A local gradient weights the two
+// axes so diagonal edges are gently smoothed along their tangent. Limit the
+// sharpened result to nearby colors to avoid ringing around bright lamps.
+inline const char* compactUpscale = R"GLSL(#version 460 core
+in vec2 texcoord;out vec4 color;
+uniform sampler2D source;
+uniform float sharpness;
+void main(){
+ vec2 d=1./vec2(textureSize(source,0));
+ vec3 c=texture(source,texcoord).rgb;
+ vec3 l=texture(source,texcoord-vec2(d.x,0)).rgb;
+ vec3 r=texture(source,texcoord+vec2(d.x,0)).rgb;
+ vec3 b=texture(source,texcoord-vec2(0,d.y)).rgb;
+ vec3 t=texture(source,texcoord+vec2(0,d.y)).rgb;
+ const vec3 luma=vec3(.2126,.7152,.0722);
+ vec2 slope=abs(vec2(dot(l-r,luma),dot(b-t,luma)));
+ vec3 low=min(c,min(min(l,r),min(t,b))),high=max(c,max(max(l,r),max(t,b)));
+ float edge=smoothstep(.08,.38,dot(high-low,luma));
+ float diagonal=min(slope.x,slope.y)/(.02+max(slope.x,slope.y));
+ vec3 average=(l+r+t+b)*.25;
+ float gain=sharpness*(1.9-1.25*edge);
+ vec3 resolved=c+(c-average)*gain;
+ color=vec4(clamp(mix(resolved,average,.18*edge*diagonal),low,high),1);
+})GLSL";
 // Edge-adaptive upsampling: a luma gradient orients an elliptical Lanczos-2 kernel along the local edge so
 // diagonal and curved contours stay straight. The approach follows the published idea behind AMD FidelityFX
 // Super Resolution 1 (MIT); this is an independent GLSL implementation of it.

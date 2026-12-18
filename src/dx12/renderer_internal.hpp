@@ -1,11 +1,14 @@
 #pragma once
 
 #include "device.hpp"
+#include "geometry_pages.hpp"
 #include <array>
 #include <unordered_map>
 
 namespace rf::gfx::dx12 {
+using MeshPages=GeometryPages<ComPtr<ID3D12Resource>>;
 struct Mesh {
+    MeshPages::Slot slot;
     ComPtr<ID3D12Resource> geometry;
     D3D12_VERTEX_BUFFER_VIEW vb{};
     D3D12_INDEX_BUFFER_VIEW ib{};
@@ -67,6 +70,7 @@ struct Renderer::Impl {
     std::vector<ParticleSprite> sprites;
     std::vector<dx12::DamageGroup> damageMarks;
     std::vector<TireDecal> projectedTires;
+    dx12::MeshPages geometryPages;
     std::unordered_map<unsigned,dx12::Mesh> meshes;
     std::unordered_map<unsigned,dx12::Texture> textures;
     std::unordered_map<unsigned,TextureId> environments;

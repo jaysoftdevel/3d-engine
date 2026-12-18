@@ -390,7 +390,18 @@ float lightWeight(int record,vec3 n,vec3 v,float r,float metal){
  vec3 specDirection=safeNormal(emitterAlongRay(record,d.y,delta,reflect(-v,n)),delta/dist);
  vec3 h=safeNormal(v+specDirection,n);float nh=max(dot(n,h),0.),a2=pow(r,4.);
  float spec=a2/max(3.141593*pow(nh*nh*(a2-1.)+1.,2.),.000001);
- return max(.00000001,dot(b.rgb,vec3(.2126,.7152,.0722))*b.w*attenuation*nl*(.05+(1.-metal)*.31831+spec*(.04+metal)));
+ float response=nl*(.05+(1.-metal)*.31831+spec*(.04+metal));
+ // A wet road can have a smooth highlight even when the underlying stone
+ // faces elsewhere. Include the coating in the Max light selection PDF.
+ if(pavementPool>=0. && coatAmount>.001){
+  vec3 ch=safeNormal(v+delta/dist,coatNormal);
+  float ca=clamp(coatRoughness*coatRoughness+d.w/(2.*dist),.065,1.);
+  float cosine=clamp(dot(coatNormal,ch),0.,1.);
+  float shape=1.-cosine*cosine*(1.-ca*ca);
+  response+=coatAmount*pavementFresnel(dot(ch,v),pavementPool)*max(dot(coatNormal,delta/dist),0.)*
+   ca*ca/(3.141593*shape*shape);
+ }
+ return max(.00000001,dot(b.rgb,vec3(.2126,.7152,.0722))*b.w*attenuation*response);
 }
 // Spatiotemporal reservoir resampling of the tile's lights (ReSTIR DI, Bitterli et al. 2020) without MIS weights.
 // Candidates are drawn uniformly from the tile; last frame's reservoirs at the reprojected pixel and two neighbours
@@ -479,6 +490,7 @@ uniform float thinTransmission,transmissionRadius;
 uniform vec3 transmissionTint;
 vec3 layerTangent,geometricNormal,coatNormal;
 float coatAmount,coatRoughness;
+float pavementPool=-1.;
 float emitterRadius=0.,emitterDistance=1.;
 vec3 emitterSpecular=vec3(0,1,0),coatEmitterSpecular=vec3(0,1,0);
 void layerFrame(vec3 n){
@@ -513,6 +525,10 @@ vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal,float wrap){
   float fresnel=coatAmount*(.04+.96*pow(1.-lightHalf,5.));
   float visibility=.25/max(lightHalf*lightHalf,.0144);
   coated=distribution*visibility*fresnel*max(0.,dot(coatNormal,coatLight));
+  if(pavementPool>=0.){
+   fresnel=coatAmount*pavementFresnel(lightHalf,pavementPool);
+   coated=fresnel*pavementSpecular(coatNormal,v,coatLight,coatHalf,coatAlpha,pavementPool);
+  }
   transmission=1.-fresnel;
  }
  vec3 value=(diffuse+substrate*transmission)*transmission+vec3(coated);
@@ -530,13 +546,21 @@ void materialLayers(inout vec3 base,inout float r,inout float metal,vec3 n,float
  float drainage=mix(.74,1.,smoothstep(.45,.96,abs(geometricNormal.y)));
  float film=clamp(wetness*mix(1.,retention*drainage,wetnessVariation),0.,1.);
  if(surfaceWaterFilm!=0 && wetness>.001){
-  WaterFilm water=layeredWater(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness);
+  float pixelSize=max(length(dFdx(P)),length(dFdy(P)))*shadingFootprint;
+  WaterFilm water;
+  if(surfaceWaterFilm==2){
+   water=detailedPavement(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness,pixelSize);
+   pavementPool=water.pooling;
+  }else water=layeredWater(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness);
   base*=1.-water.darkening;
   r=mix(mix(r,.9,cover),max(.085,r*.45),film);
   metal*=1.-cover;
   float leveling=max(film*.46,water.pooling*.91);
-  float pixelSize=max(length(dFdx(P)),length(dFdy(P)))*shadingFootprint;
   vec3 tilt=rainFilmSlope(P,rainFilmTime,pixelSize,water.pooling*rainIntensity);
+  if(pavementPool>=0.){
+   leveling=max(film*.31,water.pooling*.965);
+   tilt=.53*tilt+pavementSlope(P,rainFilmTime,pixelSize,water.pooling*rainIntensity);
+  }
   coatNormal=safeNormal(mix(n,geometricNormal,leveling)-tilt,n);
   coatAmount=water.coat;
   coatRoughness=clamp(sqrt(water.roughness*water.roughness+variance*.18*(1.-leveling)),.06,1.);

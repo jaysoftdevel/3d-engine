@@ -144,7 +144,7 @@ float3 materialTangent(SceneVertex input, float3 n) {
 
 float3 surfaceReflectance(float3 n, float3 coatNormal, float3 uvTangent, float anisotropy,
     float3 v, float3 l, float3 specularDirection, float3 base, float metal, float roughAlpha,
-    float coat, float coatAlpha, float wrap) {
+    float coat, float coatAlpha, float wrap, float pavementPool) {
     float nl = dot(n, l);
     float diffuse = saturate((nl + wrap * 0.6) / (1.0 + wrap * 0.6));
     if (diffuse <= 0.0) return 0.0;
@@ -176,8 +176,12 @@ float3 surfaceReflectance(float3 n, float3 coatNormal, float3 uvTangent, float a
     // The varnish has its own visibility term. Substrate specular crosses
     // the layer twice, so it loses more energy than diffuse as the angle closes.
     float coatVisibility = 0.25 / max(lightHalf * lightHalf, 0.0144);
-    float transmitted = 1.0 - coatF;
     float topSpecular = coatD * coatVisibility * coatF * saturate(dot(coatNormal, specularDirection));
+    [branch] if (pavementPool >= 0.0) {
+        coatF = coat * pavementFresnel(lightHalf, pavementPool);
+        topSpecular = coatF * pavementSpecular(coatNormal, v, specularDirection, coatHalf, coatAlpha, pavementPool);
+    }
+    float transmitted = 1.0 - coatF;
     return (substrateDiffuse + substrateSpecular * transmitted) * transmitted + topSpecular;
 }
 
@@ -277,8 +281,15 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float wet = saturate(d.coating.z * lerp(1.0, orm.a * drainage, d.tire.w));
     bool pavedFilm = (d.modes.w & 2048) != 0 && d.coating.z > 0.001;
     WaterFilm film = {0.0, wet * 0.19, max(d.coating.x, wet * 0.68), d.coating.y};
-    [branch] if (pavedFilm)
+    bool detailedFilm = pavedFilm && (d.modes.w & 4096u) != 0u;
+    float3 surfaceX = ddx(input.world), surfaceY = ddy(input.world);
+    float wetFootprint = max(length(surfaceX), length(surfaceY)) * upVector.w;
+    [branch] if (detailedFilm)
+        film = detailedPavement(input.world, d.coating.z, orm.a, geometricNormal.y, horizonLight.w,
+            d.coating.x, d.coating.y, wetFootprint);
+    else if (pavedFilm)
         film = layeredWater(input.world, d.coating.z, orm.a, geometricNormal.y, horizonLight.w, d.coating.x, d.coating.y);
+    float pavementPool = detailedFilm ? film.pooling : -1.0;
     base.rgb *= 1.0 - film.darkening;
     base.rgb = lerp(base.rgb, float3(0.33, 0.26, 0.17), saturate(d.tire.z) * 0.36);
     rough = lerp(rough, max(0.085, rough * 0.45), wet);
@@ -289,7 +300,6 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float detailScale = max(0.01, d.detail.x);
     float3 dx = ddx(surfacePosition);
     float3 dy = ddy(surfacePosition);
-    float3 surfaceX = ddx(input.world), surfaceY = ddy(input.world);
     float footprint = max(length(dx), length(dy)) * upVector.w;
     float coverage = 1.0 - smoothstep(0.30, 0.92, detailScale * footprint);
     if (d.modes.z != 0 || d.mapping.y > 0 || d.detail.x > 0) {
@@ -338,10 +348,14 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     coat *= 1.0 - tread * 0.68;
     rough = lerp(rough, max(rough, 0.94), 0.29 * roadRelief);
     float coatMix = pavedFilm ? max(wet * 0.46, film.pooling * 0.91) : max(wet * 0.70, d.coating.x * 0.62);
+    if (detailedFilm) coatMix = max(wet * 0.31, film.pooling * 0.965);
     float3 coatNormal = normalizeOr(lerp(normal, geometricNormal, coatMix), normal);
-    [branch] if (pavedFilm)
-        coatNormal = normalizeOr(coatNormal - rainFilmSlope(input.world, eyeTime.w, footprint,
-            film.pooling * horizonLight.w), coatNormal);
+    [branch] if (pavedFilm) {
+        float impact = film.pooling * horizonLight.w;
+        float3 tilt = rainFilmSlope(input.world, eyeTime.w, detailedFilm ? wetFootprint : footprint, impact);
+        if (detailedFilm) tilt = 0.53 * tilt + pavementSlope(input.world, eyeTime.w, wetFootprint, impact);
+        coatNormal = normalizeOr(coatNormal - tilt, coatNormal);
+    }
     float3 ddxNormal = ddx(normal), ddyNormal = ddy(normal);
     // Both lobes need the footprint of a presentation pixel, also when the source is supersampled.
     float footprintScale = upVector.w * upVector.w;
@@ -354,11 +368,17 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float authoredCoat = max(0.08, film.roughness);
     float3 coatDx = ddx(coatNormal), coatDy = ddy(coatNormal);
     float coatSlope = (dot(coatDx, coatDx) + dot(coatDy, coatDy)) * footprintScale;
-    float coatAlpha = saturate(authoredCoat * authoredCoat + min(0.10, coatSlope * 0.18 + mipVariance * 0.32));
+    float coatSpan = abs(ddx(authoredCoat)) + abs(ddy(authoredCoat));
+    float coatFilter = detailedFilm ? mipVariance * 0.18 * (1.0 - coatMix) +
+        coatSpan * coatSpan * 0.38 * footprintScale : mipVariance * 0.32;
+    float coatAlpha = saturate(authoredCoat * authoredCoat + min(0.10, coatSlope * 0.18 + coatFilter));
     float3 uvTangent = abs(d.optics.y) > 0.001 ? materialTangent(input, normal) : float3(0, 0, 0);
     float3 delta = eyeTime.xyz - input.world;
     float3 view = normalizeOr(delta, float3(0, 0, 1));
-    float3 baseLinear = max(base.rgb, 0);
+    // As in the GL path, the opaque atlas carries the glazing coverage in ORM.a.
+    float pane = d.modes.x == 0 && d.images.z != noImage ?
+        max(0.0, d.glass.y - 0.04) * orm.a * (1.0 - metallic) : 0.0;
+    float3 baseLinear = max(base.rgb, 0) * (1.0 - pane);
     float diffuse = (1.0 - metallic) * skyAmbient.a * occlusion;
     float skySide = dot(normal.xz, sunDirection.xz) * saturate(sunColorIntensity.a);
     float3 ambient = lerp(groundFog.rgb, skyAmbient.rgb, saturate(normal.y * 0.5 + 0.5 + 0.135 * skySide));
@@ -381,7 +401,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         reflected = environmentReflection(ray, rough);
         [branch] if (indirect != 0.0) {
             float3 f0 = lerp(0.04, baseLinear, metallic);
-            float3 baseFresnel = fresnel(f0, facing);
+            float3 baseFresnel = fresnel(f0 + pane, facing);
             float3 coatedReflection = reflected * baseFresnel;
             if (CaptureReflection && !Cutout && d.glass.w <= 0.0)
                 receiverResponse = baseFresnel * (1.0 - smoothstep(0.38, 0.64, rough));
@@ -410,16 +430,20 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     [branch] if (sunColorIntensity.a != 0.0 && (dot(normal, sunDirection.xyz) > -d.mapping.z * 0.6 || d.optics.z > 0.0)) {
         float shadowFactor = (d.modes.w & 2) != 0 ?
             min(sunVisibility(input.world, geometricNormal), sunContactVisibility(input.world, geometricNormal)) : 1.0;
+#if defined(JSD_DXR)
+        [branch] if ((d.modes.w & 2u) != 0u && d.modes.x < 2u)
+            shadowFactor = citySunVisibility(input.world, geometricNormal, shadowFactor, Cutout || d.optics.z > 0.0);
+#endif
         float sunVariance = min(0.2, 0.46 * sunDirection.w);
         float3 sunResponse = surfaceReflectance(normal, coatNormal, uvTangent, d.optics.y, view,
             sunDirection.xyz, sunDirection.xyz, baseLinear, metallic, saturate(roughAlpha + sunVariance),
-            coat, saturate(coatAlpha + sunVariance), d.mapping.z);
+            coat, saturate(coatAlpha + sunVariance), d.mapping.z, pavementPool);
         sunResponse += thinScatter(d, dot(normal, sunDirection.xyz), baseLinear);
         irradiance += sunResponse * sunColorIntensity.rgb * sunColorIntensity.a * shadowFactor;
     }
     float2 lightPixel = input.position.xy - temporalOptions.xy * sourceSize.xy;
     uint2 range = lightClusterRange(lightPixel, mul(viewProjection, float4(input.world, 1.0)).w);
-    float3 mirror = reflect(-view, normal);
+    float3 mirror = reflect(-view, detailedFilm ? coatNormal : normal);
     [loop] for (uint i = 0; i < range.y; ++i) {
         uint lightIndex = tileLights[range.x + i];
         LightParameters light = sceneLights[lightIndex];
@@ -461,7 +485,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         float sourceVariance = min(0.28, 0.46 * sourceAngle);
         float3 response = surfaceReflectance(normal, coatNormal, uvTangent, d.optics.y, view, towards, highlight,
             baseLinear, metallic, saturate(roughAlpha + sourceVariance), coat,
-            saturate(coatAlpha + sourceVariance), d.mapping.z);
+            saturate(coatAlpha + sourceVariance), d.mapping.z, pavementPool);
         response += thinScatter(d, facing, baseLinear);
         irradiance += response * light.colorIntensity.rgb * light.colorIntensity.a * weight;
     }
@@ -473,7 +497,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
             distantEmissionScale(dot(delta, delta), max(length(surfaceX), length(surfaceY)), upVector.w) : 1.0;
         emitted *= sampleMapFiltered(image, input, d, geometricNormal, uv, footprint).rgb;
     }
-    irradiance = (irradiance + emitted) * roomGlow;
+    irradiance = (irradiance + emitted * (1.0 - pane)) * roomGlow;
     float finalAlpha = 1.0;
     if (d.modes.x >= 2) {
         finalAlpha = saturate(base.a);

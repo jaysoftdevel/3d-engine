@@ -208,6 +208,7 @@ void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
     scalar(tonemapProgram, "exposureEV", settings().exposureCompensation +
         (camera.optics && camera.optics->physicalExposure ? float(std::log2(camera.optics->exposureMultiplier())) : 0));
     integer(tonemapProgram, "autoExposure", exposureValid);
+    integer(tonemapProgram, "refinedMeter",settings().illuminationQuality==Quality::Ultra);
     integer(tonemapProgram, "toneMapper", int(settings().toneMapper));
     scalar(tonemapProgram, "contrast", settings().contrast);
     scalar(tonemapProgram, "saturation", settings().saturation);

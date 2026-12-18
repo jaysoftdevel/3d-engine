@@ -1,4 +1,5 @@
 #include <iterator>
+#include <algorithm>
 #include <jsd/game_shell.hpp>
 #include <jsd/detail/shell_font.hpp>
 #ifdef JSD_NATIVE_D3D11
@@ -388,7 +389,7 @@ void main(){
         }
     }
 
-    void flush(float w, float h,const StartupFrame* frame=nullptr) {
+    void flush(float w, float h,const StartupFrame* frame=nullptr,rf::gfx::FramePixels* capture=nullptr) {
 #ifdef _WIN32
         auto& gpu=platform.direct3DDevice();
         gpu.beginOutput(platform.width,platform.height);
@@ -420,6 +421,27 @@ void main(){
         gl.BufferData(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(vertices.size()*sizeof(Vertex)),vertices.data(),GL_STREAM_DRAW);
         gl.DrawArrays(GL_TRIANGLES,0,static_cast<int>(vertices.size()));
 #endif
+        // The shell runs before Renderer construction. The swap chain still
+        // holds this exact loading frame here, including its progress overlay.
+        if (capture) {
+            try {
+#ifdef _WIN32
+                *capture=gpu.capture();
+#else
+                const auto stride=std::size_t(platform.width)*4u;
+                capture->width=platform.width;
+                capture->height=platform.height;
+                capture->rgba.resize(stride*std::size_t(platform.height));
+                gl.ReadPixels(0,0,platform.width,platform.height,GL_RGBA,GL_UNSIGNED_BYTE,capture->rgba.data());
+                for (int y=0;y<platform.height/2;++y) {
+                    auto* row=capture->rgba.data()+stride*std::size_t(y);
+                    std::swap_ranges(row,row+stride,capture->rgba.data()+stride*std::size_t(platform.height-1-y));
+                }
+#endif
+            } catch (const std::exception&) {
+                *capture={}; // A failed screenshot must not abort startup.
+            }
+        }
         platform.present();
     }
 };
@@ -522,7 +544,7 @@ void Window::showShaderProgress(const rf::gfx::ShaderBuildProgress& progress) {
     showStartup(progress.phase,detailText,false,completed);
 }
 
-void Window::presentLoading(std::string_view phase,int percent,const StartupFrame& backdrop,float opening) {
+void Window::presentLoading(std::string_view phase,int percent,const StartupFrame& backdrop,float opening,rf::gfx::FramePixels* capture) {
     auto& p=*impl;
     if (p.platform.width<=0 || p.platform.height<=0) return;
     const float w=float(p.platform.width),h=float(p.platform.height);
@@ -598,7 +620,7 @@ void Window::presentLoading(std::string_view phase,int percent,const StartupFram
             p.gradient({margin,rail+thickness,filled,3.f*scale},glow,{glow.r,glow.g,glow.b,0.f});
         }
     }
-    p.flush(w,h,hasArt?&backdrop:nullptr);
+    p.flush(w,h,hasArt?&backdrop:nullptr,capture);
 }
 
 void Window::presentFilm(const StartupFrame& frame,std::string_view hint) {

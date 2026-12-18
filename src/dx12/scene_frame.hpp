@@ -62,8 +62,9 @@ struct Frame {
     Uint4 reflectionDepthHierarchy{noIndex,noIndex,0u,0u}; // 4x4 and 16x16 nearest depth
     Float4 horizonLight, horizonDirection; // radiance and rain, direction and exposure key
     Float4 cloudLayer; // base, thickness and horizontal wind
+    Uint4 rayResources{noIndex,noIndex,0u,0u}; // TLAS, materials, query mask, range in metres
 };
-static_assert(sizeof(Instance)==416 && sizeof(Frame)==1232);
+static_assert(sizeof(Instance)==416 && sizeof(Frame)==1248);
 static_assert(sizeof(SceneLight)==96);
 
 inline Float4 vector4(V3 v,float w=0.f) { return {v.x,v.y,v.z,w}; }

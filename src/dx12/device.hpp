@@ -31,7 +31,6 @@ enum class TimingPoint : unsigned {
 };
 
 void require(HRESULT result,const char* operation);
-void inspectAdapterFeatures(ID3D12Device& device,GraphicsAdapter& info);
 
 class Device {
 public:
@@ -66,6 +65,9 @@ public:
     // Queue descriptor and resource retirement after preceding commands have completed.
     void retire(ComPtr<ID3D12Resource> resource,Descriptor descriptor={});
     Upload allocateUpload(std::size_t bytes,std::size_t alignment);
+    ComPtr<ID3D12Resource> geometryPage(std::size_t bytes);
+    void copyGeometry(ID3D12Resource* resource,unsigned offset,const Upload& upload,std::size_t bytes,bool fresh);
+    void finishGeometryWrites();
     ComPtr<ID3D12Resource> uploadBuffer(std::span<const std::byte> bytes,D3D12_RESOURCE_STATES state,
                                        std::size_t capacity=0,std::span<const std::byte> tail={});
     void transition(ID3D12Resource* resource,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to,

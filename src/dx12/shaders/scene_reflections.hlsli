@@ -260,6 +260,55 @@ float4 cityReflection(float3 position, float3 direction, float roughness) {
     return total;
 }
 
+#if defined(JSD_DXR)
+// Premultiplied like the probe atlas. The reflected leg uses the actual hit
+// height for haze and window lighting, including geometry outside the view.
+float4 traceCityReflection(float3 world, float3 normal, float3 direction, float roughness, float receiverDepth) {
+    [branch] if (rayResources.x == noImage || rayResources.y == noImage || rayResources.w == 0u ||
+        (rayResources.z & cityReflectionMask) == 0u || roughness >= 0.48) return 0.0;
+    float3 origin = world + normal * 0.045;
+    float pixelSlope = rcp(max(1.0, float(reflectionOptions.z)));
+    float coneSlope = 0.14 * roughness * roughness + pixelSlope;
+    float minimumWidth = max(0.012, receiverDepth * pixelSlope);
+    CityRayHit hit = traceCity(origin, direction, cityReflectionMask, coneSlope, minimumWidth);
+    [branch] if (hit.coverage <= 0.0) return 0.0;
+    StructuredBuffer<CityRayMaterial> materials = ResourceDescriptorHeap[rayResources.y];
+    CityRayMaterial surface = materials[hit.id];
+    float3 position = origin + direction * hit.travel;
+    float3 ambient = lerp(groundFog.rgb, skyAmbient.rgb, hit.normal.y * 0.5 + 0.5) * skyAmbient.a;
+    float3 light = ambient + volumeDiffuse(position, hit.normal);
+    float cosine = saturate(dot(hit.normal, sunDirection.xyz));
+    [branch] if (cosine > 0.0 && sunColorIntensity.a > 0.005)
+        light += sunColorIntensity.rgb * (sunColorIntensity.a * cosine *
+            sunVisibility(position, hit.normal) / pi);
+    float3 radiance = surface.base.rgb * light;
+    float blur = minimumWidth + hit.travel * coneSlope;
+    float glazing = surface.emission.a * saturate(1.0 - abs(hit.normal.y));
+    float incidence = saturate(dot(hit.normal, -direction));
+    float grazing = pow(1.0 - incidence, 5.0);
+    float specular = glazing * lerp(0.07, 0.84, grazing) * (1.0 - saturate(surface.base.a));
+    float sky = saturate(0.5 + 0.5 * reflect(direction, hit.normal).y);
+    radiance = lerp(radiance, lerp(groundFog.rgb, skyAmbient.rgb, sky), specular);
+
+    float night = 1.0 - smoothstep(-0.15, 0.10, sunDirection.y);
+    [branch] if (night > 0.0) {
+        // Match the atlas's floor pitch and mean output. Resolve extra window
+        // divisions only while their projected spacing exceeds the ray cone.
+        float centerHeight = position.y - hit.localHeight;
+        float floors = cos(1.79 * hit.localHeight + 0.11 * centerHeight);
+        float along = dot(position.xz, float2(hit.normal.z, -hit.normal.x));
+        float bays = cos(along * 2.94);
+        float strips = 0.81 + 0.36 * floors * (1.0 - smoothstep(0.19, 1.61, blur));
+        strips *= 1.0 + 0.40 * bays * (1.0 - smoothstep(0.12, 0.96, blur));
+        radiance += (surface.emission.rgb + float3(0.64, 0.46, 0.31) * (glazing * strips)) * (night * 1.28);
+    }
+    if (aerial.x > 0.0)
+        radiance = lerp(aerialRayColor(direction), radiance, heightFogTransmission(origin.y, position.y, hit.travel));
+    float weight = hit.coverage * (1.0 - smoothstep(0.18, 0.48, roughness));
+    return float4(boundedReflection(radiance, 32.0) * weight, weight);
+}
+#endif
+
 float3 stabilizeReflection(float3 current, float2 receiverUv, int2 receiver, float roughness, float hitWeight) {
     [branch] if (reflectionOptions.w == noImage) return current;
     Texture2D<float4> motionImage = ResourceDescriptorHeap[temporalResources.x];
@@ -330,12 +379,17 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     if (border > 0.0)
         hit = traceScreenReflection(depth, material, world, normal, ray, receiverDepth, roughness);
     float screenWeight = hit.w * border;
-    float4 baked = 0.0;
-    [branch] if (localReflectionResources.x != noImage && screenWeight < 0.995)
-        baked = cityReflection(world, ray, roughness);
+    float4 city = 0.0;
+    [branch] if (screenWeight < 0.995) {
+#if defined(JSD_DXR)
+        city = traceCityReflection(world, normal, ray, roughness, receiverDepth);
+#endif
+        [branch] if (localReflectionResources.x != noImage && city.a < 1.0)
+            city += cityReflection(world, ray, roughness) * (1.0 - city.a);
+    }
     // A trace miss still represents a valid receiver. Preserve its depth so it can
     // take part in the reconstruction without borrowing a nearby hit's radiance.
-    if (screenWeight <= 0.0 && baked.a <= 0.0) return float4(0.0, 0.0, 0.0, receiverDepth);
+    if (screenWeight <= 0.0 && city.a <= 0.0) return float4(0.0, 0.0, 0.0, receiverDepth);
     Texture2D<float4> scene = ResourceDescriptorHeap[resources.z];
     float3 environment = environmentReflection(reflectionRay(ray), roughness);
     float3 response = reflectionResponse(packed.y);
@@ -345,9 +399,9 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
         float3 reflected = sampleReflectedRadiance(scene, depth, hit.xy, hit.z, roughness);
         delta = max((reflected - environment) * response, lowerLimit) * screenWeight * 0.82;
     }
-    // Both sources replace a share of the existing environment lobe. Probe sky directions
-    // have zero coverage and leave the global sky unchanged.
-    delta += max((baked.rgb - baked.a * environment) * response, lowerLimit * baked.a) *
+    // Each source replaces only its share of the environment lobe. A city
+    // miss has zero coverage, leaving the global sky unchanged.
+    delta += max((city.rgb - city.a * environment) * response, lowerLimit * city.a) *
         (1.0 - screenWeight) * 0.76;
     float transmission = fade * airTransmission(world, length(world - eyeTime.xyz));
     return float4(stabilizeReflection(delta * transmission, pixelUv, receiver, roughness, screenWeight), receiverDepth);

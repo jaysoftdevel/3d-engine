@@ -26,3 +26,8 @@
 #include "shaders/scene_post.hlsli"
 #include "shaders/scene_particles.hlsli"
 #include "shaders/scene_temporal.hlsli"
+
+#include "dlss.hlsli"
+#if defined(JSD_HIZ)
+#include "shaders/scene_hiz.hlsli"
+#endif

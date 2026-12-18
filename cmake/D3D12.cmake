@@ -58,11 +58,15 @@ function(jsd_use_d3d12_runtime target)
                 "${JSD_D3D12_AGILITY_ROOT}/LICENSE.txt" "$<TARGET_FILE_DIR:${target}>/D3D12/AGILITY-LICENSE.txt"
             VERBATIM)
     endif()
+    jsd_use_dlss_runtime(${target})
 endfunction()
 
 set(JSD_DX12_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/generated/dx12")
 set(_jsd_shader_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/dx12")
 set(_jsd_scene_includes
+    "${_jsd_shader_sources}/dlss.hlsli"
+    "${_jsd_shader_sources}/shaders/scene_dxr.hlsli"
+    "${_jsd_shader_sources}/shaders/scene_hiz.hlsli"
     "${_jsd_shader_sources}/shaders/display_transfer.inc"
     "${_jsd_shader_sources}/shaders/bloom_optics.inc"
     "${_jsd_shader_sources}/shaders/bloom_threshold.inc"
@@ -84,6 +88,10 @@ set(_jsd_scene_includes
     "${_jsd_shader_sources}/shaders/scene_vertices.hlsli"
     "${_jsd_shader_sources}/shaders/scene_temporal.hlsli")
 function(jsd_dxil file entry profile)
+    set(_defines)
+    if(ARGC GREATER 4)
+        list(APPEND _defines -D "${ARGV4}")
+    endif()
     if(ARGC GREATER 3)
         set(_symbol "${ARGV3}")
     else()
@@ -97,7 +105,7 @@ function(jsd_dxil file entry profile)
     add_custom_command(OUTPUT "${_result}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${JSD_DX12_GENERATED}"
         COMMAND "${JSD_DXC}" -nologo -HV 2021 -WX -O3 -T "${profile}" -E "${entry}"
-            -Fo "${_result}" "${_jsd_shader_sources}/${file}"
+            ${_defines} -Fo "${_result}" "${_jsd_shader_sources}/${file}"
         DEPENDS ${_dependencies}
         VERBATIM)
     set(_jsd_dxil_files ${_jsd_dxil_files} "${_result}" PARENT_SCOPE)
@@ -106,13 +114,19 @@ endfunction()
 foreach(_entry sceneVs shadowVs solidShadowVs fullscreenVs particleVs motionVs)
     jsd_dxil(scene.hlsl ${_entry} vs_6_6)
 endforeach()
-foreach(_entry scenePs sceneMaskPs shadowPs cameraDepthPs skyPs bloomPrefilterPs bloomPs resolvePs particlePs motionPs motionMaskPs temporalPs motionResolvePs
+foreach(_entry dlssMotionPs dlssPublishPs scenePs sceneMaskPs shadowPs cameraDepthPs skyPs bloomPrefilterPs bloomPs resolvePs particlePs motionPs motionMaskPs temporalPs motionResolvePs
         reflectionSurfacePs reflectionSurfaceMaskPs screenReflectionPs compositeReflectionPs reduceReflectionDepthPs
         luminanceTilesPs exposureMeterPs ambientOcclusionPs compositeOcclusionPs
         temporalScenePs temporalSceneMaskPs temporalReflectionSurfacePs temporalReflectionSurfaceMaskPs)
     jsd_dxil(scene.hlsl ${_entry} ps_6_6)
 endforeach()
+# Keep ordinary pixel shaders free of any inline ray-query requirements.
+foreach(_entry scenePs sceneMaskPs reflectionSurfacePs reflectionSurfaceMaskPs screenReflectionPs
+        temporalScenePs temporalSceneMaskPs temporalReflectionSurfacePs temporalReflectionSurfaceMaskPs)
+    jsd_dxil(scene.hlsl ${_entry} ps_6_6 "dxr_${_entry}" JSD_DXR=1)
+endforeach()
 jsd_dxil(scene.hlsl integrateFogCs cs_6_6)
+jsd_dxil(scene.hlsl reduceReflectionDepthCs cs_6_6 reduceReflectionDepthCs JSD_HIZ=1)
 jsd_dxil(ui.hlsl uiVs vs_6_6)
 jsd_dxil(ui.hlsl uiImageVs vs_6_6)
 jsd_dxil(ui.hlsl uiPs ps_6_6)

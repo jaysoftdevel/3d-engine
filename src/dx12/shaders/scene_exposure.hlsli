@@ -64,5 +64,7 @@ float localExposureAt(float2 uv, float3 hdr, float exposure) {
     float relative = meter.Load(int3(0, 0, 0)).g - tiles.SampleLevel(clampSampler, uv, 0).r;
     float luma = dot(hdr, exposureLuma) * exposure;
     float weight = 1.0 - smoothstep(0.22, 1.65, luma);
+    // Keep near-black trim black at Ultra, even beside a bright sign.
+    if (effects.w >= 4.0) weight *= smoothstep(0.001, 0.016, luma);
     return exp2(clamp(relative, -0.55, 1.36) * exposureControls.w * weight);
 }

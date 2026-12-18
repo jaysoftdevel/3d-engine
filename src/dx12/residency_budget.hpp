@@ -1,0 +1,89 @@
+#pragma once
+
+#include "../streaming_budget.hpp"
+
+namespace rf::gfx::dx12 {
+
+constexpr std::size_t remainingBytes(std::size_t limit,std::size_t used) {
+    return limit-std::min(limit,used);
+}
+
+struct ResidencyBudget {
+    detail::StreamingBudget limits{};
+    bool pressure{};
+};
+
+// Use one fixed grant until the next DXGI sample. Resident sizes must come
+// from that same sample, never the growing cache size in a later frame.
+constexpr ResidencyBudget residencyBudget(std::uint64_t dedicated,std::uint64_t budget,
+        std::uint64_t usage,std::size_t meshes,std::size_t mips,bool nvidia,bool unified) {
+    using detail::streamMiB;
+    constexpr auto gib=1024ull*streamMiB;
+    if (unified || dedicated<6u*gib || !budget) return {};
+
+    const auto capacity=std::min(dedicated,budget);
+    const auto free=capacity-std::min(usage,capacity);
+    const auto reserve=std::max<std::uint64_t>(512u*streamMiB,capacity/6u);
+    const auto room=free-std::min(free,reserve);
+    auto limits=detail::streamingBudget(dedicated,capacity,usage,meshes,mips);
+    const bool wide=nvidia && dedicated>=8u*gib && capacity>=6u*gib;
+    if (wide) {
+        // Keep the 1/4 + 5/8 split of new headroom. The remainder covers
+        // aligned allocations, replaced resources and copies awaiting fences.
+        const auto grant=[](std::size_t resident,std::uint64_t growth,std::uint64_t cap,std::size_t floor) {
+            return std::max(floor,static_cast<std::size_t>(std::min<std::uint64_t>(
+                std::min<std::uint64_t>(resident,cap)+growth,cap)));
+        };
+        limits.meshes=grant(meshes,room/4u,std::min<std::uint64_t>(capacity/12u,1024u*streamMiB),
+            detail::StreamingBudget{}.meshes);
+        limits.textureDetail=grant(mips,room/8u*5u,std::min<std::uint64_t>(capacity/5u,3072u*streamMiB),
+            detail::StreamingBudget{}.textureDetail);
+        if (room>=512u*streamMiB) {
+            // A complete 4K BC7 level can travel on COPY. Keep the CPU
+            // staging and direct command list budgets independently bounded.
+            const bool large=dedicated>=12u*gib && capacity>=9u*gib;
+            limits.meshUpload=(large?10u:8u)*streamMiB;
+            limits.directMipUpload=4u*streamMiB;
+            limits.copyMipUpload=(large?32u:24u)*streamMiB;
+        }
+    }
+
+    // Stop growth before reclaiming anything. Only request a trim once
+    // half the safety reserve is gone, in bounded steps per memory sample.
+    const bool pressure=free<reserve/2u;
+    if (pressure) {
+        const auto trim=[](std::size_t cap,std::size_t used,std::size_t step,std::size_t floor) {
+            return std::min(cap,std::max(floor,remainingBytes(used,step)));
+        };
+        limits.meshes=trim(limits.meshes,meshes,32u*streamMiB,detail::StreamingBudget{}.meshes);
+        limits.textureDetail=trim(limits.textureDetail,mips,96u*streamMiB,detail::StreamingBudget{}.textureDetail);
+    }
+    return {limits,pressure};
+}
+
+// Callers remove victims from the back. A pressure trim consumes a small
+// suffix, so avoid sorting thousands of protected or retained resources.
+template<class Ids,class Prefer>
+void orderForEviction(Ids& ids,unsigned budget,Prefer preferred) {
+    if (budget>=ids.size()) std::ranges::sort(ids,preferred);
+    else std::partial_sort(ids.rbegin(),ids.rbegin()+budget,ids.rend(),
+        [&](unsigned a,unsigned b) { return preferred(b,a); });
+}
+
+struct CopyAllowance {
+    std::size_t upload{},destinations{};
+
+    constexpr bool fits(std::size_t bytes,std::size_t destination) const {
+        return bytes<=upload && destination<=destinations;
+    }
+};
+
+// One normal submission and at most one smaller batch behind it. If the
+// direct queue waited, let pending copies drain before adding more work.
+constexpr CopyAllowance copyAllowance(std::size_t rate,unsigned batches,std::size_t pending,bool waited) {
+    if (!rate || batches>=2u || (waited && batches)) return {};
+    const auto bytes=waited?std::min(rate,8u*detail::streamMiB):batches?rate/2u:rate;
+    return {bytes,remainingBytes(rate*5u/2u,pending)};
+}
+
+} // namespace rf::gfx::dx12

@@ -1,3 +1,4 @@
+#include <array>
 #include <string>
 #include "jsd/project.hpp"
 #include <fstream>
@@ -16,7 +17,21 @@ uint32_t formatSize(std::size_t n) {
 std::string read(const std::filesystem::path &p){if(std::filesystem::file_size(p)>256*1024*1024)throw std::runtime_error("Model exceeds 256 MiB");std::ifstream f(p,std::ios::binary);if(!f)throw std::runtime_error("Cannot open "+p.string());return {std::istreambuf_iterator<char>(f),{}};}
 void u32(Bytes&b,uint32_t n){for(int i=0;i<4;i++)b.push_back((n>>(8*i))&255);}uint32_t get32(const unsigned char*p){return p[0]|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;}
 void be(Bytes&b,uint32_t n){for(int i=3;i>=0;i--)b.push_back((n>>(8*i))&255);}
-uint32_t crc(std::span<const unsigned char> b){uint32_t c=~0u;for(auto v:b){c^=v;for(int k=0;k<8;k++)c=c&1?(c>>1)^0xedb88320:c>>1;}return ~c;}
+uint32_t crc(std::span<const unsigned char> bytes) {
+    static constexpr auto table=[] {
+        std::array<uint32_t,256> entries{};
+        for (uint32_t i=0;i<256;++i) {
+            uint32_t value=i;
+            for (int k=0;k<8;++k)
+                value=(value&1u)?(value>>1)^0xedb88320u:value>>1;
+            entries[i]=value;
+        }
+        return entries;
+    }();
+    uint32_t value=~0u;
+    for (auto v:bytes) value=table[(value^v)&255u]^(value>>8);
+    return ~value;
+}
 void chunk(Bytes&out,const char *name,std::span<const unsigned char>b){be(out,formatSize(b.size()));size_t start=out.size();out.insert(out.end(),name,name+4);out.insert(out.end(),b.begin(),b.end());be(out,crc(std::span(out).subspan(start)));}
 std::string base64(std::span<const unsigned char> b){static const char*abc="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";std::string out;out.reserve((b.size()+2)/3*4);for(size_t i=0;i<b.size();i+=3){uint32_t v=uint32_t(b[i])<<16;if(i+1<b.size())v|=uint32_t(b[i+1])<<8;if(i+2<b.size())v|=b[i+2];out+=abc[(v>>18)&63];out+=abc[(v>>12)&63];out+=i+1<b.size()?abc[(v>>6)&63]:'=';out+=i+2<b.size()?abc[v&63]:'=';}return out;}
 std::filesystem::path assetPath(const std::filesystem::path &parent,std::string name){auto p=std::filesystem::weakly_canonical(parent/name),root=std::filesystem::weakly_canonical(parent);auto a=p.begin();for(auto b=root.begin();b!=root.end();++b,++a)if(a==p.end()||*a!=*b)throw std::runtime_error("Model resource escapes its folder");return p;}
@@ -24,7 +39,57 @@ void binaryWrite(const std::filesystem::path&p,const Bytes&b){atomicWrite(p,std:
 Json gltfJson(const std::filesystem::path &path){auto s=read(path);if(s.size()>=4&&get32((const unsigned char*)s.data())==0x46546c67){if(s.size()<20||get32((const unsigned char*)s.data())!=0x46546c67||get32((const unsigned char*)s.data()+4)!=2||get32((const unsigned char*)s.data()+16)!=0x4e4f534a)throw std::runtime_error("Invalid GLB header");uint32_t n=get32((const unsigned char*)s.data()+12);if(n>s.size()-20)throw std::runtime_error("Truncated GLB");return Json::parse(s.substr(20,n));}return Json::parse(s);}
 std::vector<Id> selectedIds(const Document&d,std::span<const Id> ids){if(ids.empty()){std::vector<Id>out;for(auto&o:d.objects)if(o.visible){bool visible=true;for(Id p=o.parent;p;p=d.find(p)->parent)visible&=d.find(p)->visible;if(visible)out.push_back(o.id);}return out;}return {ids.begin(),ids.end()};}
 }
-Bytes png(const Image &im){if(im.width<1||im.height<1||im.rgba.size()!=size_t(im.width)*im.height*4)throw std::runtime_error("Invalid RGBA image");Bytes out{137,80,78,71,13,10,26,10},header;be(header,im.width);be(header,im.height);header.insert(header.end(),{8,6,0,0,0});chunk(out,"IHDR",header);Bytes raw;raw.reserve((im.width*4+1)*im.height);for(int y=0;y<im.height;y++){raw.push_back(0);raw.insert(raw.end(),im.rgba.begin()+size_t(y)*im.width*4,im.rgba.begin()+size_t(y+1)*im.width*4);}Bytes z{0x78,0x01};uint32_t a=1,b=0;for(auto v:raw){a=(a+v)%65521;b=(b+a)%65521;}for(size_t p=0;p<raw.size();){size_t n=std::min<size_t>(65535,raw.size()-p);z.push_back(p+n==raw.size()?1:0);z.push_back(static_cast<unsigned char>(n&255));z.push_back(static_cast<unsigned char>(n>>8));z.push_back(static_cast<unsigned char>((~n)&255));z.push_back(static_cast<unsigned char>((~n)>>8&255));z.insert(z.end(),raw.begin()+p,raw.begin()+p+n);p+=n;}be(z,(b<<16)|a);chunk(out,"IDAT",z);chunk(out,"IEND",{});return out;}
+Bytes png(const Image& im) {
+    if (im.width<1 || im.height<1 || im.rgba.size()!=std::size_t(im.width)*im.height*4u)
+        throw std::runtime_error("Invalid RGBA image");
+    // Write stored DEFLATE blocks directly into IDAT. Even a 4K readback
+    // needs just the input pixels and one output buffer.
+    constexpr std::size_t block=65535;
+    const auto stride=std::size_t(im.width)*4u;
+    const auto rawSize=im.rgba.size()+std::size_t(im.height); // filter byte per scanline
+    const auto payload=formatSize(2u+rawSize+5u*((rawSize+block-1)/block)+4u);
+    Bytes out{137,80,78,71,13,10,26,10},header;
+    out.reserve(std::size_t(payload)+57u); // signature, IHDR, IDAT framing and IEND
+    be(header,im.width);
+    be(header,im.height);
+    header.insert(header.end(),{8,6,0,0,0});
+    chunk(out,"IHDR",header);
+    be(out,payload);
+    const auto chunkBegin=out.size();
+    out.insert(out.end(),{'I','D','A','T',0x78,0x01});
+    uint64_t a=1,b=0;
+    for (std::size_t pos=0;pos<rawSize;) {
+        const auto size=std::min(block,rawSize-pos);
+        out.push_back(pos+size==rawSize?1:0);
+        out.push_back(static_cast<unsigned char>(size));
+        out.push_back(static_cast<unsigned char>(size>>8));
+        out.push_back(static_cast<unsigned char>(~size));
+        out.push_back(static_cast<unsigned char>((~size)>>8));
+        const auto begin=out.size();
+        const auto end=pos+size;
+        while (pos<end) {
+            const auto row=pos/(stride+1);
+            const auto column=pos%(stride+1);
+            if (!column) {
+                out.push_back(0);
+                ++pos;
+                continue;
+            }
+            const auto n=std::min(end-pos,stride+1-column);
+            const auto source=im.rgba.data()+row*stride+column-1;
+            out.insert(out.end(),source,source+n);
+            pos+=n;
+        }
+        // 64-bit accumulators are safe for one complete 65535-byte block.
+        for (std::size_t i=begin;i<out.size();++i) { a+=out[i]; b+=a; }
+        a%=65521u;
+        b%=65521u;
+    }
+    be(out,static_cast<uint32_t>((b<<16)|a));
+    be(out,crc(std::span(out).subspan(chunkBegin)));
+    chunk(out,"IEND",{});
+    return out;
+}
 void writePng(const Image &im,const std::filesystem::path &p){binaryWrite(p,png(im));}
 ImportResult importModel(Document &document,const std::filesystem::path &input,const std::filesystem::path &cache){
  auto path=std::filesystem::absolute(input);Document d=document;ImportResult result;auto extension=path.extension().string();std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});

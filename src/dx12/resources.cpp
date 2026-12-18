@@ -1,6 +1,6 @@
 #include "resource_state.hpp"
 #include "../stream_request_order.hpp"
-#include "../streaming_budget.hpp"
+#include "residency_budget.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -38,10 +38,13 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         a.meshBytesAtMemorySample=a.residentMeshBytes;
         a.mipBytesAtMemorySample=a.refinedMipBytes;
     }
-    const auto limits=detail::streamingBudget(caps.dedicatedVideoMemoryBytes,stats.gpuMemoryBudgetBytes,
-        stats.gpuMemoryUsageBytes,a.meshBytesAtMemorySample,a.mipBytesAtMemorySample);
+    const auto policy=residencyBudget(caps.dedicatedVideoMemoryBytes,stats.gpuMemoryBudgetBytes,
+        stats.gpuMemoryUsageBytes,a.meshBytesAtMemorySample,a.mipBytesAtMemorySample,
+        caps.nvidiaAdapter,caps.unifiedMemory);
+    const auto& limits=policy.limits;
     const auto meshLimit=limits.meshes;
-    const auto textureBudget=limits.directMipUpload;
+    const bool copyPressure=gpu.recentQueueWait();
+    const auto textureBudget=copyPressure?detail::StreamingBudget{}.directMipUpload:limits.directMipUpload;
     stats.streamMeshLimitBytes=meshLimit;
     stats.streamMipLimitBytes=limits.textureDetail;
     // Create the queue during preload when available, before the first
@@ -57,30 +60,55 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     for (const auto& draw:draws)
         if (const auto found=a.meshes.find(draw.mesh.value);found!=a.meshes.end() && meshes.contains(draw.mesh.value))
             found->second.requestedFrame=a.frame;
-    const bool copyPressure=gpu.recentQueueWait();
-    const float uploadInterval=copyPressure?1.f/60.f:environment.deltaSeconds;
-    const auto meshBudget=copyPressure?detail::StreamingBudget{}.meshUpload:limits.meshUpload;
-    const auto uploadBudget=preloadMeshes?meshLimit:preloadView?meshBudget*3u:
+    const float uploadInterval=copyPressure || policy.pressure?1.f/60.f:environment.deltaSeconds;
+    const bool minimal=report.effective.textureQuality==TextureQuality::Lowest;
+    const auto meshBudget=copyPressure || minimal?detail::StreamingBudget{}.meshUpload:limits.meshUpload;
+    // Keep a loading slice within the 48 MiB upload arena alongside the visible texture lane.
+    const auto uploadBudget=preloadMeshes?meshLimit:preloadView?std::min(meshBudget*3u,24u*detail::streamMiB):
         detail::uploadBudgetForFrame(meshBudget,uploadInterval);
-    std::size_t meshBytes=0;
+    auto& meshBytes=a.residentMeshBytes;
     auto& disposableMeshes=a.disposableMeshes;
     disposableMeshes.clear();
     std::size_t disposableMeshBytes=0;
     bool meshVictimsSorted=false;
     const auto releaseMesh=[&](unsigned id) {
         auto it=meshes.find(id);
-        retireMesh(gpu,it->second);
+        retireMesh(gpu,geometryPages,it->second);
         meshes.erase(it);
     };
-    for (const unsigned id:a.residentMeshes) {
-        const auto& source=a.meshes.at(id);
-        meshBytes+=source.bytes();
-        ++stats.streamedMeshes;
-        if (source.requestedFrame!=a.frame) {
-            disposableMeshes.push_back(id);
-            disposableMeshBytes+=source.bytes();
+    unsigned meshEvictions=policy.pressure && !preloadMeshes && !preloadView?48u:~0u;
+    const auto makeMeshRoom=[&](std::size_t bytes) {
+        // A frame that fits the cache needs no scan of resident geometry.
+        // Once space runs out, collect only unrequested victims and retain
+        // all sources protected by the current draw and read-ahead lists.
+        if (meshBytes+bytes>meshLimit && !meshVictimsSorted) {
+            for (const auto candidate:a.residentMeshes) {
+                const auto& cached=a.meshes.at(candidate);
+                if (cached.requestedFrame==a.frame) continue;
+                disposableMeshes.push_back(candidate);
+                disposableMeshBytes+=cached.bytes();
+            }
+            orderForEviction(disposableMeshes,meshEvictions,[&](unsigned x,unsigned y) {
+                const auto& left=a.meshes.at(x);const auto& right=a.meshes.at(y);
+                if (left.requestedFrame!=right.requestedFrame) return left.requestedFrame>right.requestedFrame;
+                return left.distance!=right.distance?left.distance<right.distance:x<y;
+            });
+            meshVictimsSorted=true;
         }
-    }
+        if (meshBytes+bytes>meshLimit+disposableMeshBytes && bytes) return false;
+        while (meshBytes+bytes>meshLimit && !disposableMeshes.empty() && meshEvictions) {
+            --meshEvictions;
+            const auto victim=disposableMeshes.back();
+            disposableMeshes.pop_back();
+            const auto victimBytes=a.meshes.at(victim).bytes();
+            meshBytes-=victimBytes;
+            disposableMeshBytes-=victimBytes;
+            releaseMesh(victim);
+            a.residentMeshes.erase(victim);
+        }
+        return meshBytes+bytes<=meshLimit;
+    };
+    if (policy.pressure && !preloadMeshes && !preloadView) makeMeshRoom(0u);
     std::erase_if(a.meshRequests,[&](unsigned id){return !a.meshes.contains(id) || meshes.contains(id);});
     sortMeshRequests(a.meshRequests,a.meshRequestPriorities,[&](unsigned id) {
         return a.meshes.at(id).distance;
@@ -95,35 +123,16 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         auto& source=a.meshes.at(id);
         const auto bytes=source.bytes();
         if (bytes>uploadBudget-stats.meshUploadBytes) continue;
-        // Keep the resident cache when even evicting every inactive mesh would not make room.
-        if (meshBytes+bytes>meshLimit+disposableMeshBytes) continue;
-        if (meshBytes+bytes>meshLimit && !meshVictimsSorted) {
-            std::ranges::sort(disposableMeshes,[&](unsigned x,unsigned y) {
-                const auto& left=a.meshes.at(x);const auto& right=a.meshes.at(y);
-                if (left.requestedFrame!=right.requestedFrame) return left.requestedFrame>right.requestedFrame;
-                return left.distance!=right.distance?left.distance<right.distance:x<y;
-            });
-            meshVictimsSorted=true;
-        }
-        while (meshBytes+bytes>meshLimit && !disposableMeshes.empty()) {
-            const auto victim=disposableMeshes.back();
-            disposableMeshes.pop_back();
-            const auto victimBytes=a.meshes.at(victim).bytes();
-            meshBytes-=victimBytes;
-            disposableMeshBytes-=victimBytes;
-            releaseMesh(victim);
-            a.residentMeshes.erase(victim);
-            --stats.streamedMeshes;
-        }
-        meshes.emplace(id,uploadMesh(gpu,source));
+        if (!makeMeshRoom(bytes)) continue;
+        meshes.emplace(id,uploadMesh(gpu,geometryPages,source,a.meshArchive));
         a.residentMeshes.insert(id);
         meshBytes+=bytes;
         stats.meshUploadBytes+=bytes;
-        ++stats.streamedMeshes;
         ++uploadedMeshes;
         --stats.pendingStreamedMeshes;
     }
-    a.residentMeshBytes=stats.streamedMeshBytes=meshBytes;
+    stats.streamedMeshBytes=meshBytes;
+    stats.streamedMeshes=static_cast<unsigned>(a.residentMeshes.size());
     if (preloadMeshes) {
         std::erase_if(a.meshRequests,[&](unsigned id) { return meshes.contains(id); });
     } else a.meshRequests.clear();
@@ -176,7 +185,8 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             pending->requestedFrame=a.frame;
         // Turning the camera or renewing a sparse forecast need not discard rows
         // already submitted. Noncurrent partial textures never consume bandwidth.
-        if (a.frame-pending->requestedFrame>30u) cancelPending(pending);
+        if (a.frame-pending->requestedFrame>(policy.pressure?2u:30u) ||
+            (policy.pressure && found->second.demand.priority==TexturePriority::LookAhead)) cancelPending(pending);
     }
     const auto reduceTexture=[&](unsigned id,TextureMipSource& source,int top) {
         auto& current=textures.at(id);
@@ -190,6 +200,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     auto& disposableTextures=a.disposableTextures;
     disposableTextures.clear();
     bool textureVictimsSorted=false;
+    std::size_t disposableTextureBytes=0;
     for (auto& [id,source]:a.textures) if (source.staged) {
         const int base=coarseTop(source,cap);
         const int allowed=mipForEdge(source,cap);
@@ -202,12 +213,15 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             updateTextureViews(gpu,textures.at(id),source,source.mipReveal.minLod());
         }
         if (source.residentTop<base) {
-            textureDetail+=tailBytes(source,source.residentTop)-tailBytes(source,base);
+            const auto refined=tailBytes(source,source.residentTop)-tailBytes(source,base);
+            textureDetail+=refined;
             // Look-ahead mips must survive the travel time to the texture.
             // Keep inactive refinements until another request needs their space.
             if (source.demand.frame!=a.frame && !a.copyingTextures.contains(id) &&
-                std::ranges::none_of(a.pendingTextures,[&](const auto& pending) { return pending && pending->id==id; }))
+                std::ranges::none_of(a.pendingTextures,[&](const auto& pending) { return pending && pending->id==id; })) {
                 disposableTextures.push_back(id);
+                disposableTextureBytes+=refined;
+            }
         }
     }
     const auto resident=[&](unsigned id) { return a.textures.at(id).residentTop; };
@@ -215,13 +229,42 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         const auto found=a.textures.find(id);
         return found==a.textures.end()?nullptr:&found->second.demand;
     },resident);
-    const bool useCopyQueue=!preloadView && limits.copyMipUpload && stats.textureCopyQueueReady &&
-        !a.textureRequestQueues[1].empty();
-    // Temporary destinations also consume local memory. Leave room during
-    // synchronous promotions for copies submitted on previous frames.
-    const auto detailLimit=limits.textureDetail-
-        std::min(limits.textureDetail,a.copyQueue.pendingTextureBytes());
-    const auto burstDeadline=!preloadView && a.textureRequestQueues[0].size()>=detail::textureBurstBacklog?
+    unsigned mipEvictions=policy.pressure && !preloadView?4u:~0u;
+    const auto makeTextureRoom=[&](std::size_t added,std::size_t limit) {
+        if (added && textureDetail+added>limit+disposableTextureBytes) return false;
+        if (textureDetail+added>limit && !textureVictimsSorted) {
+            orderForEviction(disposableTextures,mipEvictions,[&](unsigned x,unsigned y){
+                const auto& left=a.textures.at(x);const auto& right=a.textures.at(y);
+                return left.demand.frame==right.demand.frame?x<y:left.demand.frame>right.demand.frame;
+            });
+            textureVictimsSorted=true;
+        }
+        while (textureDetail+added>limit && !disposableTextures.empty() && mipEvictions) {
+            --mipEvictions;
+            const auto victim=disposableTextures.back();
+            disposableTextures.pop_back();
+            auto& other=a.textures.at(victim);
+            const int to=coarseTop(other,cap);
+            const auto reclaimed=tailBytes(other,other.residentTop)-tailBytes(other,to);
+            textureDetail-=reclaimed;
+            disposableTextureBytes-=reclaimed;
+            reduceTexture(victim,other,to);
+        }
+        return textureDetail+added<=limit;
+    };
+    if (policy.pressure && !preloadView) makeTextureRoom(0u,limits.textureDetail);
+    const auto inFlight=a.copyQueue.pendingTextureBytes();
+    auto allowance=copyAllowance(limits.copyMipUpload,a.copyQueue.pendingBatches(),inFlight,copyPressure);
+    const bool useCopyQueue=!preloadView && allowance.upload && allowance.destinations &&
+        stats.textureCopyQueueReady && !a.textureRequestQueues[1].empty();
+    const auto availableDetail=[&] {
+        auto bytes=remainingBytes(limits.textureDetail,inFlight);
+        for (const auto& partial:a.pendingTextures) if (partial)
+            bytes=remainingBytes(bytes,partial->textureBytes);
+        return bytes;
+    };
+    const auto burstDeadline=!preloadView && !policy.pressure && !copyPressure &&
+        a.textureRequestQueues[0].size()>=detail::textureBurstBacklog?
         Clock::now()+detail::textureBurstCpuTime:Clock::time_point{};
     bool burst=false;
     const auto missedDeadline=[&] { return burst && (Clock::now()>=burstDeadline || gpu.recentQueueWait()); };
@@ -253,19 +296,21 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             const bool continuing=pending && pending->id==id;
             int newTop=source.residentTop-1;
             const auto& nextMip=source.levels[static_cast<std::size_t>(newTop)];
-            auto uploadBytes=nextMip.data.size();
+            auto uploadBytes=nextMip.view().size();
             // Give the CPU worker and copy queue a chance to deliver larger
             // predicted mips. Aged requests and visible textures can still
             // progress directly when the preparation queue is occupied.
-            if (!continuing && useCopyQueue && lane==1u && uploadBytes>=256u*1024u && source.demand.age(a.frame)<12u)
-                break;
+            const auto detailLimit=availableDetail();
+            if (!continuing && useCopyQueue && lane==1u && uploadBytes>=256u*1024u && source.demand.age(a.frame)<12u &&
+                allowance.fits(uploadBytes,tailBytes(source,newTop)) &&
+                tailBytes(source,newTop)<=remainingBytes(detailLimit,textureDetail)) break;
             auto added=detailFor(newTop,uploadBytes);
             const unsigned allocationLimit=preloadView?48u:lane==0u?24u:8u;
             if (!continuing && allocations[lane]>=allocationLimit) break;
             if (!continuing && uploadBytes<=budget) {
                 // Promote a complete group with one allocation, one tail copy and one publication.
                 while (newTop>goal) {
-                    const auto bytes=source.levels[static_cast<std::size_t>(newTop-1)].data.size();
+                    const auto bytes=source.levels[static_cast<std::size_t>(newTop-1)].view().size();
                     const auto detail=detailFor(newTop-1,bytes);
                     if (bytes>budget-uploadBytes || textureDetail+added+detail>detailLimit) break;
                     --newTop;
@@ -279,22 +324,10 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
                 // Idle partial work cannot block a new view that needs this lane.
                 if (pending) cancelPending(pending);
             }
-            if (textureDetail+added>detailLimit && !textureVictimsSorted) {
-                std::ranges::sort(disposableTextures,[&](unsigned x,unsigned y){
-                    const auto& left=a.textures.at(x);const auto& right=a.textures.at(y);
-                    return left.demand.frame==right.demand.frame?x<y:left.demand.frame>right.demand.frame;
-                });
-                textureVictimsSorted=true;
-            }
-            while (textureDetail+added>detailLimit && !disposableTextures.empty()) {
-                const auto victim=disposableTextures.back();
-                disposableTextures.pop_back();
-                auto& other=a.textures.at(victim);
-                const int to=coarseTop(other,cap);
-                textureDetail-=tailBytes(other,other.residentTop)-tailBytes(other,to);
-                reduceTexture(victim,other,to);
-            }
-            if (textureDetail+added>detailLimit) break;
+            // A partial destination reserves its whole chain, including the
+            // copied tail, until publication. Never charge the same build twice.
+            if (!continuing && !makeTextureRoom(uploadBytes>budget?tailBytes(source,newTop):added,
+                availableDetail())) break;
             if (!continuing) {
                 auto resource=newTexture(gpu,source,newTop);
                 ++allocations[lane];
@@ -307,7 +340,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
                         for (int level=newTop;level<source.residentTop;++level) {
                             const auto* upload=a.preparedTextures.get(id,level,a.frame);
                             prepared[static_cast<std::size_t>(level-newTop)]=upload;
-                            if (upload) preparedBytes+=source.levels[static_cast<std::size_t>(level)].data.size();
+                            if (upload) preparedBytes+=source.levels[static_cast<std::size_t>(level)].view().size();
                         }
                         const auto count=static_cast<std::size_t>(source.residentTop-newTop);
                         uploadMipGroup(gpu,source,newTop,source.residentTop,*resource.Get(),std::span(prepared).first(count));
@@ -322,7 +355,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
                     continue;
                 }
                 const auto copy=rowsFor(gpu,*resource.Get(),0);
-                pending.emplace(TextureBuild{id,newTop,0,std::move(resource),copy,a.frame});
+                pending.emplace(TextureBuild{id,newTop,0,std::move(resource),copy,a.frame,tailBytes(source,newTop)});
             }
             auto& build=*pending;
             const auto copy=build.copy;
@@ -372,6 +405,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         }
     };
     if (preloadView) streamLane(0u,textureBudget*6u);
+    else if (policy.pressure) streamLane(0u,textureBudget);
     else detail::shareTextureBudget(a.textureRequestQueues,detail::uploadBudgetForFrame(textureBudget,uploadInterval),
         stats,streamLane);
     if (burstDeadline!=Clock::time_point{}) {
@@ -380,13 +414,12 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     }
     if (useCopyQueue) {
         const auto started=Clock::now();
-        constexpr auto inFlightLimit=60u*detail::streamMiB;
-        auto pending=a.copyQueue.pendingTextureBytes();
-        // Background transfers share memory bandwidth with rendering.
-        auto budget=copyPressure?std::min(limits.copyMipUpload,8u*detail::streamMiB):limits.copyMipUpload;
+        if (!copyPressure && gpu.recentQueueWait())
+            allowance=copyAllowance(limits.copyMipUpload,a.copyQueue.pendingBatches(),inFlight,true);
+        allowance.destinations=std::min(allowance.destinations,remainingBytes(availableDetail(),textureDetail));
         unsigned promotions=0;
         for (const auto& entry:a.textureRequestQueues[1]) {
-            if (promotions>=6u || budget<16u*1024u || pending>=inFlightLimit ||
+            if (promotions>=6u || allowance.upload<16u*1024u || !allowance.destinations ||
                 (promotions && Clock::now()-started>=std::chrono::microseconds(650))) break;
             const auto id=entry.second;
             auto& source=a.textures.at(id);
@@ -398,24 +431,23 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             std::size_t bytes=0;
             std::array<const PreparedTextureUpload*,D3D12_REQ_MIP_LEVELS> ready{};
             for (int level=oldTop-1;level>=desiredTop(source);--level) {
-                const auto amount=source.levels[static_cast<std::size_t>(level)].data.size();
+                const auto amount=source.levels[static_cast<std::size_t>(level)].view().size();
                 const auto* upload=a.preparedTextures.get(id,level,a.frame);
-                if (!upload || amount>budget-bytes) break;
+                if (!upload || !allowance.fits(bytes+amount,tailBytes(source,level))) break;
                 ready[static_cast<std::size_t>(oldTop-level-1)]=upload;
                 bytes+=amount;
                 top=level;
             }
             if (top==oldTop) continue;
             const auto size=tailBytes(source,top);
-            if (size>inFlightLimit-pending || textureDetail+pending+size>limits.textureDetail) continue;
             if (!a.copyQueue.begin()) break;
             const auto count=static_cast<std::size_t>(oldTop-top);
             std::reverse(ready.begin(),ready.begin()+static_cast<std::ptrdiff_t>(count));
             auto texture=newTexture(gpu,source,top,D3D12_RESOURCE_STATE_COMMON);
             a.copyingTextures.insert(id);
             a.copyQueue.record({id,top,oldTop,bytes,size,std::move(texture)},std::span(ready).first(count));
-            pending+=size;
-            budget-=bytes;
+            allowance.destinations-=size;
+            allowance.upload-=bytes;
             stats.copyMipUploadBytes+=bytes;
             ++promotions;
         }

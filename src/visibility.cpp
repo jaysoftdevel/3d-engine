@@ -141,7 +141,7 @@ std::optional<VisibilityHit> Renderer::Impl::pick(int x, int y) {
     Vertex vertex[3];
     gl.BindBuffer(copyRead, mesh.vbo);
     for (int i = 0; i < 3; ++i)
-        gl.GetBufferSubData(copyRead, std::ptrdiff_t(corner[i]) * sizeof(Vertex), sizeof(Vertex), &vertex[i]);
+        gl.GetBufferSubData(copyRead, mesh.vertexOffset() + std::size_t(corner[i]) * sizeof(Vertex), sizeof(Vertex), &vertex[i]);
     gl.BindBuffer(copyRead, 0);
 
     // The pixel centre's ray, intersected with the triangle's plane; barycentrics follow from the hit point.

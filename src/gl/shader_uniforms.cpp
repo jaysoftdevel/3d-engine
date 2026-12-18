@@ -176,8 +176,12 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
     integer(p,"refraction",refractionActive() && refractsGlass(m));
     scalar(p,"diffuseWrap",m.diffuseWrap);
     integer(p,"filterDistantEmission",m.filterDistantEmission);
-    if (compactScene) scalar(p,"compactClearcoat",m.probeReflectionsOnly?m.clearcoat:0.f);
+    if (compactScene) scalar(p,"compactClearcoat",m.clearcoat);
     if (p==minimalProgram || p==minimalOpaqueProgram) {
+        scalar(p,"wetness",m.wetness);
+        scalar(p,"clearcoatRoughness",m.clearcoatRoughness);
+        scalar(p,"indirectSpecular",m.indirectSpecular);
+        integer(p,"surfaceWaterFilm",m.surfaceWaterFilm);
         scalar(p,"normalScale",m.normalScale);
         scalar(p,"windStrength",m.windStrength);
         scalar(p,"alphaCutoff",m.alphaCutoff);
@@ -213,7 +217,7 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
     scalar(p,"detailCellsPerMetre",lowest?0.f:m.detail.cellsPerMetre);
     vector(p,"detailStrength",{m.detail.color,m.detail.relief,m.detail.roughness});
     scalar(p,"wetnessVariation",m.wetnessVariation);
-    integer(p,"surfaceWaterFilm",m.surfaceWaterFilm);
+    integer(p,"surfaceWaterFilm",m.surfaceWaterFilm?(settings().reflections==Quality::Ultra?2:1):0);
     scalar(p,"indirectSpecular",m.indirectSpecular);
     integer(p,"probeReflectionsOnly",m.probeReflectionsOnly);
     scalar(p,"interiorDepth",settings().textureQuality==TextureQuality::Lowest?0.f:m.interiorDepthMetres);

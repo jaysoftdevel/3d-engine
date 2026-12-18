@@ -1,33 +1,44 @@
 #pragma once
+#include "../mesh_archive.hpp"
+#include "../mip_backing.hpp"
 
 #include "overlay.hpp"
+#include "stream_demand.hpp"
 #include "../mip_reveal.hpp"
 
 #include <array>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 namespace rf::gfx::dx11 {
 struct Mesh {
     ComPtr<ID3D11Buffer> vertices,indices;
     std::vector<Vertex> source;
     std::vector<unsigned> sourceIndices;
+    detail::MeshArchive::Ref backing{};
     V3 center{},half{};
     unsigned count{};
     std::size_t bytes{};
     std::size_t dynamicCapacity{};
-    float distance=std::numeric_limits<float>::max();
+    StreamDemand demand;
     unsigned lastUse{};
 };
 struct Texture {
     ComPtr<ID3D11Texture2D> data;
     ComPtr<ID3D11ShaderResourceView> view,uiView;
     PreparedMipChain mips;
+    std::vector<detail::MipBacking> backing;
+    std::span<const unsigned char> source(std::size_t level) const noexcept {
+        if (level<backing.size()) return backing[level].view(mips[level]);
+        return mips[level];
+    }
     DXGI_FORMAT format=outputFormat;
     int width{},height{},resident{},coarse{},wanted{};
     std::size_t bytes{};
     bool normalXY{},atlas{},visible{};
-    float distance=std::numeric_limits<float>::max();
+    StreamDemand demand;
     unsigned lastUse{};
     detail::MipReveal reveal;
 };
@@ -64,6 +75,8 @@ struct Renderer::Impl {
     std::unordered_map<unsigned,dx11::Mesh> meshes;
     std::unordered_map<unsigned,dx11::Texture> textures;
     std::vector<unsigned> meshRequests,textureRequests;
+    std::unordered_set<unsigned> residentMeshes;
+    std::vector<std::pair<float,unsigned>> meshRequestPriorities;
     std::array<MeshId,3> primitives{};
     MeshId terrainMesh{},extras{},particlesMesh{},glowsMesh{},decalsMesh{};
     int terrainX{},terrainZ{};
@@ -72,12 +85,14 @@ struct Renderer::Impl {
     unsigned nextMesh=1,nextTexture=1,nextEnvironment=1,streamFrame=1;
     unsigned presentedVertices{},presentedImages{};
     std::uint64_t frameId{};
+    detail::MeshArchive meshArchive;
+    detail::MipCache mipCache;
     std::size_t stagedMeshBytes{},stagedTextureBytes{};
     bool uiOnly{},rendered{};
     Color background{};
 
     void stream(bool preload);
-    void upload(dx11::Mesh&);
+    void upload(unsigned id,dx11::Mesh&);
     void upload(dx11::Texture&,int firstMip);
     TextureId addTexture(dx11::ComPtr<ID3D11Texture2D>,int,int,DXGI_FORMAT);
     void drawScene(std::span<const Draw>,const Camera&,const Environment&,ID3D11RenderTargetView* target,

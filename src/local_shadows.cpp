@@ -39,7 +39,7 @@ void Renderer::Impl::updateLocalShadows(){
    if(!m.castShadow||!m.castLocalShadow||m.alphaMode==AlphaMode::Blend||m.alphaMode==AlphaMode::Additive||
       (draw.source->shadowLightId && draw.source->shadowLightId!=light.shadowId) ||
       draw.distanceSquared>settings().viewDistance*settings().viewDistance || outsideFrustum(draw.bounds,planes))continue;
-   add(draw.source->mesh.value);add(draw.mesh->vao);add(draw.mesh->revision);add(lodLevel(*draw.mesh,draw.instance));add(unsigned(m.alphaMode));
+   add(draw.source->mesh.value);add(draw.mesh->vbo);add(draw.mesh->revision);add(lodLevel(*draw.mesh,draw.instance));add(unsigned(m.alphaMode));
    if(m.alphaMode==AlphaMode::Mask){
     add(m.albedoTexture.value);add(std::bit_cast<unsigned>(m.alphaCutoff));add(std::bit_cast<unsigned>(m.albedo.a));
     if(const auto map=textures.find(m.albedoTexture.value);map!=textures.end()){
@@ -62,7 +62,7 @@ void Renderer::Impl::updateLocalShadows(){
    add(terrainSpec.seed);add(terrainSpec.revision);
    for(const auto& [key,tile]:tiles){
     if(!nearLight(tile.mesh.center,tile.mesh.radius))continue;
-    add(unsigned(key.first));add(unsigned(key.second));add(tile.mesh.vao);
+    add(unsigned(key.first));add(unsigned(key.second));add(tile.mesh.vbo);
    }
   }
   for(const auto& s:scatterCommands){

@@ -58,7 +58,7 @@ void Renderer::Impl::drawScatter(bool shadow,bool depthOnly){
   }
   bool equal=depthPrepassed&&!shadow&&!depthOnly&&s.material.alphaMode==AlphaMode::Opaque;
   gl.DepthFunc(equal?0x0202:0x0201);gl.DepthMask(!equal);
-  auto&m=meshes.at(s.mesh.value);gl.BindVertexArray(m.vao);
+  auto&m=meshes.at(s.mesh.value);bindMesh(m);
   for(unsigned a=4;a<=15;a++)gl.DisableVertexAttribArray(a);
   if(m.ibo)gl.DrawElementsInstanced(GL_TRIANGLES,m.count,0x1405,nullptr,s.count);else gl.DrawArraysInstanced(GL_TRIANGLES,0,m.count,s.count);
   for(unsigned a=4;a<=15;a++)gl.EnableVertexAttribArray(a);

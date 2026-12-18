@@ -197,6 +197,33 @@ void postProcessingGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
         coloredHalo+=highBloom.rgba[channel]>highSharp.rgba[channel]+3 &&
             highBloom.rgba[channel]>highBloom.rgba[channel+1]+3;
     check(coloredHalo>10,"Exposed saturated highlights feed a colored bloom halo");
+    const auto ultraBloom=bloomFrame(Quality::Ultra,4.f);
+    check(renderer.statistics().bloomPasses==2u && ultraBloom.rgba!=highBloom.rgba,
+          "Ultra uses the extended scatter footprint without adding a full-screen pass");
+    check(bloomFrame(Quality::Ultra,0.f).rgba==bloomFrame(Quality::Off,0.f).rgba,
+          "Ultra leaves sub-threshold scene colors unchanged");
+    chart.illuminationQuality=Quality::Ultra;
+    chart.autoExposure=true;
+    chart.exposureCompensation=0.f;
+    chart.bloom=Quality::Off;
+    chart.localExposure=0.f;
+    chart.minExposureEV=-3.f;
+    chart.maxExposureEV=3.f;
+    renderer.setSettings(chart);
+    const auto keyResponse=[&](float key) {
+        env.exposureKey=key;
+        renderer.resetHistory(false);
+        return centerChip({.19f,.19f,.19f,1.f})[0];
+    };
+    const auto darkKey=keyResponse(.095f);
+    const auto brightKey=keyResponse(.22f);
+    check(brightKey>darkKey+9,"Ultra exposure follows the scene key after camera cuts");
+    env.exposureKey=.17f;
+    Capabilities compatibility{};
+    compatibility.nativeDirect3D11=true;
+    const auto resolved=resolveSettings(GraphicsSettings::max(),compatibility).effective;
+    check(resolved.bloom==Quality::Ultra && resolved.reflections==Quality::Off,
+          "D3D11 exposes its single-pass Ultra glare and retains reflection limits");
     settings.toneMapper=ToneMapper::ACES;
     auto speedSettings=GraphicsSettings::minimal();
     speedSettings.antiAliasing=AntiAliasing::Off;

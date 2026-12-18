@@ -128,6 +128,11 @@ struct Capabilities {
     bool enhancedBarriers = false, variableRateShading = false;
     unsigned shaderModel{};
     std::uint64_t dedicatedVideoMemoryBytes{};
+    // Device support is distinct from features used by the current frame.
+    unsigned rayTracingTier{}, maximumFrameLatency{};
+    bool waveOps{}, nativeFloat16{}, nvidiaAdapter{}, shaderExecutionReordering{};
+    bool lowLatencyPresentation{}, unifiedMemory{};
+    std::uint64_t localVideoMemoryBudgetBytes{};
 };
 struct SettingsReport {
     GraphicsSettings requested, effective;

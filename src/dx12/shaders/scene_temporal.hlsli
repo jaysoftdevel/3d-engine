@@ -121,6 +121,25 @@ float4 temporalPs(ScreenVertex input) : SV_Target {
     int2 size = int2(sourceSize.xy);
     int2 pixel = clamp(int2(floor(uv * sourceSize.xy)), 0, size - 1);
     float4 motion = motionImage.Load(int3(pixel, 0));
+    bool detailed = temporalResources.w == 2u;
+    float separation = 0.0;
+    [branch] if (detailed && motion.w > 0.0) {
+        // At a moving silhouette even nearly coplanar surfaces can have
+        // different velocities. Compare only the contributing samples.
+        float2 footprint = uv * sourceSize.xy - 0.5;
+        int2 origin = int2(floor(footprint));
+        float2 phase = frac(footprint);
+        [unroll] for (int j = 0; j < 2; ++j) {
+            [unroll] for (int i = 0; i < 2; ++i) {
+                float4 neighbor = motionImage.Load(int3(clamp(origin + int2(i, j), 0, size - 1), 0));
+                float w = (i ? phase.x : 1.0 - phase.x) * (j ? phase.y : 1.0 - phase.y);
+                float2 neighborVelocity = neighbor.w > 0.0 && neighbor.z > 0.0 ? neighbor.xy : float2(0, 0);
+                float2 delta = (neighborVelocity - motion.xy) * sourceSize.xy;
+                float conflict = smoothstep(0.36, 9.0, dot(delta, delta));
+                separation = max(separation, conflict * smoothstep(0.005, 0.2, w));
+            }
+        }
+    }
     motion.xy += input.uv;
     // The sky stores zero depth. Project a direction to retain only rotational motion.
     if (motion.w <= 0.0) {
@@ -149,7 +168,9 @@ float4 temporalPs(ScreenVertex input) : SV_Target {
             float agreement = motion.w <= 0.0 ? float(tap.a == 0.0) :
                 float(tap.a > 0.0) * (1.0 - smoothstep(depthLimit, depthLimit * 2.0, abs(tap.a - motion.z)));
             float w = agreement * (x ? f.x : 1.0 - f.x) * (y ? f.y : 1.0 - f.y);
-            saved += tap.rgb * w;
+            // Bound each sample before filtering to limit the spatial
+            // influence of a barely covered HDR lamp or illuminated sign.
+            saved += (detailed ? temporalColor(tap.rgb) : tap.rgb) * w;
             confidence += w;
         }
     }
@@ -171,16 +192,20 @@ float4 temporalPs(ScreenVertex input) : SV_Target {
         count = 9.0;
     }
     float3 mean = sum / count;
-    float3 extent = 1.65 * sqrt(max(0.0, squared / count - mean * mean)) + 0.004;
+    float3 extent = lerp(1.65, 0.96, separation) * sqrt(max(0.0, squared / count - mean * mean)) + 0.004;
     low = min(center, max(low, mean - extent));
     high = max(center, min(high, mean + extent));
-    float3 oldColor = temporalColor(saved / confidence);
+    float3 oldColor = detailed ? saved / confidence : temporalColor(saved / confidence);
     float3 history = clipTemporalHistory(oldColor, center, low, high);
     float velocity = length((input.uv - motion.xy) * displaySize.xy);
     float correction = abs(oldColor.x - history.x) / max(0.045, max(center.x, history.x));
     float agreement = 1.0 - smoothstep(0.14, 0.62, correction);
     float movingEdge = smoothstep(0.72, 5.0, velocity) * smoothstep(0.09, 0.31, high.x - low.x);
     agreement *= 1.0 - 0.50 * movingEdge * smoothstep(0.08, 0.38, abs(oldColor.x - center.x));
+    if (detailed) {
+        float tintChange = length(oldColor.yz - history.yz);
+        agreement *= (1.0 - 0.84 * separation) * (1.0 - smoothstep(0.035, 0.22, tintChange));
+    }
     float weight = temporalOptions.z * sqrt(confidence) * agreement / (1.0 + 0.047 * velocity);
     result.rgb = temporalRadiance(lerp(center, history, weight));
     return result;

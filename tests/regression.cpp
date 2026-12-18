@@ -461,6 +461,7 @@ int main(int argc, char **argv) {
             illuminationGraphicsTests(renderer,test);
             refractionGraphicsTests(renderer,test);
             visibilityGraphicsTests(renderer,test);
+            meshBindingTests(renderer,test);
             worldIlluminationGraphicsTests(renderer,test);
             pagedShadowGraphicsTests(renderer,test);
             std::vector<unsigned char> pixels(2048 * 1024 * 4, 180);
@@ -754,6 +755,7 @@ int main(int argc, char **argv) {
             opticsGraphicsTests(test, renderer);
             minimalGraphicsTests(test,renderer);
             compactSurfaceDepthTests(test,renderer);
+            compactLightingTests(test,renderer);
             renderer.destroyMesh(motionBox);
             renderer.destroyTexture(texture);
             test(renderer.textureDimensions(texture) == std::pair{0, 0},

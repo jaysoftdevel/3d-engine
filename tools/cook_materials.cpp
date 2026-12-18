@@ -17,7 +17,8 @@ int main(int argc,char** argv) {
             auto path=output/entry.path().filename();
             path.replace_extension(".mip");
             const auto stem=entry.path().stem().u8string();
-            const bool facade=stem.starts_with(u8"facade-hd-") || stem.starts_with(u8"facade-urban-");
+            const bool facade=stem.starts_with(u8"facade-hd-") || stem.starts_with(u8"facade-urban-") ||
+                stem.starts_with(u8"facade-core-");
             const bool compact=mode=="--compact" || (mode=="--compact-facades" && facade);
             const auto storage=compact?jsd::MaterialAlbedoStorage::PreferBlocks:jsd::MaterialAlbedoStorage::Pixels;
             if (jsd::compileMaterialMipmaps(entry.path(),path,storage)) ++count;

@@ -329,6 +329,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         settings.shadows==Quality::Low?64.f:112.f);
     const unsigned shadowEdge=preview || env.sunIntensity<=.005f || sun.y<.015f || settings.shadows==Quality::Off?
         0u:settings.shadows==Quality::Low?1024u:1536u;
+    if (!preview && settings.shadows==Quality::Off && pass.shadow.texture) pass.shadow={};
     const auto lightMatrix=shadowEdge?sunMatrix(sun,cam.position+cam.direction*shadowRange*.24f,shadowRange,shadowEdge):
         Mat4::identity();
     Frame constants{};
@@ -468,7 +469,9 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             {float(markCount),sprite,item.draw->tireContact.radius,item.draw->tireContact.compression},
             {m.windStrength,m.windWeightFromAlpha?1.f:0.f,float(m.waterMotion),m.waveStrength},
             {m.clearcoat,m.clearcoatRoughness,m.wetnessVariation,m.grazingOpacity},
-            {m.surfaceWaterFilm?1.f:0.f,0.f,0.f,0.f}};
+            // The compatibility path can shade detailed water even without SSR.
+            {m.surfaceWaterFilm?(report.requested.reflections==Quality::Ultra?2.f:1.f):0.f,
+                m.alphaMode==AlphaMode::Opaque && m.ormTexture.value?m.glassReflectance:0.f,0.f,0.f}};
         ctx.UpdateSubresource(pass.object.Get(),0,nullptr,&instance,0,0);
         if (boundMesh!=item.mesh) {
             constexpr UINT stride=sizeof(Vertex),offset=0;

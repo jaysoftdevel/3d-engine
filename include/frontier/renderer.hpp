@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.129";
+inline constexpr const char *Version = "0.5.135";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -94,6 +94,8 @@ struct Material {
     // Thin dielectric panes use separate reflected and transmitted energy. Zero disables it.
     float glassIOR = 0;
     // Additional normal-incidence reflectance of a coated pane. Zero retains the dielectric value.
+    // With opaque surfaces, a coated window atlas uses ORM alpha as the pane mask.
+    // Leave wetnessVariation at zero on these atlases. Frames retain the standard BRDF.
     float glassReflectance = 0;
     // Slab thickness in metres for GraphicsSettings::screenSpaceRefraction. Zero keeps ordinary blending.
     float glassThickness = .04f;
@@ -525,6 +527,9 @@ struct Statistics {
     unsigned visibilityDraws = 0, visibilityBatches = 0;
     // Meshlet batches, instance-meshlet pairs tested, and (with gpuProfiling) pairs the GPU culled.
     unsigned meshletBatches = 0, meshletsTested = 0, meshletsCulled = 0;
+    unsigned dxrInstances{};
+    std::uint64_t dxrBytes{};
+    bool dxrReflections{}, dxrShadows{}, dlssActive{};
 };
 
 struct SceneObserver {

@@ -8,7 +8,7 @@
 namespace rf::gfx {
 using namespace vl;
 void Renderer::Impl::initializeAdvanced() {
-    const bool temporal=settings().antiAliasing==AntiAliasing::TAA;
+    const bool temporalEnabled=settings().antiAliasing==AntiAliasing::TAA;
     const bool fog=settings().volumetricFog!=Quality::Off;
     const bool bloom=settings().bloom!=Quality::Off;
     const bool meter=settings().autoExposure || settings().localExposure>0.f;
@@ -45,7 +45,7 @@ void main(){
     schedule(distanceHazeProgram,!minimalFrame(),shader::fullscreen,lighting::distanceHaze);
     schedule(motionProgram,settings().motionBlur!=Quality::Off,shader::fullscreen, advanced::motionBlur);
     schedule(speedEffectsProgram,warmup==ShaderWarmup::Driving,shader::fullscreen,advanced::speedEffects);
-    schedule(taaProgram,temporal,shader::fullscreen, advanced::taa);
+    schedule(taaProgram,temporalEnabled,shader::fullscreen, advanced::taa);
     schedule(upscaleProgram,driving || (settings().antiAliasing!=AntiAliasing::FXAA &&
         settings().antiAliasing!=AntiAliasing::SMAA),shader::fullscreen,advanced::upscale);
     schedule(bloomProgram,bloom,shader::fullscreen, advanced::bloom);
@@ -54,7 +54,7 @@ void main(){
     schedule(exposureAdaptProgram,meter,shader::fullscreen, advanced::exposure);
     schedule(iblProgram,true,shader::fullscreen, advanced::environment);
     schedule(brdfProgram,true,shader::fullscreen, advanced::brdf);
-    schedule(reactiveProgram,temporal || settings().motionBlur!=Quality::Off,shader::meshVertex, std::string(R"GLSL(#version 460 core
+    schedule(reactiveProgram,temporalEnabled || settings().motionBlur!=Quality::Off,shader::meshVertex, std::string(R"GLSL(#version 460 core
 in vec2 texcoord;in vec4 tint;in vec3 N,P;
 uniform sampler2D albedoMap;uniform int textured,alphaMode;uniform float textureScale;uniform vec3 eye;
 layout(location=2)out vec4 reactive;
@@ -68,7 +68,9 @@ void main(){
  }else opacity=glassAlpha(opacity,alphaMode,normal,toward);
  float alpha=opacity*(textured!=0?texture(albedoMap,texcoord*textureScale).a:1.);
  if(alpha<.001)discard;
- reactive=vec4(0,0,0,clamp(alpha*(alphaMode==3?1.8:1.18),0.,1.));
+ // Opaque pixels keep six material bits and one planar bit in this byte.
+ // A transparent overlay must set the high bit even for thin glazing.
+ reactive=vec4(0,0,0,.5+.5*clamp(alpha*(alphaMode==3?1.8:1.18),0.,1.));
 })GLSL");
     gl.GenQueries(3, gpuQueries.data());
     gl.GenFramebuffers(1, &iblFbo);
@@ -360,6 +362,10 @@ void Renderer::Impl::measureExposure(unsigned source) {
     if (!adaptive && settings().localExposure<=0.f) return;
 
     gl.UseProgram(exposureProgram);
+    // Ultra meters the driving corridor, leaving extra headroom for
+    // isolated headlights. Lower tiers retain their original metering.
+    const bool refined=settings().illuminationQuality==Quality::Ultra;
+    integer(exposureProgram,"roadMeter",refined);
     sampler(exposureProgram,"source",source,0);
     sampler(exposureProgram,"depthMap",sceneDepth,1);
     gl.Uniform2f(uniform(exposureProgram,"sceneJitter"),jitter[0],jitter[1]);
@@ -376,6 +382,8 @@ void Renderer::Impl::measureExposure(unsigned source) {
     sampler(exposureAdaptProgram,"previous",exposure[exposureIndex].texture,1);
     integer(exposureAdaptProgram,"valid",historyValid && exposureValid);
     scalar(exposureAdaptProgram,"level",7.f);
+    scalar(exposureAdaptProgram,"exposureKey",refined?std::clamp(environment.exposureKey,.06f,.35f):.18f);
+    integer(exposureAdaptProgram,"roadMeter",refined);
     scalar(exposureAdaptProgram,"dt",std::clamp(environment.deltaSeconds,0.f,.25f));
     scalar(exposureAdaptProgram,"speed",settings().exposureAdaptation);
     scalar(exposureAdaptProgram,"minEV",settings().minExposureEV);
@@ -440,6 +448,7 @@ unsigned Renderer::Impl::temporalResolve(unsigned source) {
     gl.Uniform4f(uniform(taaProgram,"jitter"),jitter[0],jitter[1],previousJitter[0],previousJitter[1]);
     scalar(taaProgram, "weight", settings().temporalWeight);
     integer(taaProgram, "valid", historyValid);
+    integer(taaProgram, "detailed", settings().textureQuality==TextureQuality::Ultra);
     stats.temporalUpscaling=settings().upscaler==Upscaler::Temporal && (width<outputWidth || height<outputHeight);
     integer(taaProgram,"upscale",stats.temporalUpscaling);
     const auto [postWidth,postHeight]=postDimensions();
@@ -520,7 +529,8 @@ void Renderer::updateMesh(MeshId id, std::span<const Vertex> v) {
             throw std::invalid_argument("zero-length mesh normal");
     auto &mesh = it->second;
     mesh.revision++;
-    for(auto &lod:mesh.lods)impl->destroy(lod);mesh.lods.clear();
+    for (auto &lod : mesh.lods) impl->destroy(lod);
+    mesh.lods.clear();
     auto &gl = impl->gl;
     // Switch the static mesh to mutable storage on its first edit. Later
     // uploads keep the same VAO and VBO and can orphan the previous contents.
@@ -530,11 +540,7 @@ void Renderer::updateMesh(MeshId id, std::span<const Vertex> v) {
     gl.NamedBufferData(buffer,GLsizeiptr(v.size_bytes()),v.data(),GL_STREAM_DRAW);
     if (!mesh.mutableVertices) {
         impl->destroyMeshlets(mesh);
-        impl->describeVertexArray(mesh.vao,buffer,0);
-        if (mesh.ibo)
-            gl.DeleteBuffers(1,&mesh.ibo);
-        gl.DeleteBuffers(1,&mesh.vbo);
-        mesh.ibo=0;
+        impl->releaseMeshBuffers(mesh);
         mesh.vbo=buffer;
         mesh.mutableVertices=true;
     }

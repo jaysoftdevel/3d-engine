@@ -1,4 +1,6 @@
 #pragma once
+#include "../mesh_archive.hpp"
+#include "../mip_backing.hpp"
 
 #include "renderer_internal.hpp"
 #include "texture_copy_queue.hpp"
@@ -6,6 +8,7 @@
 #include "../texture_stream_order.hpp"
 #include "../texture_cpu_cache.hpp"
 
+#include <stdexcept>
 #include <unordered_set>
 
 namespace rf::gfx::dx12 {
@@ -13,6 +16,8 @@ namespace rf::gfx::dx12 {
 struct Mip {
     unsigned width,height;
     std::vector<unsigned char> data;
+    detail::MipBacking backing{};
+    std::span<const unsigned char> view() const noexcept { return backing.view(data); }
 };
 struct TextureMipSource {
     std::shared_ptr<const std::vector<Mip>> pixels;
@@ -23,11 +28,16 @@ struct TextureMipSource {
     bool staged;
     detail::MipReveal mipReveal{};
     detail::TextureDemand demand;
+    std::array<std::size_t,D3D12_REQ_MIP_LEVELS+1> tail{};
 
     TextureMipSource(std::vector<Mip> mips,DXGI_FORMAT storage,DXGI_FORMAT view,DXGI_FORMAT raw,
                      int edge,int top,bool streamed)
         : pixels(std::make_shared<const std::vector<Mip>>(std::move(mips))),levels(*pixels),
-          storageFormat(storage),viewFormat(view),rawFormat(raw),coarseEdge(edge),residentTop(top),staged(streamed) {}
+          storageFormat(storage),viewFormat(view),rawFormat(raw),coarseEdge(edge),residentTop(top),staged(streamed) {
+        // Immutable through promotion, eviction and quality changes.
+        if (levels.size()>D3D12_REQ_MIP_LEVELS) throw std::invalid_argument("Excessive D3D12 mip count");
+        for (auto i=levels.size();i>0;--i) tail[i-1]=tail[i]+levels[i-1].view().size();
+    }
 };
 struct MeshBounds {
     V3 center;
@@ -37,11 +47,12 @@ struct MeshBounds {
 struct MeshSource {
     std::vector<Vertex> vertices;
     std::vector<unsigned> indices;
+    detail::MeshArchive::Ref backing{};
     std::uint64_t requestedFrame{};
     float distance{};
-    std::optional<MeshBounds> bounds{};
+    MeshBounds bounds{};
     std::size_t bytes() const noexcept {
-        return vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned);
+        return backing.bytes()+vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned);
     }
 };
 struct CopyRows {
@@ -56,8 +67,11 @@ struct TextureBuild {
     ComPtr<ID3D12Resource> resource;
     CopyRows copy{};
     std::uint64_t requestedFrame{};
+    std::size_t textureBytes{};
 };
 struct ResourceState {
+    detail::MeshArchive meshArchive;
+    detail::MipCache mipCache;
     std::unordered_map<unsigned,MeshSource> meshes;
     std::unordered_set<unsigned> residentMeshes;
     std::unordered_map<unsigned,TextureMipSource> textures;
@@ -73,6 +87,11 @@ struct ResourceState {
     std::uint64_t memorySampleId{};
     std::array<std::optional<TextureBuild>,2> pendingTextures;
     std::uint64_t frame=1;
+
+    void forgetMesh(unsigned id) {
+        if (residentMeshes.erase(id)) residentMeshBytes-=meshes.at(id).bytes();
+        meshes.erase(id);
+    }
 };
 
 inline constexpr std::size_t stagedMeshMaximum=3u*1024u*1024u;
@@ -83,9 +102,9 @@ inline ResourceState& assets(auto& renderer) {
     return *renderer.resourceState;
 }
 
-Mesh uploadMesh(Device& gpu,std::span<const Vertex> vertices,std::span<const unsigned> indices={},std::size_t capacity=0);
-Mesh uploadMesh(Device& gpu,MeshSource& source);
-void retireMesh(Device& gpu,Mesh& mesh);
+Mesh uploadMesh(Device& gpu,MeshPages& pages,std::span<const Vertex> vertices,std::span<const unsigned> indices={},std::size_t capacity=0);
+Mesh uploadMesh(Device& gpu,MeshPages& pages,MeshSource& source,detail::MeshArchive& archive);
+void retireMesh(Device& gpu,MeshPages& pages,Mesh& mesh);
 int mipForEdge(const TextureMipSource& source,int edge);
 std::size_t tailBytes(const TextureMipSource& source,int from);
 ComPtr<ID3D12Resource> newTexture(Device& gpu,const TextureMipSource& source,int top,

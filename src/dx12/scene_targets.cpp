@@ -154,15 +154,27 @@ void FroxelTarget::release(Device& gpu) {
     srv=uav={};
 }
 
-void ColorTarget::ensure(Device& gpu,unsigned w,unsigned h,DXGI_FORMAT format) {
-    if (width==w && height==h) return;
+void ColorTarget::ensure(Device& gpu,unsigned w,unsigned h,DXGI_FORMAT format,bool writable) {
+    if (width==w && height==h && bool(uav)==writable) return;
     if (!rtv) rtv=viewHeap(gpu,D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    auto next=target(gpu,w,h,format,format,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,{0,0,0,0});
+    auto flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (writable) flags|=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    auto next=target(gpu,w,h,format,format,flags,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,{0,0,0,0});
     const auto newSrv=gpu.allocateSrv();
-    if (color) gpu.retire(std::move(color),srv);
+    Descriptor newUav{};
+    if (writable) {
+        try {
+            newUav=gpu.allocateSrv();
+        } catch (...) {
+            gpu.retire({},newSrv);
+            throw;
+        }
+        gpu.device()->CreateUnorderedAccessView(next.Get(),nullptr,nullptr,newUav.cpu);
+    }
+    release(gpu);
     color=std::move(next);
     srv=newSrv;
+    uav=newUav;
     width=w;
     height=h;
     gpu.device()->CreateRenderTargetView(color.Get(),nullptr,view());
@@ -170,6 +182,8 @@ void ColorTarget::ensure(Device& gpu,unsigned w,unsigned h,DXGI_FORMAT format) {
 }
 
 void ColorTarget::release(Device& gpu) {
+    if (uav) gpu.retire({},uav);
+    uav={};
     if (color) gpu.retire(std::move(color),srv);
     width=height=0;
     srv={};

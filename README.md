@@ -1,4 +1,4 @@
-# JSD Game Engine 0.5.129
+# JSD Game Engine 0.5.135
 
 The OpenGL frame coordinator lives in `src/pipeline.cpp`. Its render targets,
 draw preparation, scene passes, resolve and readback are in `src/gl`. The
@@ -7,7 +7,9 @@ targets, scene passes, pipeline setup, lighting and resource streaming. Its
 HLSL entry point includes the shader stages from `src/dx12/shaders`.
 
 Windows uses native Direct3D 12 for desktop windows and offscreen rendering.
-The renderer selects a hardware DXGI adapter in high-performance order. Its
+The renderer prefers a discrete NVIDIA DXR adapter, then other discrete
+DXR adapters, other discrete hardware and integrated devices. Set
+`JSD_D3D12_ADAPTER_LUID` to an eligible adapter ID to override this choice. Its
 minimum is feature level 12_0, Shader Model 6.6 and Resource Binding Tier 3.
 It uses DXC-compiled HLSL, directly indexed resource descriptors, default-heap
 geometry and textures, and a flip-discard swap chain. Enhanced barriers and
@@ -20,7 +22,16 @@ automotive clear coat, image-based lighting and local lights with directional
 shadow maps. The display resolve applies HDR bloom, tone mapping and FXAA.
 It composites the HUD after the scene resolve, so scene capture can exclude it.
 Native Direct3D 12 supports temporal anti-aliasing, velocity-based motion blur
-and screen-space reflections. The Direct3D 11 compatibility renderer uses
+and screen-space reflections. On DXR 1.1 adapters, supply the city's oriented
+`ReflectionBox` array to `setReflectionGeometry` and set `useReflectionGeometry`
+in the environment. World-ray shadows and reflections can be enabled separately.
+Static instances share one bottom-level acceleration structure. Thin signs
+contribute reflections without casting solid shadows. A wave32 kernel reduces
+reversed depth at both 4×4 and 16×16 in one dispatch on eligible devices.
+The optional NGX backend consumes HDR scene color, reversed depth and unjittered
+motion before exposure and tone mapping. Set `JSD_DLSS_ROOT` and
+`JSD_DLSS_PROJECT_ID` in the CMake cache for an x64 Windows SDK build.
+The Direct3D 11 compatibility renderer uses
 FXAA and HDR bloom. Graphics settings report the passes available on the
 active renderer.
 
@@ -227,4 +238,4 @@ Rover wheel direction, circumference-based rotation and ground contact are corre
 
 The [SI physics layer](docs/PHYSICS.md) now provides density-based mass/inertia, gravity, force/torque, stable damping/drag, fixed-step scheduling and swept cinematic motion. [Physical camera and photometry](docs/OPTICS.md) add metre-based lenses, shutter/ISO exposure and lumen/lux lighting without changing legacy defaults.
 
-Minimal now uses a 320 m horizon and a 64 px Lowest world-texture tier, with compact forward rendering and coarse distant terrain. [Settings, diagnostics and trade-offs](docs/MINIMAL_RENDERING.md).
+Minimal now uses a 320 m horizon and a 256 px Lowest world-texture tier, with compact forward rendering and coarse distant terrain. [Settings, diagnostics and trade-offs](docs/MINIMAL_RENDERING.md).

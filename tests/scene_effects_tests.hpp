@@ -4,8 +4,60 @@
 #include <cmath>
 #include <utility>
 
+// Use deterministic lighting and reset histories between captures. Exercise
+// the full material path without relying on an SSR hit or a sky panorama.
+template<class Check>
+void pavementFilmGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
+    using namespace rf;
+    using namespace rf::gfx;
+    const auto original=renderer.settings().requested;
+    auto mode=GraphicsSettings::legacy();
+    mode.textureQuality=TextureQuality::Ultra;
+    mode.reflections=Quality::Ultra;
+    mode.shadows=mode.ambientOcclusion=mode.motionBlur=mode.bloom=mode.depthOfField=Quality::Off;
+    mode.globalIllumination=GlobalIllumination::Off;
+    mode.antiAliasing=AntiAliasing::Off;
+    mode.autoExposure=mode.stochasticLighting=false;
+    renderer.setSettings(mode);
+    const auto show=[&](float wet,float rain,float seconds) {
+        Environment night;
+        night.skyColor=night.groundColor={0,0,0,1};
+        night.sunIntensity=night.ambientIntensity=night.fogDensity=0.f;
+        night.rainIntensity=rain;
+        night.atmosphere.time=seconds;
+        renderer.resetHistory();
+        renderer.begin({{0,1.3f,-3},{0,-.17f,1},60.f,.08f},night);
+        Material pavement;
+        pavement.albedo={.17f,.17f,.17f,1};
+        pavement.roughness=.81f;
+        pavement.wetness=wet;
+        pavement.surfaceWaterFilm=true;
+        pavement.clearcoat=.32f*wet;
+        pavement.clearcoatRoughness=.23f;
+        renderer.primitive(Primitive::Box,{{0,-.15f,6},{25,.3f,24}},pavement);
+        renderer.light(pointLightLumens({0,2.6f,6},820.f,16.f,{1.f,.56f,.29f,1}));
+        renderer.end();
+        renderer.check();
+        return renderer.captureRgba();
+    };
+    const auto bare=show(0.f,0.f,0.f),wet=show(.88f,0.f,0.f);
+    const auto calm=show(.88f,0.f,.17f),rain=show(.88f,.95f,0.f),falling=show(.88f,.95f,.17f);
+    unsigned bright=0,dark=0,stableChanges=0,rainChanges=0;
+    for (std::size_t i=0;i<wet.rgba.size();i+=4u) {
+        bright+=wet.rgba[i]>bare.rgba[i]+6 && wet.rgba[i]>wet.rgba[i+2]+4;
+        dark+=bare.rgba[i]>wet.rgba[i]+2;
+        stableChanges+=std::abs(int(wet.rgba[i])-int(calm.rgba[i]))>2;
+        rainChanges+=std::abs(int(rain.rgba[i])-int(falling.rgba[i]))>2;
+    }
+    check(bright>8 && dark>16,"Ultra wet pavement preserves lamp color and absorbs light outside the reflection");
+    check(stableChanges<=2 && rainChanges>stableChanges+6,
+        "Ultra water remains stable without rain and responds to moving rain impacts");
+    renderer.setSettings(original);
+}
+
 template<class Check>
 void sceneEffectsGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
+    pavementFilmGraphicsTests(renderer,check);
     using namespace rf;
     using namespace rf::gfx;
     const auto original=renderer.settings().requested;

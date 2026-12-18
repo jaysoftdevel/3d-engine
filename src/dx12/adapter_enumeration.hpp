@@ -3,6 +3,13 @@
 #include "device.hpp"
 
 namespace rf::gfx::dx12 {
+inline std::uint64_t adapterId(const LUID& luid) {
+    return (std::uint64_t(std::uint32_t(luid.HighPart))<<32u)|luid.LowPart;
+}
+
+ComPtr<ID3D12Device> probeAdapter(const ComPtr<IDXGIAdapter1>& adapter,const DXGI_ADAPTER_DESC1& desc,
+                                 GraphicsAdapter& info);
+
 class AdapterEnumeration {
 public:
     explicit AdapterEnumeration(IDXGIFactory4& factory):factory_(factory) {

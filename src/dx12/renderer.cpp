@@ -1,6 +1,7 @@
 #include "scene_state.hpp"
 #include "resource_state.hpp"
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <stdexcept>
 
@@ -42,8 +43,23 @@ Renderer::Impl::Impl(Platform& p,GraphicsSettings s,RendererStartup options):pla
     caps.enhancedBarriers=adapter.d3d12EnhancedBarriers;
     caps.variableRateShading=gpu.supportsVrs();
     caps.shaderModel=adapter.d3d12ShaderModel;
+    caps.nvidiaAdapter=!adapter.software && adapter.vendorId==0x10deu;
+    caps.rayTracingTier=adapter.d3d12RayTracingTier;
+    caps.hardwareRayTracing=adapter.d3d12HardwareRayTracing;
+    caps.meshShaders=adapter.d3d12MeshShaders;
+    caps.waveOps=adapter.d3d12WaveOps;
+    caps.nativeFloat16=adapter.d3d12NativeFloat16;
+    caps.shaderExecutionReordering=adapter.d3d12ShaderExecutionReordering;
+    caps.unifiedMemory=adapter.d3d12UnifiedMemory;
+    caps.localVideoMemoryBudgetBytes=adapter.localVideoMemoryBudgetBytes;
+    caps.maximumFrameLatency=adapter.d3d12MaximumFrameLatency;
+    caps.lowLatencyPresentation=caps.maximumFrameLatency!=0;
     report=resolveSettings(s,caps);
     sceneState=std::make_shared<dx12::SceneState>(gpu,report.effective,options,shader);
+    if (caps.nvidiaAdapter && caps.hardwareRayTracing) {
+        caps.vendorUpscaling=sceneState->dlss.initialize(gpu);
+        std::fprintf(stderr,"[JSD D3D12] %s\n",sceneState->dlss.status());
+    }
 }
 Renderer::Impl::~Impl() {
     try {

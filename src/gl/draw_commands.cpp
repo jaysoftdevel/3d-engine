@@ -89,7 +89,7 @@ void Renderer::Impl::drawInstances(const GpuMesh &m, std::span<const GpuInstance
     const GLenum mode = patches ? patchMode : GL_TRIANGLES;
     if (patches)
         gl.PatchParameteri(patchVertices, 4);
-    gl.BindVertexArray(m.vao);
+    bindMesh(m);
     gl.BindBuffer(GL_ARRAY_BUFFER, instanceBuffer);
     if (caps.instanceStreaming) {
         if (!preloaded) {
@@ -370,7 +370,7 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             return;
         }
         if (command >= 0) {
-            gl.BindVertexArray(first->mesh->vao);
+            bindMesh(*first->mesh);
             const auto offset=reinterpret_cast<const void *>(std::uintptr_t(command) * 5 * sizeof(unsigned));
             if (first->mesh->ibo) gl.DrawElementsIndirect(GL_TRIANGLES, 0x1405, offset);
             else gl.DrawArraysIndirect(GL_TRIANGLES, offset);

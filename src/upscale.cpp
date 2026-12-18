@@ -8,9 +8,11 @@ namespace rf::gfx {
 using namespace vl;
 
 void Renderer::Impl::initializeUpscale() {
-    schedule(spatialUpscaleProgram, settings().upscaler == Upscaler::Spatial, shader::fullscreen,
+    const bool spatial=settings().upscaler==Upscaler::Spatial;
+    schedule(compactUpscaleProgram, spatial && minimalFrame(), shader::fullscreen, shader::compactUpscale);
+    schedule(spatialUpscaleProgram, spatial && !minimalFrame(), shader::fullscreen,
              shader::spatialUpscale);
-    schedule(sharpenProgram, settings().upscaler == Upscaler::Spatial, shader::fullscreen,
+    schedule(sharpenProgram, spatial && !minimalFrame(), shader::fullscreen,
              shader::contrastSharpen);
     schedule(interpolateProgram, settings().frameInterpolation, shader::fullscreen, shader::interpolateFrame);
 }
@@ -23,7 +25,7 @@ std::pair<int,int> Renderer::Impl::postDimensions() const {
     return {width,height};
 }
 void Renderer::Impl::allocateUpscale() {
-    if (spatialUpscaling()) {
+    if (spatialUpscaling() && !compactScene) {
         if (settings().antiAliasing==AntiAliasing::FXAA || settings().antiAliasing==AntiAliasing::SMAA)
             upscaleSource = target(GL_RGBA8, GL_RGBA, width, height);
         upscaleTarget = target(GL_RGBA8, GL_RGBA, outputWidth, outputHeight);
@@ -41,6 +43,14 @@ void Renderer::Impl::releaseUpscale() {
     frameCount = 0;
 }
 void Renderer::Impl::spatialUpscale(unsigned source) {
+    if (compactScene) {
+        gl.UseProgram(compactUpscaleProgram);
+        sampler(compactUpscaleProgram,"source",source,0);
+        scalar(compactUpscaleProgram,"sharpness",std::clamp(settings().sharpening,0.f,.50f));
+        fullscreen(compactUpscaleProgram,outputFramebuffer(),outputWidth,outputHeight);
+        stats.spatialUpscaling=true;
+        return;
+    }
     gl.UseProgram(spatialUpscaleProgram);
     sampler(spatialUpscaleProgram, "source", source, 0);
     fullscreen(spatialUpscaleProgram, upscaleTarget.fbo, outputWidth, outputHeight);

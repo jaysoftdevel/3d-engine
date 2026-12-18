@@ -26,7 +26,10 @@ void Renderer::Impl::uploadLights() {
             lightRects.push_back(*bounds);
     }
 
-    const bool clustered=!compactScene && !probeCapture && lightRects.size()>3;
+    // Perspective W already supplies view depth in the compact forward pass.
+    // Keep probes and orthographic views on a single depth layer.
+    const bool clustered=!probeCapture && lightRects.size()>3 &&
+        (!compactScene || (projection.m[11]==-1.f && projection.m[15]==0.f));
     const auto grid=detail::buildLightGrid(lightRects,unsigned(width),unsigned(height),clustered?5u:4u,
         clustered?12u:1u,false,std::size_t(std::max(65536,maxLightListTexels)),lightRanges,lightIndices,&projection);
     lightGridShift=int(grid.shift);
