@@ -1,5 +1,6 @@
 #include <bit>
 #include "internal.hpp"
+#include "frontier/detail/sun_shadow_grid.hpp"
 
 #include <algorithm>
 
@@ -72,21 +73,34 @@ Mat4 Renderer::Impl::pagedCascadeMatrix(int c, float end, float casterReach, V3 
     // Half a page of slack keeps the camera inside the tile wherever the origin snaps.
     const float extent = std::ceil(reach * 8.f / 7.f / 4.f) * 4.f;
     const float pageWorld = extent / 4.f;
-    const Mat4 basis = lookAt(sun, V3{});
+    const detail::SunShadowGrid grid(sun);
     PagedCascade state;
     state.valid = true;
     state.sun = sun;
-    state.right = {basis.m[0], basis.m[4], basis.m[8]};
-    state.up = {basis.m[1], basis.m[5], basis.m[9]};
+    state.right = grid.right;
+    state.up = grid.up;
     state.extent = extent;
-    state.ix = int(std::lround(dot(camera.position, state.right) / pageWorld));
-    state.iy = int(std::lround(dot(camera.position, state.up) / pageWorld));
-    state.axis = std::round(dot(camera.position, sun) / zStep) * zStep;
+    const float texel = 2.f * extent / float(shadowSize / 2);
+    // Wider sectors for coarser cascades stagger their seams, keeping all
+    // other levels reusable when a single grid changes its pivot.
+    const double sector = 128 << c;
+    const float x = grid.phase(camera.position, state.right, texel, sector);
+    const float y = grid.phase(camera.position, state.up, texel, sector);
+    state.ix = int(std::lround((dot(camera.position, state.right) - x) / pageWorld));
+    state.iy = int(std::lround((dot(camera.position, state.up) - y) / pageWorld));
+    state.axis = std::round(dot(camera.position, grid.sun) / zStep) * zStep;
     pagedNext[c] = state;
     const float toEye = casterReach + zStep;
-    const V3 eye = state.right * (float(state.ix) * pageWorld) + state.up * (float(state.iy) * pageWorld) +
-                   sun * (state.axis + toEye);
-    return orthographic(-extent, extent, -extent, extent, .1f, toEye + extent + zStep) * lookAt(eye, eye - sun);
+    const auto projection = orthographic(-extent, extent, -extent, extent, .1f, toEye + extent + zStep);
+    const auto matrix = [&](const PagedCascade &page) {
+        return projection * grid.aligned(float(page.ix) * pageWorld + x, float(page.iy) * pageWorld + y, page.axis + toEye);
+    };
+    // Reproject the previous page indices with today's pivot. Cached texels
+    // can scroll only when their original projection is still exact.
+    auto &previous = pagedCascades[c];
+    if (previous.valid && matrix(previous).m != shadowMatrices[c].m)
+        previous.valid = false;
+    return matrix(state);
 }
 
 void Renderer::Impl::renderPagedShadows(int previousCascades) {
@@ -146,7 +160,8 @@ void Renderer::Impl::renderPagedShadows(int previousCascades) {
                         dirty[c][py * pages + px] = true;
         }
         const float pageWorld = now.extent / 4.f;
-        const float left = float(now.ix) * pageWorld - now.extent, bottom = float(now.iy) * pageWorld - now.extent;
+        const float left = (-shadowMatrices[c].m[12] - 1.f) * now.extent;
+        const float bottom = (-shadowMatrices[c].m[13] - 1.f) * now.extent;
         for (const auto &bounds : changed) {
             float low[2]{1e30f, 1e30f}, high[2]{-1e30f, -1e30f};
             for (int corner = 0; corner < 8; ++corner) {
@@ -190,9 +205,9 @@ void Renderer::Impl::renderPagedShadows(int previousCascades) {
         gl.Enable(0x0C11);
         gl.Scissor(x, y, w, h);
         gl.Clear(depthBit);
-        gl.Disable(0x0C11);
-        gl.Viewport(x, y, w, h);
-        // The same projection cropped to the redrawn pages: texels line up with the cached ones and culling stays tight.
+        gl.Viewport((c % 2) * tile, (c / 2) * tile, tile, tile);
+        // Crop the culling frustum only. Keep the viewport, vertex transform
+        // and raster precision identical to a full-cascade redraw.
         const float x0 = -1.f + 2.f * float(low[0]) / pages, x1 = -1.f + 2.f * float(high[0] + 1) / pages;
         const float y0 = -1.f + 2.f * float(low[1]) / pages, y1 = -1.f + 2.f * float(high[1] + 1) / pages;
         Mat4 crop = Mat4::identity();
@@ -200,8 +215,9 @@ void Renderer::Impl::renderPagedShadows(int previousCascades) {
         crop.m[5] = 2.f / (y1 - y0);
         crop.m[12] = -(x1 + x0) / (x1 - x0);
         crop.m[13] = -(y1 + y0) / (y1 - y0);
-        lightVP = crop * shadowMatrices[c];
-        drawCommands(shadowProgram, lightVP, true);
+        lightVP = shadowMatrices[c];
+        drawCommands(shadowProgram, crop * lightVP, true);
+        gl.Disable(0x0C11);
     }
     gl.Disable(0x8037);
     lightVP = shadowMatrices[cascadeCount - 1];

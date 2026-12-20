@@ -1,5 +1,6 @@
 #pragma once
 #include "mesh_archive.hpp"
+#include "particle_sample.hpp"
 #include "mip_backing.hpp"
 #include "frontier/jobs.hpp"
 #include "frontier/renderer.hpp"
@@ -220,7 +221,7 @@ struct Renderer::Impl {
     bool buffersDirty = true;
     Camera camera;
     Environment environment;
-    Mat4 view, projection, vp, invVp, invProjection, lightVP;
+    Mat4 view, projection, vp, invVp, invProjection, cameraInverseView, lightVP;
     std::array<Mat4,4> shadowMatrices{};
     std::array<float,4> shadowSplits{},shadowBlendStarts{};
     int cascadeCount = 0;
@@ -477,8 +478,11 @@ struct Renderer::Impl {
     std::size_t particleAttributeStart{};
     unsigned contactDepth = 0, contactDepthFbo = 0, particleColorFbo = 0;
     unsigned imageVao = 0, imageVbo = 0;
-    std::vector<ParticleSprite> particleCommands;
-    std::vector<float> particleDepthOrder;
+    std::vector<SampledSprite> particleCommands;
+    std::vector<std::pair<float,std::size_t>> particleOrder;
+    using ParticleInstance=std::array<float,16>;
+    static_assert(sizeof(ParticleInstance)==64);
+    std::vector<ParticleInstance> particleInstances;
     struct ImageInstance {
         std::array<float,4> rectangle;
         ImageRegion uv;

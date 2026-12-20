@@ -25,7 +25,8 @@ struct Instance {
 };
 struct SceneLight { Float4 positionRadius,colorIntensity,directionCone,shape,emitter,emitterCross; };
 struct Mark { Float4 centerRadius,offsetAbrasion,travel; };
-struct Sprite { Float4 positionSize,velocityRotation,color,shape,flight,windHeight,groundNormal; };
+struct Sprite { Float4 positionSize,velocityRotation,color,shape; };
+static_assert(sizeof(Sprite)==64);
 struct FogRegion { Float4 centerDensity,halfExtentNoise,albedo,emission,velocity; };
 struct Frame {
     Mat4 viewProjection,inverseViewProjection,sunViewProjection;
@@ -51,8 +52,8 @@ struct Frame {
     Float4 localReflectionGrid; // world XZ origin, spacing and minimum probe height
     Float4 localReflectionHeight; // encoded height range
     Float4 moonDirectionRadius;
-    Float4 celestialOptions; // moon intensity, authored solar disc, star seed, reserved
-    Float4 starBasisX,starBasisY,starBasisZ;
+    Float4 celestialOptions; // moon intensity, authored solar disc, star seed, cloud density
+    Float4 starBasisX,starBasisY,starBasisZ; // xyz orientation rows, X.w turbidity, Y.w cloud quality
     Float4 irradianceOrigin,irradianceInvSpacing;
     Uint4 irradianceResources{noIndex,0u,0u,0u};
     Float4 exposureControls; // adaptation per frame, minimum EV, maximum EV, local strength

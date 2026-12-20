@@ -1,5 +1,6 @@
 #include "scene_state.hpp"
 #include "dxr_layout.hpp"
+#include "driving_budget.hpp"
 #include <frontier/detail/reflection_extent.hpp>
 #include "../tire_decals.hpp"
 
@@ -69,7 +70,7 @@ Instance packInstance(const auto& impl,const Candidate& candidate,std::span<cons
     unsigned flags=(m.doubleSided?1u:0u)|(m.receiveShadow?2u:0u)|(m.surfaceWorld?4u:0u)|
         (m.surfaceUV?8u:0u)|(m.interiorDepthMetres>0.f && !lowest?16u:0u)|(std::min(anisotropy,4u)<<5u)|
         (m.windWeightFromAlpha?1024u:0u)|(m.surfaceWaterFilm?2048u:0u)|
-        (m.surfaceWaterFilm && settings.reflections==Quality::Ultra?4096u:0u);
+        (m.surfaceWaterFilm && settings.reflections==Quality::Ultra?4096u:0u)|(m.celShaded?8192u:0u);
     Uint4 damage{};
     if (draw.surfaceDamage.marks.value && draw.surfaceDamage.marks.value<=marks.size())
         damage=marks[draw.surfaceDamage.marks.value-1];
@@ -177,6 +178,7 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
     const auto cameraAxis=V3{std::abs(camera.direction.x),std::abs(camera.direction.y),std::abs(camera.direction.z)};
     auto& candidates=scratch.candidates;
     candidates.clear();
+    scratch.movingCandidates.clear();
     for (const auto& draw:draws) {
         const auto found=impl.meshes.find(draw.mesh.value);
         if (found==impl.meshes.end() || !found->second.count) continue;
@@ -196,8 +198,11 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
         const auto bounds=worldBounds(mesh,model,std::max(0.f,material.windStrength)+
             0.1f*material.waveStrength+draw.tireContact.compression,crumplePadding);
         const float drawRange=draw.viewDistanceOverride>0.f?std::min(cameraRange,draw.viewDistanceOverride):cameraRange;
+        const float distanceSquared=cameraPass?bounds.distanceSquared(camera.position):0.f;
         const bool inCamera=!cameraFrustum || (cameraPass &&
-            bounds.distanceSquared(camera.position)<=drawRange*drawRange && cameraFrustum->intersects(bounds));
+            distanceSquared<=drawRange*drawRange && cameraFrustum->intersects(bounds));
+        // screenContactVisibility has fully faded by 28 m on every tier.
+        if (inCamera && material.receiveShadow && distanceSquared<=29.f*29.f) queue.nearbyReceiver=true;
         const bool casts=shadowPass && shadowFrustum && shadowFrustum->intersects(bounds);
         // Keep tall, thin casters, but skip tiny trim that cannot cover a texel in the distant map.
         const auto half=bounds.halfExtent;
@@ -217,6 +222,8 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
                 stats->lodTrianglesSaved+=(mesh.count-selected->count)/3u;
             }
         }
+        if (temporalState && inCamera && !blended && !draw.staticTransform && draw.objectId)
+            scratch.movingCandidates.push_back(static_cast<unsigned>(candidates.size()));
         candidates.push_back({&draw,selected,model,viewDepth,nearDepth,style(material,settings.wireframe),inCamera,casts,
             castsFar,blended});
     }
@@ -255,16 +262,13 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
         }
     }
     // Keep each instanced batch intact. Nearer batches build up depth coverage for the far scene.
-    if (cameraFrustum) std::ranges::sort(queue.opaque,[](const Batch& a,const Batch& b) {
-        return opaqueBatchBefore(a,b);
-    });
+    if (cameraFrustum) scratch.opaqueOrder.sort(queue.opaque);
 }
 
 Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,const GraphicsSettings& settings,
     const Mat4& glViewProjection,const Mat4& view,const SceneTargets& targets,bool preview,float presentationScale=1.f) {
     Frame frame{};
     frame.viewProjection=depthConversion(true)*glViewProjection;
-    frame.inverseViewProjection=inverse(frame.viewProjection);
     frame.eyeTime=vector4(camera.position,env.atmosphere.time);
     frame.skyAmbient=color4(env.skyColor,env.ambientIntensity);
     frame.groundFog=color4(env.groundColor,env.fogDensity);
@@ -282,16 +286,16 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
     const V3 moon=normalized(env.moon.direction);
     frame.moonDirectionRadius=vector4(moon,std::clamp(env.moon.angularRadius,.00025f,.2f));
     frame.celestialOptions={moon.y>0.f?std::clamp(env.moon.intensity,0.f,20.f):0.f,
-        env.explicitSunDisc?1.f:0.f,float(env.stars.seed&0xffffffu),0.f};
-    frame.starBasisX=vector4(matrixRow(env.stars.orientation,0));
-    frame.starBasisY=vector4(matrixRow(env.stars.orientation,1));
+        env.explicitSunDisc?1.f:0.f,float(env.stars.seed&0xffffffu),env.atmosphere.cloudDensity};
+    frame.starBasisX=vector4(matrixRow(env.stars.orientation,0),env.atmosphere.turbidity);
+    frame.starBasisY=vector4(matrixRow(env.stars.orientation,1),float(env.atmosphere.clouds));
     frame.starBasisZ=vector4(matrixRow(env.stars.orientation,2));
     const auto& volume=env.diffuseIrradiance;
     if (volume.active()) {
         if (const auto texture=impl.textures.find(volume.image.value);texture!=impl.textures.end()) {
             frame.irradianceResources={texture->second.srv.index,volume.cells[0],volume.cells[1],volume.cells[2]};
             frame.irradianceOrigin=vector4(volume.origin,volume.strength);
-            frame.irradianceInvSpacing={1.f/volume.spacing.x,1.f/volume.spacing.y,1.f/volume.spacing.z,0.f};
+            frame.irradianceInvSpacing={1.f/volume.spacing.x,1.f/volume.spacing.y,1.f/volume.spacing.z,volume.packedWidth()};
         }
     }
     frame.resources={noIndex,noIndex,targets.srv.index,noIndex};
@@ -408,13 +412,18 @@ void Renderer::Impl::drawScene() {
     }
     if (settings.volumetricFog<Quality::Medium) state.froxels.release(gpu);
     const bool temporalUpscaling=belowNative && settings.upscaler==Upscaler::Temporal;
-    state.dlssFrame=ray_layout::requestQuality(settings,caps.vendorUpscaling,temporalUpscaling) &&
+    state.dlssFrame=!state.preferFsr && ray_layout::requestQuality(settings,caps.vendorUpscaling,temporalUpscaling) &&
         state.prepareDlssPipelines() && state.dlss.prepare(width,height,displayWidth,displayHeight);
-    if (state.dlssFrame) state.dlssMotionTarget.ensure(gpu,width,height,DXGI_FORMAT_R16G16_FLOAT);
-    else {
-        state.dlss.disable();
-        state.dlssMotionTarget.release(gpu);
-    }
+    state.fsrFrame=!state.dlssFrame && caps.fsr2Available && temporalActive && temporalUpscaling &&
+        !settings.wireframe && state.prepareDlssPipelines() &&
+        state.fsr2.prepare(gpu,width,height,displayWidth,displayHeight,environment.deltaSeconds,
+            camera.fovDegrees*pi/180.f,camera.nearPlane,
+            cameraRasterFar(camera.nearPlane,camera.farPlane>0.f?camera.farPlane:settings.viewDistance));
+    if (!state.fsrFrame) state.fsr2.disable();
+    if (!state.dlssFrame) state.dlss.disable();
+    if (state.dlssFrame || state.fsrFrame)
+        state.dlssMotionTarget.ensure(gpu,width,height,DXGI_FORMAT_R16G16_FLOAT);
+    else state.dlssMotionTarget.release(gpu);
     // At native size the motion resolve is TAA. If the player chose spatial
     // scaling, filter the smaller scene first and keep the scaler separate.
     const bool internalHistory=belowNative && !temporalUpscaling;
@@ -435,16 +444,23 @@ void Renderer::Impl::drawScene() {
         camera.nearPlane,cameraRasterFar(camera.nearPlane,farPlane));
     const float presentationScale=std::max(float(width)/float(outputWidth),float(height)/float(outputHeight));
     auto frame=makeFrame(*this,camera,environment,settings,cameraProjection*view,view,state.scene,false,presentationScale);
+    const auto tier=drivingTier(settings,caps);
+    const auto budget=drivingBudget(tier);
+    frame.shadowResources[2]=tier;
+    frame.shadowResources[3]=budget.reflectionSteps;
+    frame.occlusionResources[0]=std::min(frame.occlusionResources[0],budget.aoQuality);
+    frame.postLensRange[1]=std::min(frame.postLensRange[1],budget.lensTaps);
     if ((!settings.worldRayReflections && !settings.worldRayShadows) || state.dxrBlocked)
         state.dxrCity.suspend(gpu);
     else if (environment.useReflectionGeometry && !settings.wireframe && caps.hardwareRayTracing) {
         const unsigned mask=(settings.worldRayReflections && frame.reflectionOptions[0]?1u:0u) |
             (settings.worldRayShadows && settings.shadows!=Quality::Off && frame.sunColorIntensity[3]>.005f?2u:0u);
         if (mask && state.dxrCity.ensure(gpu))
-            frame.rayResources={state.dxrCity.sceneIndex(),state.dxrCity.surfaceIndex(),mask,320u};
+            frame.rayResources={state.dxrCity.sceneIndex(),state.dxrCity.surfaceIndex(),mask,budget.rayRange};
     }
     stats.dxrBytes=state.dxrCity.bytes();
     stats.dxrInstances=state.dxrCity.instances();
+    if (gpu.hdr10()) frame.displayModes[0]|=0x100u;
     frame.displayModes[2]=belowNative && settings.upscaler==Upscaler::Spatial?1u:0u;
     if (motionActive) {
         temporal.motion.ensure(gpu,width,height);
@@ -473,7 +489,7 @@ void Renderer::Impl::drawScene() {
                 }
                 return value;
             };
-            if (state.dlssFrame || temporal.stationaryFrames<16) {
+            if (state.dlssFrame || state.fsrFrame || temporal.stationaryFrames<16) {
                 const unsigned sample=temporal.sequence++%16u+1u;
                 auto projection=cameraProjection;
                 frame.temporalOptions[0]=(.5f-halton(sample,2))/float(width);
@@ -481,7 +497,6 @@ void Renderer::Impl::drawScene() {
                 projection.m[8]-=2.f*frame.temporalOptions[0];
                 projection.m[9]+=2.f*frame.temporalOptions[1];
                 frame.viewProjection=depthConversion(true)*projection*view;
-                frame.inverseViewProjection=inverse(frame.viewProjection);
             }
             frame.temporalOptions[2]=settings.temporalWeight;
             frame.temporalResources[1]=temporal.valid?temporal.history[temporal.slot].srv.index:noIndex;
@@ -491,7 +506,7 @@ void Renderer::Impl::drawScene() {
         if (blurActive && temporal.valid) {
             const auto quality=static_cast<unsigned>(settings.motionBlur);
             frame.postMotion={shutterFraction,std::array{0.f,18.f,32.f,48.f,65.f}[quality],
-                std::array{0.f,7.f,11.f,19.f,25.f}[quality],0.f};
+                std::min(budget.blurTaps,std::array{0.f,7.f,11.f,19.f,25.f}[quality]),0.f};
         }
         frame.previousViewProjection=temporal.valid?temporal.previousViewProjection:unjittered;
         temporal.previousViewProjection=unjittered;
@@ -500,8 +515,11 @@ void Renderer::Impl::drawScene() {
         temporal.motion.release(gpu);
         temporal.models.clear();
     }
+    // Resolve only the final projection, including any temporal jitter.
+    frame.inverseViewProjection=inverse(frame.viewProjection);
     const auto quality=static_cast<unsigned>(settings.shadows);
     auto shadowEdge=std::array{0u,512u,1024u,2048u,3072u}[quality];
+    if (tier) shadowEdge=std::min(shadowEdge,2048u);
     const float shadowRange=std::clamp(environment.shadowDistance>0.f?environment.shadowDistance:
         settings.viewDistance*.55f,28.f,220.f);
     const bool splitSun=settings.shadows>=Quality::High && shadowRange>=(state.sunFar.depth?88.f:96.f);
@@ -513,8 +531,8 @@ void Renderer::Impl::drawScene() {
         if (splitSun) {
             // The two depth targets together use fewer texels than the old single High/Ultra map.
             const bool ultra=settings.shadows==Quality::Ultra;
-            const unsigned farEdge=ultra?1536u:1024u;
-            shadowEdge=ultra?2048u:1536u;
+            const unsigned farEdge=ultra?budget.farEdge:1024u;
+            shadowEdge=ultra?budget.nearEdge:1536u;
             state.sunFar.ensure(gpu,farEdge);
             const auto matrix=shadowMatrix(camera,environment,shadowRange,farEdge,frame.sunFarShadow);
             sunFarFrustum.emplace(matrix);
@@ -523,7 +541,7 @@ void Renderer::Impl::drawScene() {
         }
         state.sun.ensure(gpu,shadowEdge);
         // A fixed near texel pitch keeps small road shadows stable as the sun changes far reach.
-        const float reach=splitSun?(settings.shadows==Quality::Ultra?64.f:48.f):shadowRange;
+        const float reach=splitSun?(settings.shadows==Quality::Ultra?budget.nearRange:48.f):shadowRange;
         const auto sunMatrix=shadowMatrix(camera,environment,reach,shadowEdge,frame.shadow);
         sunFrustum.emplace(sunMatrix);
         frame.sunViewProjection=depthConversion(false)*sunMatrix;
@@ -536,10 +554,10 @@ void Renderer::Impl::drawScene() {
         motionActive?&temporal:nullptr,sunFarFrustum?&*sunFarFrustum:nullptr,frame.sunFarShadow[3]*.28f);
     if (motionActive) {
         temporal.models.clear();
-        for (const auto& candidate:state.scratch.candidates)
-            if (candidate.inCamera && !candidate.draw->staticTransform && candidate.draw->objectId &&
-                !candidate.blended)
-                temporal.models.try_emplace(candidate.draw->objectId,candidate.model);
+        for (auto index:state.scratch.movingCandidates) {
+            const auto& candidate=state.scratch.candidates[index];
+            temporal.models.try_emplace(candidate.draw->objectId,candidate.model);
+        }
     }
     auto& queue=state.scratch.queue;
     if (queue.shadows.empty()) frame.resources[1]=noIndex;
@@ -555,6 +573,15 @@ void Renderer::Impl::drawScene() {
     tileLights(state.scratch,frame,lights,view,cameraProjection,camera.nearPlane,farPlane,state.scene,&stats);
     addSprites(state.scratch,sprites,camera,cameraFrustum,stats);
     prepareFroxelFog(frame,state.scratch,fogRegions,cameraFrustum,settings,state.scene,farPlane);
+    if (tier) {
+        // Preserve the full aerial range and the grid shape. Only the number
+        // of integration steps changes with the sustained GPU load.
+        frame.froxelGrid[2]=std::min(frame.froxelGrid[2],budget.fogSlices);
+    }
+    // With no visible receiver or light the contact shader cannot read
+    // depth. Write motion and color together on every adapter in that case.
+    if (!queue.nearbyReceiver || (frame.sunColorIntensity[3]==0.f && !queue.contactLight))
+        frame.sceneFeatures[1]=0u;
     stats.localLights=static_cast<unsigned>(queue.lights.size());
     stats.renderWidth=width;
     stats.renderHeight=height;
@@ -603,7 +630,7 @@ TextureId Renderer::createMeshPreviews(int tileWidth,int tileHeight,V3 viewFrom,
     const auto center=(lo+hi)*.5f;
     const float radius=std::max({.015f,(hi.y-lo.y)*.59f,(hi.x-lo.x)*.59f/aspect});
     const auto projection=orthographic(center.x-radius*aspect,center.x+radius*aspect,center.y-radius,
-        center.y+radius,-hi.z-.10f,-lo.z+.10f)*view;
+        center.y+radius,-hi.z-.10f,-lo.z+.10f);
     const Camera camera{transformPoint(inverse(view),{center.x,center.y,hi.z+std::max(2.f,length(hi-lo))}),eye*-1.f};
     Environment studio;
     studio.skyColor={.035f,.055f,.085f,1.f};
@@ -618,12 +645,13 @@ TextureId Renderer::createMeshPreviews(int tileWidth,int tileHeight,V3 viewFrom,
     settings.bloom=Quality::Off;
     settings.upscaler=Upscaler::Off;
     settings.vignette=0.f;
-    auto frame=makeFrame(i,camera,studio,settings,projection,view,state.preview,true);
+    auto frame=makeFrame(i,camera,studio,settings,projection*view,view,state.preview,true);
+    frame.inverseViewProjection=inverse(frame.viewProjection);
     for (unsigned n=0;n<previews.size();++n) {
         prepare(state.scratch,i,previews[n].parts,camera,settings,nullptr,nullptr,
             static_cast<unsigned>(tileHeight),nullptr);
         auto& queue=state.scratch.queue;
-        tileLights(state.scratch,frame,fill,view,projection*inverse(view),-hi.z-.10f,-lo.z+.10f,state.preview,nullptr);
+        tileLights(state.scratch,frame,fill,view,projection,-hi.z-.10f,-lo.z+.10f,state.preview,nullptr);
         renderScene(state,state.preview,frame,queue,atlasView,int(n%columns)*tileWidth,int(n/columns)*tileHeight,
             tileWidth,tileHeight,false,nullptr);
     }

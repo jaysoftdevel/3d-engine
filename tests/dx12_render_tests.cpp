@@ -428,11 +428,12 @@ int main() {
         require(contactPixels>8,"Camera-depth contacts shade the road immediately next to the block");
         renderer.setSettings(settings);
 
-        const auto reflectionFrame=[&](rf::gfx::Quality quality,bool board,bool contactDepth=false) {
+        const auto reflectionFrame=[&](rf::gfx::Quality quality,bool board,bool contactDepth=false,bool ao=false) {
             auto reflectionSettings=rf::gfx::GraphicsSettings::minimal();
             reflectionSettings.renderScale=1.f;
             reflectionSettings.globalIllumination=rf::gfx::GlobalIllumination::AmbientProbe;
             reflectionSettings.reflections=quality;
+            reflectionSettings.ambientOcclusion=ao?rf::gfx::Quality::High:rf::gfx::Quality::Off;
             if (contactDepth) reflectionSettings.shadows=rf::gfx::Quality::High;
             renderer.setSettings(reflectionSettings);
             const auto preparedPipelines=renderer.shaderCacheStatistics().compiled;
@@ -441,6 +442,13 @@ int main() {
             studio.ambientIntensity=1.f;
             studio.skyColor=studio.groundColor={.10f,.10f,.10f,1.f};
             renderer.begin({{0,1.7f,-4},{0,-.23f,1},56.f,.08f},studio);
+            if (contactDepth) {
+                // A visible light whose short reach ends in free space requests
+                // contact depth without illuminating either test surface.
+                rf::gfx::Light lamp{{0.f,1.58f,-3.5f},.23f};
+                lamp.contactShadowReach=.12f;
+                renderer.light(lamp);
+            }
             rf::gfx::Material floor;
             floor.albedo={.24f,.24f,.24f,1.f};
             floor.metallic=.8f;
@@ -469,6 +477,12 @@ int main() {
             return image;
         };
         const auto noReflection=reflectionFrame(rf::gfx::Quality::Off,true);
+        const auto basePasses=renderer.statistics().postPasses;
+        const auto aoOnly=reflectionFrame(rf::gfx::Quality::Off,true,false,true);
+        require(renderer.statistics().postPasses==basePasses+2u,"AO requires a trace and a composite");
+        const auto both=reflectionFrame(rf::gfx::Quality::High,true,false,true);
+        require(renderer.statistics().postPasses==basePasses+3u && both.rgba!=aoOnly.rgba,
+            "Reflections and AO must share the final composite and retain reflection energy");
         const auto withReflection=reflectionFrame(rf::gfx::Quality::High,true);
         const auto prepassReflection=reflectionFrame(rf::gfx::Quality::High,true,true);
         require(withReflection.rgba==prepassReflection.rgba,
@@ -534,12 +548,15 @@ int main() {
         temporalSettings.shadows=rf::gfx::Quality::High;
         darkness.contactShadows=true;
         renderer.setSettings(temporalSettings);
+        movingLamp(0.f,3u,false); // Unlit scene does not need contact depth.
+        darkness.sunIntensity=.5f;
         movingLamp(0.f,2u,true);
         temporalSettings.renderScale=.75f;
         renderer.setSettings(temporalSettings);
         require(renderer.statistics().temporalHistoryValid,
             "Changing only the internal scale retains display-sized temporal history");
         movingLamp(0.f,2u,true,240);
+        darkness.sunIntensity=0.f;
         darkness.contactShadows=false;
         temporalSettings.reflections=temporalSettings.shadows=rf::gfx::Quality::Off;
         temporalSettings.antiAliasing=rf::gfx::AntiAliasing::TAA;
@@ -701,6 +718,7 @@ int main() {
             shutterSettings.motionBlur=quality;
             shutterSettings.shadows=contactPrepass?rf::gfx::Quality::High:rf::gfx::Quality::Off;
             neutral.contactShadows=contactPrepass;
+            neutral.sunIntensity=contactPrepass?.25f:0.f;
             renderer.setSettings(shutterSettings);
             renderer.resetHistory();
             rf::gfx::FramePixels image;

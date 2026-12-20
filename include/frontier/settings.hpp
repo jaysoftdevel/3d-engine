@@ -125,6 +125,7 @@ struct Capabilities {
     bool meshShaders = false;
     bool nativeDirect3D12 = false;
     bool nativeDirect3D11 = false;
+    bool fsr2Available = false, hdr10Output = false, variableRefreshPresentation = false;
     bool enhancedBarriers = false, variableRateShading = false;
     unsigned shaderModel{};
     std::uint64_t dedicatedVideoMemoryBytes{};

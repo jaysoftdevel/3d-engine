@@ -25,26 +25,44 @@ float4 ambientOcclusionPs(ScreenVertex input) : SV_Target {
     float3 view = normalizeOr(eyeTime.xyz - world, float3(0, 1, 0));
     float3 normal = normalizeOr(cross(dx, dy), view);
     normal *= dot(normal, view) < 0.0 ? -1.0 : 1.0;
-    float radius = lerp(0.52, 1.40, smoothstep(3.0, 35.0, metres));
+    float radius = lerp(0.85, 1.40, smoothstep(3.0, 35.0, metres));
     float pixels = clamp(radius / max(0.001, metres * rightVector.w), 2.0, 56.0);
-    uint count = 4u + occlusionResources.x * 2u;
-    float amount = 0.0;
-    float2 direction = float2(0.87, 0.493);
-    [loop] for (uint j = 0; j < count; ++j) {
-        float ring = sqrt((float(j) + 0.75) / float(count));
-        float2 q = uv + direction * pixels * sourceSize.zw * ring;
-        direction = float2(-0.73737 * direction.x - 0.67549 * direction.y,
-                            0.67549 * direction.x - 0.73737 * direction.y);
-        if (reflectionBorder(q) <= 0.0) continue;
-        float d = depth.Load(int3(reflectionTexel(q), 0));
-        if (d <= 0.0) continue;
-        float3 delta = aoPosition(q, d) - world;
-        float distanceMetres = length(delta);
-        float facing = dot(normal, delta) / max(0.04, distanceMetres);
-        amount += smoothstep(0.08, 0.63, facing) * smoothstep(0.055, 0.15, distanceMetres) *
-            (1.0 - smoothstep(radius * 0.30, radius, distanceMetres));
+    // Opposed samples share a slice. Project the normal onto the view
+    // slice and integrate cosine-weighted visibility between its horizons.
+    uint slices = occlusionResources.x >= 3u ? 3u : 2u;
+    uint steps = occlusionResources.x >= 4u ? 3u : 2u;
+    float rotation = frac(dot(floor(input.position.xy), float2(.5,.75)));
+    float visibility = 0.0;
+    [loop] for (uint i=0; i<slices; ++i) {
+        float angle = pi * (float(i)+rotation) / float(slices);
+        float2 axis = float2(cos(angle),sin(angle));
+        float3 across = rightVector.xyz * axis.x - upVector.xyz * axis.y;
+        float3 tangent = normalizeOr(across - view * dot(view,across), rightVector.xyz);
+        float ca = max(.00001,dot(normal,view)), sa = dot(normal,tangent);
+        float tilt = atan2(sa,ca);
+        float2 horizon = float2(-1,-1);
+        [loop] for (uint j=0; j<steps; ++j) {
+            float t = (float(j)+.8)/float(steps);
+            float2 offset = axis * pixels * sourceSize.zw * (.056+.944*t*t);
+            [unroll] for (int k=0; k<2; ++k) {
+                float2 q = uv + (k==0?offset:-offset);
+                if (reflectionBorder(q)<=0.0) continue;
+                float z = depth.Load(int3(reflectionTexel(q),0));
+                if (z<=0.0) continue;
+                float3 dp = aoPosition(q,z)-world-normal*.017;
+                float dist = length(dp);
+                float h = dot(dp,view)/max(.001,dist);
+                float baseHorizon = (k==0?-sa:sa)/length(float2(ca,sa));
+                horizon[k] = max(horizon[k],lerp(h,baseHorizon,smoothstep(.45*radius,1.3*radius,dist)));
+            }
+        }
+        float2 h = min(acos(clamp(horizon,-1.0,1.0)),1.57079633+float2(tilt,-tilt));
+        h.y = -h.y;
+        float2 arc = ca-length(float2(ca,sa))*cos(2.0*h-tilt)+2.0*h*sa;
+        visibility += .25*(arc.x+arc.y);
     }
-    float ao = 1.0 - min(0.35, amount * 1.19 / float(count)) * (1.0 - smoothstep(35.0, 75.0, metres));
+    float ao = 1.0 - clamp(1.18*(1.0-visibility/float(slices)),0.0,.62) *
+        (1.0-smoothstep(35.0,75.0,metres));
     if (occlusionResources.z != noImage && temporalResources.x != noImage) {
         Texture2D<float4> velocity = ResourceDescriptorHeap[temporalResources.x];
         float4 motion = velocity.Load(int3(pixel, 0));
@@ -61,16 +79,27 @@ float4 ambientOcclusionPs(ScreenVertex input) : SV_Target {
     return float4(ao, metres, 0, 1);
 }
 
-float4 compositeOcclusionPs(ScreenVertex input) : SV_Target {
-    Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
+float reconstructOcclusion(float2 screenUv, float metres) {
     Texture2D<float4> samples = ResourceDescriptorHeap[occlusionResources.y];
-    float deviceDepth = depth.Load(int3(reflectionTexel(input.uv), 0));
-    if (deviceDepth <= 0.0) return 1.0;
     uint w, h;
     samples.GetDimensions(w, h);
-    float metres = reflectionDepthMetres(deviceDepth);
-    float2 pixel = input.uv * float2(w, h) - 0.5;
+    [branch] if (shadowResources.z != 0u && metres >= 75.0) return 1.0;
+    float2 pixel = screenUv * float2(w, h) - 0.5;
     float2 offset = frac(pixel);
+    // Bilateral reconstruction reuses the same 2x2 neighborhood. Gather
+    // order is lower left, lower right, upper right, upper left.
+    if (shadowResources.z != 0u) {
+        // Center the gathers on the chosen quad so subtexel rounding in the
+        // sampler cannot pull in a different neighbor at odd render scales.
+        float2 center = (floor(pixel) + 1.0) / float2(w, h);
+        float4 visibility = samples.GatherRed(clampSampler, center);
+        float4 depths = samples.GatherGreen(clampSampler, center);
+        float4 spatial = float4(1.0 - offset.x, offset.x, offset.x, 1.0 - offset.x) *
+            float4(offset.y, offset.y, 1.0 - offset.y, 1.0 - offset.y);
+        float4 weights = spatial * exp(-abs(metres - depths) / (0.07 + 0.017 * metres));
+        float value = (0.02 + dot(visibility, weights)) / (0.02 + dot(weights, float4(1,1,1,1)));
+        return value;
+    }
     int2 first = int2(floor(pixel));
     float sum = 0.02, total = 0.02;
     [unroll] for (int y = 0; y < 2; ++y) {
@@ -83,5 +112,21 @@ float4 compositeOcclusionPs(ScreenVertex input) : SV_Target {
             sum += tap.x * weight;
         }
     }
-    return float4(sum / total, sum / total, sum / total, 1.0);
+    return sum / total;
+}
+
+float4 compositeOcclusionPs(ScreenVertex input) : SV_Target {
+    Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
+    int2 center = reflectionTexel(input.uv);
+    float deviceDepth = depth.Load(int3(center, 0));
+    if (deviceDepth <= 0.0) discard;
+    float metres = reflectionDepthMetres(deviceDepth);
+    float visibility = reconstructOcclusion(input.uv, metres);
+    float3 delta = 0.0;
+    [branch] if (sceneFeatures.z != noImage)
+        delta = reflectionContribution(input.uv, center, metres);
+    if (visibility == 1.0 && !any(delta)) discard;
+    // Both RGB blend factors use source alpha. Preserve HDR alpha for
+    // temporal reconstruction and compute (scene + reflection) * visibility.
+    return float4(delta, visibility);
 }

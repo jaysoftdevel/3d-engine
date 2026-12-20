@@ -29,7 +29,7 @@ struct Mark {
     float4 centerRadius, offsetAbrasion, travel;
 };
 struct Sprite {
-    float4 positionSize, velocityRotation, color, shape, flight, windHeight, groundNormal;
+    float4 positionSize, velocityRotation, color, shape;
 };
 struct FogRegion {
     float4 centerDensity, halfExtentNoise, albedo, emission, velocity;
@@ -84,7 +84,7 @@ cbuffer Frame : register(b0) {
     float4 postMotion;        // shutter fraction, radius in 1080p pixels, tap limit, reserved
     column_major float4x4 sunFarViewProjection;
     float4 sunFarShadow;
-    uint4 shadowResources;     // far sun depth SRV, near penumbra quality
+    uint4 shadowResources;     // far sun SRV, near penumbra, driving budget tier, maximum SSR steps
     uint4 localReflectionResources; // atlas SRV and grid dimensions
     float4 localReflectionGrid;    // world XZ origin, spacing and minimum probe height
     float4 localReflectionHeight;  // encoded height range
@@ -127,7 +127,7 @@ float3 volumeDiffuse(float3 world, float3 normal) {
     Texture2D<float4> grid = ResourceDescriptorHeap[irradianceResources.x];
     float3 cell = (world + normal * 2.0 - irradianceOrigin.xyz) * irradianceInvSpacing.xyz;
     float orientation = 0.74 + 0.26 * saturate(1.0 - normal.y);
-    return sampleIrradianceAtlas(grid, clampSampler, cell, irradianceResources.yzw) *
+    return sampleIrradianceAtlas(grid, clampSampler, cell, irradianceResources.yzw, irradianceInvSpacing.w) *
         (irradianceOrigin.w * orientation);
 }
 

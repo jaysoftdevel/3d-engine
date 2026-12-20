@@ -1,7 +1,9 @@
 #include <string>
+#include "../src/particle_sample.hpp"
 #include "cinematic_tests.hpp"
 #include "lighting_tests.hpp"
 #include "low_beam_tests.hpp"
+#include "pavement_tests.hpp"
 #include "anti_aliasing_tests.hpp"
 #include "camera_collision_tests.hpp"
 #include "procedural_surface_tests.hpp"
@@ -261,6 +263,26 @@ int main(int argc, char **argv) {
         test(std::abs(vertical.m[0]) + std::abs(vertical.m[8]) > .9f,
              "vertical view keeps a valid camera basis");
         test(std::string(frontier_engine_version()) == rf::gfx::Version, "exported engine version symbol");
+        {
+            ParticleSprite drop;
+            drop.style=ParticleStyle::WaterMist;
+            drop.position={0,2,0};
+            drop.velocity={4,2,0};
+            drop.color={1,1,1,1};
+            drop.size=2;
+            drop.age=.75f;
+            drop.flight=ParticleFlight{{},{0,1,0},.5f,-4.f,0.f,2.484f};
+            const auto pose=sampleSprite(drop);
+            test(pose.ballistic && pose.position.x==2.f && pose.position.y==2.5f &&
+                 pose.velocity.y==0.f && std::abs(pose.size-4.475f)<.0001f &&
+                 std::abs(pose.color.a-.0625f)<.0001f && drop.color.a==1.f && drop.position.x==0.f,
+                 "mist expands and fades at the road without advancing the source twice");
+            drop.flight=ParticleFlight{{2,0,0},{},.5f,0.f,2.f,0.f};
+            const auto drag=sampleSprite(drop);
+            test(std::abs(drag.position.x-(2.f-std::exp(-1.f)))<.00001f &&
+                 std::abs(drag.velocity.x-(2.f+2.f*std::exp(-1.f)))<.00001f,
+                 "wind and drag produce consistent positions and velocities");
+        }
         processingTests(test);
         minimalSettingsTests(test);
         vehicleTests(test);
@@ -339,8 +361,8 @@ int main(int argc, char **argv) {
                 if (streaming.capabilities().instanceStreaming) {
                     const auto image = render(streaming);
                     const auto stats = streaming.statistics();
-                    test(stats.instanceUploads >= 2 && stats.instanceBufferAllocations == 1 &&
-                         stats.instanceUploadBytes > 0,"instance draws share one frame allocation");
+                    test(stats.instanceUploads == 1 && stats.instanceBufferAllocations == 1 &&
+                         stats.instanceUploadBytes > 0,"instance draws share one upload and one frame allocation");
                     Context incomplete{
                         [&](const char* name) -> void* {
                             if (std::string_view(name).ends_with("BaseInstance"))
@@ -446,6 +468,7 @@ int main(int argc, char **argv) {
             virtualTextureGraphicsTests(renderer,test);
             lightingGraphicsTests(renderer,test);
             lowBeamGraphicsTests(renderer,test);
+            pavementGraphicsTests(renderer,test);
             antiAliasingGraphicsTests(renderer,test);
             sceneEffectsGraphicsTests(renderer,test);
             proceduralSurfaceTests(renderer,test);

@@ -20,9 +20,9 @@ void main(){
  float edge=smoothstep(.08,.38,dot(high-low,luma));
  float diagonal=min(slope.x,slope.y)/(.02+max(slope.x,slope.y));
  vec3 average=(l+r+t+b)*.25;
- float gain=sharpness*(1.9-1.25*edge);
+ float gain=sharpness*(1.8-1.63*edge);
  vec3 resolved=c+(c-average)*gain;
- color=vec4(clamp(mix(resolved,average,.18*edge*diagonal),low,high),1);
+ color=vec4(clamp(mix(resolved,average,.34*edge*diagonal),low,high),1);
 })GLSL";
 // Edge-adaptive upsampling: a luma gradient orients an elliptical Lanczos-2 kernel along the local edge so
 // diagonal and curved contours stay straight. The approach follows the published idea behind AMD FidelityFX
@@ -71,7 +71,9 @@ void main(){
  vec3 reachDown=lowest/(4.*highest+.0001),reachUp=(1.-highest)/(4.*lowest-4.-.0001);
  vec3 lobe=max(-reachDown,reachUp);
  float amount=clamp(max(lobe.r,max(lobe.g,lobe.b)),-.1875,0.)*sharpness;
- color=vec4(clamp((amount*(b+d+f+h)+e)/(4.*amount+1.),0.,1.),1);
+ float contrast=dot(highest-lowest,vec3(.25,.5,.25));
+ amount*=1.-.78*smoothstep(.09,.43,contrast);
+ color=vec4(clamp((amount*(b+d+f+h)+e)/(4.*amount+1.),min(e,lowest),max(e,highest)),1);
 })GLSL";
 // Backward-warps the previous and latest frames to time t using the latest frame's motion vectors.
 inline const char *interpolateFrame = R"GLSL(#version 460 core

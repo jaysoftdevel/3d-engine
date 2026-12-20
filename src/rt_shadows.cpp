@@ -23,7 +23,7 @@ void Renderer::Impl::traceRtShadows() {
     gl.UseProgram(rtShadowProgram);
     sampler(rtShadowProgram, "depthMap", contactDepth, 0);
     bind(rtShadowProgram, "rayGeometry", rayGeometryTexture, 1, 0x8C2A);
-    matrix(rtShadowProgram, "invView", inverse(view));
+    matrix(rtShadowProgram, "invView", cameraInverseView);
     projectionTerms(rtShadowProgram);
     vector(rtShadowProgram, "sunDirection", normalized(environment.sunDirection));
     scalar(rtShadowProgram, "sunRadius", std::clamp(environment.sunAngularRadius, 0.f, .2f));

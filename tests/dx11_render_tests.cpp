@@ -16,7 +16,7 @@ int main(int argc,char** argv) try {
     using namespace rf;
     using namespace gfx;
     if (argc==2 && std::string_view(argv[1])=="--shaders-only") {
-        for (auto entry:{"overlayVs","sceneVs","shadowVs","screenVs"})
+        for (auto entry:{"overlayVs","sceneVs","shadowVs","screenVs","resolveVs"})
             require(bool(dx11::compile(entry,"vs_5_0")),"Vertex shader bytecode is missing");
         for (auto entry:{"overlayPs","scenePs","shadowPs","skyPs","resolvePs"})
             require(bool(dx11::compile(entry,"ps_5_0")),"Pixel shader bytecode is missing");

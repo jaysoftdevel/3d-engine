@@ -25,11 +25,15 @@ float lightAngularWeight(int shape, JSD_LIGHT_VECTOR ray, JSD_LIGHT_VECTOR forwa
         return width * top * reach;
     }
 
-    // The asymmetric cutoff illuminates the right shoulder without spilling into eye level.
-    float cutoff = -0.0025 + 0.0030 * smoothstep(0.04, 0.19, side);
-    float top = 1.0 - smoothstep(cutoff - 0.0095, cutoff, elevation);
+    // Project the middle of the low-beam cutoff 25% farther down the road.
+    // Leave the close fill alone. A broader penumbra softens the transition
+    // and a little extra axial intensity offsets the longer grazing path.
+    float focus = elevation * 1.25;
+    float cutoff = -0.00725 + 0.0030 * smoothstep(0.04, 0.19, side);
+    float top = 1.0 - smoothstep(cutoff - 0.00575, cutoff + 0.00575, focus);
+    float throwGain = 1.0 + 0.58 * smoothstep(-0.066, -0.020, focus);
     float distanceLobe = (1.0 - smoothstep(0.024, 0.128, abs(side - 0.015))) *
-        smoothstep(-0.095, -0.024, elevation);
+        smoothstep(-0.095, -0.024, elevation) * throwGain;
     float shoulderLobe = (1.0 - smoothstep(0.093, 0.31, abs(side - 0.037))) *
         smoothstep(-0.21, -0.058, elevation);
     float foreground = (1.0 - smoothstep(0.102, 0.37, abs(side - 0.019))) *

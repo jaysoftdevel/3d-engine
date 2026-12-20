@@ -186,6 +186,9 @@ float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
 #define JSD_BLOOM_ARGUMENT Texture2D<float4> image,
 #define JSD_BLOOM_PARAMETER image,
 #define JSD_BLOOM_SAMPLE(uv) image.SampleLevel(clampSampler, uv, 0).rgb
+#define JSD_BLOOM_VEC4 float4
+#define JSD_BLOOM_DEPTH Texture2D<float>
+#define JSD_BLOOM_SKY(uv) step(depthMap.GatherRed(clampSampler, uv), 0.0)
 #define JSD_BLOOM_TEXT(...) __VA_ARGS__
 #define JSD_BLOOM_SCATTER_TEXT(...) __VA_ARGS__
 #include "bloom_threshold.inc"
@@ -193,10 +196,23 @@ float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
 #undef JSD_BLOOM_SCATTER_TEXT
 #undef JSD_BLOOM_TEXT
 #undef JSD_BLOOM_SAMPLE
+#undef JSD_BLOOM_VEC4
+#undef JSD_BLOOM_DEPTH
+#undef JSD_BLOOM_SKY
 #undef JSD_BLOOM_PARAMETER
 #undef JSD_BLOOM_ARGUMENT
 #undef JSD_BLOOM_UV
 #undef JSD_BLOOM_RGB
+
+float4 solarAperture() {
+    float4 projected = mul(viewProjection, float4(sunDirection.xyz, 0.0));
+    float invZ = 0.5 / max(0.1, projected.w);
+    float2 center = 0.5 + projected.xy * float2(invZ, -invZ) - temporalOptions.xy;
+    float radius = invZ * abs(mul(viewProjection, float4(upVector.xyz, 0.0)).y) * min(0.00465, sunDirection.w);
+    float strength = projected.w > 0.1 && radius > 0.0 ?
+        saturate(sunColorIntensity.a * 2.0) * saturate(sunDirection.y * 50.0) : 0.0;
+    return float4(center, radius, strength);
+}
 
 float4 bloomPrefilterPs(ScreenVertex input) : SV_Target {
     Texture2D<float4> image = ResourceDescriptorHeap[resources.z];
@@ -205,6 +221,14 @@ float4 bloomPrefilterPs(ScreenVertex input) : SV_Target {
     float2 begin = floor(input.position.xy) * scale;
     float3 energy = 0.0;
     float exposure = effectiveExposure();
+    float sunlight = 0.0;
+    [branch] if (celestialOptions.y > 0.5 && sceneFeatures.x != noImage && all(input.position.xy < 1.0)) {
+        Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
+        uint w, h;
+        depth.GetDimensions(w, h);
+        sunlight = solarVisibility(image, depth, float2(w, h), temporalOptions.xy, solarAperture(),
+                                   displaySize.x / displaySize.y, exposure);
+    }
     // Apply the nonlinear threshold before downsampling so even the smallest lamps retain their halo.
     [branch] if (all(sourceSize.xy == targetSize * 2.0)) {
         int2 origin = int2(begin);
@@ -212,7 +236,7 @@ float4 bloomPrefilterPs(ScreenVertex input) : SV_Target {
             [unroll] for (int x = 0; x < 2; ++x)
                 energy += bloomHighlight(image.Load(int3(origin + int2(x, y), 0)).rgb, exposure, bloomOptions.x);
         }
-        return float4(energy * 0.25, 0.0);
+        return float4(energy * 0.25, sunlight);
     }
     float2 end = min(begin + scale, sourceSize.xy);
     int2 first = int2(begin), last = int2(ceil(end));
@@ -224,14 +248,18 @@ float4 bloomPrefilterPs(ScreenVertex input) : SV_Target {
             energy += bloomHighlight(image.Load(int3(x, y, 0)).rgb, exposure, bloomOptions.x) * (weightX * weightY);
         }
     }
-    return float4(energy / (scale.x * scale.y), 0.0);
+    return float4(energy / (scale.x * scale.y), sunlight);
 }
 
 float4 bloomPs(ScreenVertex input) : SV_Target {
     Texture2D<float4> image = ResourceDescriptorHeap[firstInstance];
     float2 opticalPixel = displaySize.zw * (displaySize.y / 1080.0);
     float2 footprint = max(opticalPixel, sourceSize.zw);
-    return float4(bloomScatter(image, input.uv, footprint, effects.w) * bloomOptions.y, 0.0);
+    float3 halo = bloomScatter(image, input.uv, footprint, effects.w);
+    float sunlight = image.Load(int3(0, 0, 0)).a;
+    [branch] if (sunlight > 0.0)
+        halo += sunlight * solarFlare(input.uv, solarAperture().xy, sunColorIntensity.rgb, displaySize.x / displaySize.y);
+    return float4(halo * bloomOptions.y, 0.0);
 }
 
 float glassEdge(float2 uv, float2 a, float2 b) {
@@ -313,6 +341,10 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
                 (1.0 - smoothstep(0.25, 0.66, brightSpike));
             float3 minimum = min(color, min(min(left, right), min(above, below)));
             float3 maximum = max(color, max(max(left, right), max(above, below)));
+            // Keep the sharpening lobe off high-contrast building silhouettes
+            // and backlit lane markings. Reuse the four resolve samples.
+            float contrast = dot(maximum - minimum, exposureLuma) * exposure;
+            sharpening *= 1.0 - 0.88 * smoothstep(0.12, 0.62, contrast / max(0.10, localBrightness));
             color = clamp(color + (color - average) * sharpening, minimum, maximum);
         }
         if (displayModes.y != 0) {
@@ -320,11 +352,18 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
             float4 neighbors = float4(dot(left, luma), dot(right, luma), dot(above, luma), dot(below, luma));
             float minimum = min(dot(color, luma), min(min(neighbors.x, neighbors.y), min(neighbors.z, neighbors.w)));
             float maximum = max(dot(color, luma), max(max(neighbors.x, neighbors.y), max(neighbors.z, neighbors.w)));
-            if (maximum - minimum > max(0.055, 0.13 * maximum)) {
+            float threshold = max(0.031 / max(0.05, exposure), 0.105 * maximum);
+            float edgeWeight = smoothstep(0.70 * threshold, 1.35 * threshold, maximum - minimum);
+            if (edgeWeight > 0.0) {
                 float2 direction = float2(neighbors.z - neighbors.w, neighbors.y - neighbors.x);
-                direction *= p / max(0.0005, max(abs(direction.x), abs(direction.y)));
-                color = (resolveHdr(image, uv - direction * 0.40, footprint) +
-                         resolveHdr(image, uv + direction * 0.40, footprint)) * 0.5;
+                float major = max(0.0005, max(abs(direction.x), abs(direction.y)));
+                float diagonal = min(abs(direction.x), abs(direction.y)) / major;
+                direction *= p * (0.50 + 0.25 * diagonal) / major;
+                float3 pair = (resolveHdr(image, uv - direction, footprint) +
+                               resolveHdr(image, uv + direction, footprint)) * 0.5;
+                // Do not widen a saturated lamp into adjacent dark pixels.
+                float spike = max(0.0, dot(pair - color, luma)) / max(0.001, maximum);
+                color = lerp(color, pair, edgeWeight * (1.0 - 0.75 * smoothstep(0.38, 0.88, spike)));
             }
         }
     }
@@ -355,7 +394,20 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
     }
     float vignette = saturate(bloomOptions.z * smoothstep(0.26, 0.70, length(uv - 0.5)));
     vignette = saturate(vignette + speedEdge * effects.x * 0.7);
-    return float4(sceneToDisplay(color * (1.0 - vignette), int(displayModes.x),
-        exposure * localExposureAt(uv, color, exposure), outputOptions.y, outputOptions.z, outputOptions.w), 1.0);
+    float ev = exposure * localExposureAt(uv, color, exposure);
+    color *= 1.0 - vignette;
+    [branch] if ((displayModes.x & 256u) != 0u) {
+        // Retain linear highlight energy beyond paper white, with a 1000 nit shoulder.
+        float3 balance = float3(1.0 + .11 * outputOptions.w, 1.0, 1.0 - .11 * outputOptions.w);
+        float3 exposed = max(0.0, color * balance * ev);
+        float light = dot(exposed, float3(.2126,.7152,.0722));
+        float3 graded = max(0.0, lerp(light.xxx, exposed, outputOptions.z));
+        graded *= pow(max(.001, light / .18), clamp(outputOptions.y - 1.0, -.35, .35));
+        float3 nits = graded * 255.0;
+        float peak = max(nits.x, max(nits.y, nits.z));
+        return float4(jsdPQ(nits / (1.0 + peak * .001)), 1.0);
+    }
+    return float4(sceneToDisplay(color, int(displayModes.x), ev,
+        outputOptions.y, outputOptions.z, outputOptions.w), 1.0);
 }
 

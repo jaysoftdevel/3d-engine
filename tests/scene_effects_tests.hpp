@@ -145,7 +145,7 @@ void sceneEffectsGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     const auto flying=renderDrop(.54f);
     check(renderer.statistics().ballisticParticleSprites==1 && renderer.statistics().culledSprites==1 &&
         spawn.second>5 && flying.second>5 &&
-        std::abs(spawn.first-flying.first)>.08,"the GPU moves a droplet along the launch trajectory");
+        std::abs(spawn.first-flying.first)>.08,"the drawn droplet follows the launch trajectory used for culling");
     check(renderDrop(1.9f).second==0,"a droplet fades when it crosses the road surface");
 
     // The front lamp must keep its own path through the fog as the opaque depth behind it changes.

@@ -42,6 +42,8 @@ public:
     ID3D12GraphicsCommandList* commands();
     ID3D12DescriptorHeap* srvHeap() const noexcept;
     GraphicsAdapter adapterInfo() const;
+    bool hdr10() const noexcept;
+    bool variableRefresh() const noexcept;
     bool supportsVrs() const noexcept;
     std::uint64_t nextSceneFrameId() noexcept;
     void resetQueueWait(bool enabled) noexcept;

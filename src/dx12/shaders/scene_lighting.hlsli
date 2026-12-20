@@ -24,10 +24,17 @@ float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 proje
     float2 base = floor(texels) + 0.5;
     float2 uv0 = (base - 1.0 + rcp(weight0)) * filter.x;
     float2 uv1 = (base + 1.0 + part / weight1) * filter.x;
-    float lit = depth.SampleCmpLevelZero(shadowSampler, uv0, z) * (weight0.x * weight0.y) +
-        depth.SampleCmpLevelZero(shadowSampler, float2(uv1.x, uv0.y), z) * (weight1.x * weight0.y) +
-        depth.SampleCmpLevelZero(shadowSampler, float2(uv0.x, uv1.y), z) * (weight0.x * weight1.y) +
-        depth.SampleCmpLevelZero(shadowSampler, uv1, z) * (weight1.x * weight1.y);
+    // At low sun angles the road itself can cross a constant comparison depth
+    // within the kernel. Follow its geometric plane, including the flipped V
+    // coordinate, without taking any extra depth samples.
+    float2 plane = mul((float3x3)projection, normal).xy * float2(0.5, -0.5);
+    float2 slope = plane * (filter.w / (filter.x * max(0.08, 1.0 - grazing)));
+    float2 gradient = clamp(slope, -10.0, 10.0) * (filter.z / filter.x);
+    float2 dz0 = (uv0 - uv) * gradient, dz1 = (uv1 - uv) * gradient;
+    float lit = depth.SampleCmpLevelZero(shadowSampler, uv0, z + dz0.x + dz0.y) * (weight0.x * weight0.y) +
+        depth.SampleCmpLevelZero(shadowSampler, float2(uv1.x, uv0.y), z + dz1.x + dz0.y) * (weight1.x * weight0.y) +
+        depth.SampleCmpLevelZero(shadowSampler, float2(uv0.x, uv1.y), z + dz0.x + dz1.y) * (weight0.x * weight1.y) +
+        depth.SampleCmpLevelZero(shadowSampler, uv1, z + dz1.x + dz1.y) * (weight1.x * weight1.y);
     lit *= 1.0 / 9.0;
     // Extend only the penumbra of the near cascade. The kernel is locked to the
     // shadow projection, so slow camera turns cannot rotate the shadow edge.
@@ -35,20 +42,23 @@ float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 proje
         float cloudSoftness = smoothstep(0.00465, 0.053, sunDirection.w);
         float radius = lerp(1.57, penumbraQuality >= 4 ? 2.92 : 2.36, cloudSoftness);
         float2 spread = radius * filter.x * float2(0.93, 0.57);
-        float surround = depth.SampleCmpLevelZero(shadowSampler, uv + spread, z) +
-            depth.SampleCmpLevelZero(shadowSampler, uv - spread, z) +
-            depth.SampleCmpLevelZero(shadowSampler, uv + float2(-spread.y, spread.x), z) +
-            depth.SampleCmpLevelZero(shadowSampler, uv + float2(spread.y, -spread.x), z);
+        float2 side = float2(-spread.y, spread.x);
+        float dzSpread = dot(spread, gradient), dzSide = dot(side, gradient);
+        float surround = depth.SampleCmpLevelZero(shadowSampler, uv + spread, z + dzSpread) +
+            depth.SampleCmpLevelZero(shadowSampler, uv - spread, z - dzSpread) +
+            depth.SampleCmpLevelZero(shadowSampler, uv + side, z + dzSide) +
+            depth.SampleCmpLevelZero(shadowSampler, uv - side, z - dzSide);
         float atEdge = smoothstep(0.015, 0.24, min(lit, 1.0 - lit));
         lit = lerp(lit, surround * 0.25, atEdge * lerp(0.23, 0.52, cloudSoftness));
     }
     return lerp(1.0, lit, filter.y);
 }
 
-float sunVisibility(float3 world, float3 normal) {
+float sunVisibility(float3 world, float3 normal, out float nearWeight) {
+    nearWeight = 0.0;
     if (resources.y == noImage && shadowResources.x == noImage) return 1.0;
     float grazing = 1.0 - saturate(dot(normal, sunDirection.xyz));
-    float nearWeight, farWeight;
+    float farWeight;
     float nearby = sampleSunShadow(world, normal, grazing, sunViewProjection, shadow, resources.y, shadowResources.y, nearWeight);
     // Sample both maps only where the near projection blends into the far one.
     [branch] if (nearWeight >= 1.0) return nearby;
@@ -57,21 +67,32 @@ float sunVisibility(float3 world, float3 normal) {
     return lerp(lerp(1.0, distant, farWeight), nearby, nearWeight);
 }
 
+float sunVisibility(float3 world, float3 normal) {
+    float unused;
+    return sunVisibility(world, normal, unused);
+}
+
 // Short, view-space rays against this frame's immutable reversed depth.
 // Thickness and edge fades reject silhouette crossings without a temporal history.
 float screenContactVisibility(float3 world, float3 normal, float3 ray, float reach, float cameraDistance) {
     if (sceneFeatures.x == noImage || sceneFeatures.y == 0 || reach < 0.08 || dot(normal, ray) < 0.035)
         return 1.0;
-    float close = 1.0 - smoothstep(14.0, 28.0, cameraDistance);
+    float close = shadowResources.z >= 2u ? 1.0 - smoothstep(11.0, 22.0, cameraDistance) :
+        1.0 - smoothstep(14.0, 28.0, cameraDistance);
     if (close == 0.0) return 1.0;
     Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
     float3 start = world + normal * 0.022;
-    uint steps = sceneFeatures.y >= 4 ? 8 : 6;
+    // Factor the projected segment once per receiver and light. Its start
+    // and direction remain invariant over all the depth samples.
+    float4 origin = mul(viewProjection, float4(start, 1));
+    float4 slope = mul(viewProjection, float4(ray, 0));
+    uint steps = sceneFeatures.y >= 4 ? 8u : 6u;
+    if (shadowResources.z != 0u) steps = shadowResources.z == 1u ? 6u : 4u;
     float visibility = 1.0;
     [loop] for (uint i = 1; i <= steps; ++i) {
         float fraction = i / float(steps + 1);
         float t = reach * fraction * (0.50 + 0.50 * fraction);
-        float4 clip = mul(viewProjection, float4(start + ray * t, 1));
+        float4 clip = origin + slope * t;
         if (clip.w <= 0.002) break;
         float3 ndc = clip.xyz / clip.w;
         float2 uv = ndc.xy * float2(0.5, -0.5) + 0.5;
@@ -84,6 +105,8 @@ float screenContactVisibility(float3 world, float3 normal, float3 ray, float rea
         float thickness = 0.065 + t * 0.11;
         float hit = smoothstep(0.012, 0.035, gap) * (1.0 - smoothstep(thickness, thickness * 1.75, gap));
         visibility = min(visibility, 1.0 - hit * (1.0 - 0.56 * fraction) * smoothstep(0.002, 0.027, border));
+        // Later taps can only cast a weaker shadow than the current hit.
+        if (visibility <= 0.56 * float(i + 1u) / float(steps + 1u)) break;
     }
     return lerp(1.0, visibility, close);
 }
@@ -142,7 +165,6 @@ float2 panoramaUv(float3 direction) {
 
 struct ReflectionRay {
     float3 sky;
-    float sunCosine;
     float2 uv;
 };
 
@@ -151,15 +173,12 @@ ReflectionRay reflectionRay(float3 direction) {
     float horizon = smoothstep(-0.2, 0.44, direction.y);
     ray.sky = lerp(groundFog.rgb, skyAmbient.rgb, horizon) +
         horizonRadiance(direction,horizonDirection.xyz,horizonLight.rgb) * 0.82;
-    ray.sunCosine = max(0.0, dot(direction, sunDirection.xyz));
     ray.uv = resources.x != noImage && panorama.z > 0.0 ? panoramaUv(direction) : float2(0, 0);
     return ray;
 }
 
 float3 environmentReflection(ReflectionRay ray, float rough) {
     float3 color = ray.sky;
-    float sun = pow(ray.sunCosine, lerp(90.0, 5.0, rough));
-    color += sun * sunColorIntensity.rgb * sunColorIntensity.a * 0.24;
     if (resources.x != noImage && panorama.z > 0) {
         Texture2D<float4> image = ResourceDescriptorHeap[resources.x];
         float3 reflected = image.SampleLevel(panoramaSampler, ray.uv, rough * panorama.w).rgb;

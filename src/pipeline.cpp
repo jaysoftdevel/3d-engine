@@ -109,6 +109,7 @@ void Renderer::Impl::pipeline() {
             surfaceDamageTexels.data(),GL_STREAM_DRAW);
     }
     invProjection = inverse(projection);
+    cameraInverseView = inverse(view);
     stats.msaaSamples = allocatedSamples;
     stats.shadowResolution = shadowSize;
     stats.textureBytes=static_cast<unsigned>(stats.virtualTextureBytes);
@@ -153,10 +154,6 @@ void Renderer::Impl::pipeline() {
     previousJitter=jitter;
     lastEye = camera.position;
     lastDirection = camera.direction;
-    previousModels.clear();
-    if(!compactScene)for (const auto &c : prepared)
-        if (c.source && c.source->objectId && !c.source->staticTransform)
-            previousModels[c.source->objectId] = {c.instance.model,c.source->tireContact.compression};
     historyValid = true;
     frameIndex++;
     stats.temporalHistoryValid = settings().antiAliasing == AntiAliasing::TAA && historyValid;

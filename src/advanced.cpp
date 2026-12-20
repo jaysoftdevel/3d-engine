@@ -54,7 +54,9 @@ void main(){
     schedule(exposureAdaptProgram,meter,shader::fullscreen, advanced::exposure);
     schedule(iblProgram,true,shader::fullscreen, advanced::environment);
     schedule(brdfProgram,true,shader::fullscreen, advanced::brdf);
-    schedule(reactiveProgram,temporalEnabled || settings().motionBlur!=Quality::Off,shader::meshVertex, std::string(R"GLSL(#version 460 core
+    // Built-in materials write coverage inline. Link the fallback only for
+    // a custom material shader or an explicitly requested full warmup.
+    schedule(reactiveProgram,false,shader::meshVertex, std::string(R"GLSL(#version 460 core
 in vec2 texcoord;in vec4 tint;in vec3 N,P;
 uniform sampler2D albedoMap;uniform int textured,alphaMode;uniform float textureScale;uniform vec3 eye;
 layout(location=2)out vec4 reactive;
@@ -177,7 +179,7 @@ void Renderer::Impl::bindSky(unsigned p) {
     integer(p,"explicitSunDisc",environment.explicitSunDisc);
     scalar(p,"solarIntensity",environment.sunIlluminanceLux.value_or(95000.f*environment.sunIntensity)/95000.f);
     scalar(p,"solarAngularRadius",std::max(.00025f,environment.sunAngularRadius));
-    scalar(p,"coverage",environment.atmosphere.cloudCoverage);
+    scalar(p,"coverage",environment.atmosphere.clouds!=Quality::Off?environment.atmosphere.cloudCoverage:0.f);
     scalar(p,"turbidity",environment.atmosphere.turbidity);
 }
 namespace {
@@ -421,6 +423,17 @@ unsigned Renderer::Impl::drawBloom(unsigned source) {
     gl.UseProgram(bloomProgram);
     sampler(bloomProgram,"source",source,0);
     sampler(bloomProgram,"exposureMap",exposure[exposureIndex].texture,1);
+    sampler(bloomProgram,"sceneDepth",sceneDepth,2);
+    // Project a direction at infinity. Only the depth lookup receives TAA jitter.
+    const V3 sun=normalized(environment.sunDirection),local=transformVector(view,sun);
+    const float invZ=.5f/std::max(.1f,-local.z);
+    const float u=.5f+invZ*projection.m[0]*local.x,v=.5f+invZ*projection.m[5]*local.y;
+    const float radius=invZ*projection.m[5]*std::min(.00465f,environment.sunAngularRadius);
+    const float power=environment.sunIlluminanceLux?*environment.sunIlluminanceLux/95000.f:environment.sunIntensity;
+    const float strength=environment.explicitSunDisc && local.z<-.1f && sun.y>0.f && radius>0.f?
+        std::clamp(power*2.f,0.f,1.f)*std::min(1.f,sun.y*50.f):0.f;
+    gl.Uniform4f(uniform(bloomProgram,"solarAperture"),u,v,radius,strength);
+    gl.Uniform2f(uniform(bloomProgram,"solarJitter"),jitter[0],jitter[1]);
     scalar(bloomProgram,"threshold",settings().bloomThreshold);
     scalar(bloomProgram,"exposureEV",settings().exposureCompensation+
         (camera.optics && camera.optics->physicalExposure?float(std::log2(camera.optics->exposureMultiplier())):0.f));
@@ -429,6 +442,9 @@ unsigned Renderer::Impl::drawBloom(unsigned source) {
     fullscreen(bloomProgram,bloomPrefilter.fbo,(w+1)/2,(h+1)/2);
     gl.UseProgram(bloomBlurProgram);
     sampler(bloomBlurProgram,"source",bloomPrefilter.texture,0);
+    gl.Uniform2f(uniform(bloomBlurProgram,"sunUV"),u,v);
+    vector(bloomBlurProgram,"solarTint",rgb(environment.sunColor));
+    scalar(bloomBlurProgram,"lensAspect",float(outputWidth)/float(outputHeight));
     scalar(bloomBlurProgram,"quality",float(settings().bloom));
     const float opticalScale=float(outputHeight)/1080.f;
     gl.Uniform2f(uniform(bloomBlurProgram,"pixel"),std::max(opticalScale/float(outputWidth),1.f/float(postWidth)),

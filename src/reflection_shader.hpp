@@ -23,7 +23,16 @@ uniform float worldSunIntensity;
 #ifdef JSD_IRRADIANCE_ATLAS
 uniform sampler2D bakedIrradiance;
 uniform vec3 irradianceOrigin,irradianceInvSpacing,irradianceCells;
-uniform float irradianceStrength;
+uniform float irradianceStrength,irradianceWidth;
+float overheadCover(vec3 world){
+ if(irradianceStrength<=0.||irradianceWidth<=0.)return 0.;
+ vec2 f=(world.xz-irradianceOrigin.xz)*irradianceInvSpacing.xz/(irradianceCells.xz-1.);
+ if(any(lessThan(f,vec2(0)))||any(greaterThan(f,vec2(1))))return 0.;
+ vec2 uv=vec2(f.x,(irradianceCells.z+f.y*irradianceWidth)/(irradianceCells.z+irradianceWidth));
+ vec2 mask=textureLod(bakedIrradiance,uv,0.).rg;
+ float gap=irradianceOrigin.y+mask.x*irradianceCells.y/(max(mask.y,.01)*irradianceInvSpacing.y)-world.y;
+ return mask.y*smoothstep(1.45,3.8,gap)*(1.-smoothstep(14.,38.,gap));
+}
 vec3 volumeDiffuse(vec3 world,vec3 normal){
  if(irradianceStrength<=0.)return vec3(0);
  vec3 cell=(world+normal*2.-irradianceOrigin)*irradianceInvSpacing;
@@ -34,8 +43,14 @@ vec3 volumeDiffuse(vec3 world,vec3 normal){
  float layer=floor(p.y),height=irradianceCells.y*irradianceCells.z;
  vec2 uv=vec2((p.x+.5)/irradianceCells.x,(p.z+.5+layer*irradianceCells.z)/height);
  float next=(p.z+.5+min(layer+1.,irradianceCells.y-1.)*irradianceCells.z)/height;
+ vec2 uv2=vec2(uv.x,next);
+ if(irradianceWidth!=0.){
+  vec2 extent=vec2(abs(irradianceWidth),irradianceCells.z+abs(irradianceWidth));
+  uv=(p.xz+.5+vec2(layer*irradianceCells.x,0.))/extent;
+  uv2=uv+vec2(min(1.,irradianceCells.y-1.-layer)*irradianceCells.x/extent.x,0.);
+ }
  return mix(textureLod(bakedIrradiance,uv,0.).rgb,
-     textureLod(bakedIrradiance,vec2(uv.x,next),0.).rgb,fract(p.y))*
+     textureLod(bakedIrradiance,uv2,0.).rgb,fract(p.y))*
      (irradianceStrength*border*(.74+.26*clamp(1.-normal.y,0.,1.)));
 }
 #endif
@@ -209,7 +224,9 @@ void main(){
   vec3 vw=normalize(mat3(invView)*v);
   vec3 indirect=indirectLighting(albedo.rgb,nw,vw,rough,metal,world,surface.z,coat,coatRough,indirectSpecular,true,probeSpecularOnly);
 #ifdef JSD_IRRADIANCE_ATLAS
-  indirect+=volumeDiffuse(world,nw)*albedo.rgb*((1.-metal)*surface.z);
+  float cover=overheadCover(world);
+  indirect*=1.-cover*mix(.64,.34,clamp(metal+coat,0.,1.));
+  indirect+=volumeDiffuse(world,nw)*albedo.rgb*((1.-metal)*surface.z*(1.-cover*.22));
 #endif
   vec3 result=base+indirect*ao;
   outputColor=vec4(clamp(result,vec3(0),vec3(60000)),1);return;

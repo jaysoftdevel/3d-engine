@@ -202,6 +202,35 @@ void postProcessingGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
           "Ultra uses the extended scatter footprint without adding a full-screen pass");
     check(bloomFrame(Quality::Ultra,0.f).rgba==bloomFrame(Quality::Off,0.f).rgba,
           "Ultra leaves sub-threshold scene colors unchanged");
+    // The solar disc projects left of centre. Measure the opposite half, beyond
+    // the local blur footprint. A bright obstruction keeps HDR radiance high so
+    // the depth test alone must reject the displaced lens reflection.
+    const auto solarFrame=[&](bool blocked,float bloomScale) {
+        auto daylight=env;
+        daylight.sunDirection=normalized(V3{.36f,.18f,1.f});
+        daylight.sunIntensity=2.8f;
+        daylight.explicitSunDisc=true;
+        daylight.bloomScale=bloomScale;
+        auto obstruction=lamp;
+        obstruction.emissive={12,12,12,1};
+        renderer.begin(camera,daylight);
+        if (blocked) renderer.submit({box,{camera.position+daylight.sunDirection*8.f,{1,1,1},0.f},obstruction,7});
+        renderer.end();
+        return capture();
+    };
+    chart.bloom=Quality::Ultra;
+    chart.exposureCompensation=0.f;
+    renderer.setSettings(chart);
+    const auto ghostPixels=[&](bool blocked) {
+        const auto lit=solarFrame(blocked,1.f),plain=solarFrame(blocked,0.f);
+        unsigned changed=0;
+        for (int y=0;y<lit.height;++y)
+            for (int x=lit.width*11/20;x<lit.width;++x)
+                changed+=luma(lit,x,y)>luma(plain,x,y)+3;
+        return changed;
+    };
+    check(ghostPixels(false)>20 && ghostPixels(true)==0,
+          "Solar lens reflections appear off-axis and vanish behind a bright opaque obstruction");
     chart.illuminationQuality=Quality::Ultra;
     chart.autoExposure=true;
     chart.exposureCompensation=0.f;

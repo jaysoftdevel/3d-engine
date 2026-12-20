@@ -66,7 +66,7 @@ struct Renderer::Impl {
     std::vector<Light> lights;
     std::optional<Terrain> ground;
     std::vector<ParticleSprite> sprites;
-    std::vector<Vertex> extraGeometry;
+    std::vector<Vertex> extraGeometry,tireVertices,mistVertices,glowVertices;
     std::vector<TireDecal> tireMarks;
     std::vector<std::vector<SurfaceMark>> damage;
     std::vector<dx11::UiVertex> ui;

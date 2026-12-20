@@ -3,6 +3,7 @@
 #include "scene_frame.hpp"
 #include "dxr_city.hpp"
 #include "dlss.hpp"
+#include "fsr2.hpp"
 #include "scene_order.hpp"
 #include "pipeline_cache.hpp"
 
@@ -74,6 +75,7 @@ struct RenderQueue {
     std::vector<Sprite> sprites;
     std::vector<FogRegion> fogRegions;
     unsigned lightSpriteStart{};
+    bool nearbyReceiver{},contactLight{};
     void reset() {
         instances.clear();
         lights.clear();
@@ -87,12 +89,15 @@ struct RenderQueue {
         sprites.clear();
         fogRegions.clear();
         lightSpriteStart=0;
+        nearbyReceiver=contactLight=false;
     }
 };
 struct FrameScratch {
     RenderQueue queue;
     std::vector<Candidate> candidates;
+    std::vector<unsigned> movingCandidates;
     SceneOrder order;
+    OpaqueBatchOrder<Batch> opaqueOrder;
     std::vector<std::array<Float4,3>> packedDecals;
     std::vector<Uint4> damage;
     std::vector<detail::ProjectedLight> projectedLights;
@@ -130,6 +135,8 @@ struct SceneState {
     SceneTargets scene,preview;
     DxrCity dxrCity;
     Dlss dlss;
+    Fsr2 fsr2;
+    bool fsrFrame{},preferFsr{};
     ColorTarget dlssMotionTarget;
     bool dlssFrame{},dxrSurface{},dxrBlocked{},dlssBlocked{};
     ComPtr<ID3D12PipelineState> dlssVelocity,dlssPublish,dxrTrace;
@@ -156,7 +163,7 @@ struct SceneState {
     std::array<ComPtr<ID3D12PipelineState>,8> reflectionSurfacePipelines;
     std::array<ComPtr<ID3D12PipelineState>,4> shadowPipelines;
     std::array<ComPtr<ID3D12PipelineState>,2> particlePipelines;
-    ComPtr<ID3D12PipelineState> sky,bloomPrefilter,bloom,resolve,integrateFog;
+    ComPtr<ID3D12PipelineState> sky,bloomPrefilter,bloom,resolve,resolveHdr10,integrateFog;
     FrameScratch scratch;
     TemporalState temporal;
     ComPtr<ID3D12PipelineState> temporalResolve,motionResolve;

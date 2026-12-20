@@ -43,7 +43,11 @@ Simulation is CPU based and capped at 65,536 particles per emitter. Updates acce
 
 ## Renderer-level sprites
 
-`renderer.particles(span<gfx::ParticleSprite>)` accepts world position, velocity, linear HDR color, size, rotation, stretch, softness, age and `ParticleStyle::{Dust,Steam,Spark,Sand}`. It copies instances into the current frame. Dust/steam use procedural 3D-noise opacity, sparks stretch along projected velocity and emit HDR color, sand uses compact granular billboards. A copied opaque scene-depth texture avoids framebuffer feedback while fading intersections. One instanced GPU draw handles all sprite styles. Sprites do not cast shadows or self-shadow; steam is not a fluid simulation. Reactive masks limit TAA trails at translucent edges. There is no GPU compute simulation or sorting/OIT guarantee for intersecting translucent plumes.
+`renderer.particles(span<gfx::ParticleSprite>)` accepts world position, velocity, linear HDR color, size, rotation, stretch, softness, age and style. It copies submissions into the current frame. The available styles are dust, steam, sparks, sand, light, chips, water drops, water mist, smoke, rain and prelit rain. Dust, steam and smoke can use procedural noise. Sparks stretch along their projected velocity and emit HDR color.
+
+When `flight` is set, supply the launch position, initial velocity and current flight time. The renderer evaluates motion, ground contact, opacity and expansion once per sprite. Culling, transparent sorting and drawing use the same result. Reusing the launch data at the same time reproduces the same trajectory. The OpenGL and Direct3D 12 vertex shaders receive four vectors per visible sprite, totaling 64 bytes. They expand the sprite into a camera-facing quad.
+
+Choose `ParticleStyle::Rain` for dynamically lit streaks. For `ParticleStyle::PrelitRain`, supply the final linear color along with the velocity and stretch. Opaque depth still occludes the streak. Several visible layers may require separate draws to preserve the order of spray, glass and lights. Sprites do not cast shadows or self-shadow.
 
 ## Cinematic camera
 

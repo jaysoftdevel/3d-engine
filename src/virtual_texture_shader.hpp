@@ -59,8 +59,8 @@ VirtualSample vtAddress(vec2 uv,vec2 dx,vec2 dy,bool feedback){
 void prepareVirtualSurface(vec3 n){
     ivec2 pixel=ivec2(gl_FragCoord.xy)&ivec2(7);
     bool feedback=vtFeedbackPhase!=0&&pixel.x+pixel.y*8==vtFeedbackPhase-1;
-    if(textureProjection==0){
-        vec2 uv=texcoord*textureScale;
+    if(textureProjection!=1){
+        vec2 uv=materialUV*textureScale;
         vtWeights=vec3(1,0,0);
         vtCoords[0]=vtAddress(uv,dFdx(uv),dFdy(uv),feedback);
         return;

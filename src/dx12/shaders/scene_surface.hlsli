@@ -245,6 +245,14 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     Instance d = instances[input.instance];
     float3 geometricNormal = normalizeOr(input.normal, float3(0, 1, 0));
     if (!frontFace && (d.modes.w & 1) != 0) geometricNormal = -geometricNormal;
+    float retained = 0.0;
+    [branch] if (d.modes.y >= 2u) {
+        PavingField paving = pavingField(input.world, input.uv.x, input.uv.y, d.modes.y == 2u);
+        input.uv = float2(paving.u, paving.v);
+        input.color.rgb *= paving.tone;
+        retained = paving.retention;
+        d.modes.y = 0u; // Reuse ordinary UV filtering and tangent reconstruction.
+    }
     float2 uv = input.uv * d.mapping.x;
     float roomGlow;
     sampledRoom(input, d, uv, roomGlow);
@@ -268,7 +276,8 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(d.images.z)];
         orm = sampleMap(map, input, d, geometricNormal, uv);
     }
-    float rough = clamp(d.surface.x * orm.g, 0.07, 1.0);
+    orm.a = saturate(orm.a + retained);
+    float rough = clamp(d.surface.x * saturate(orm.g - 0.22 * retained), 0.07, 1.0);
     float metallic = saturate(d.surface.y * orm.b);
     float occlusion = lerp(1.0, orm.r, d.surface.z);
     float drainage = lerp(0.74, 1.0, smoothstep(0.45, 0.96, abs(geometricNormal.y)));
@@ -387,11 +396,19 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         float3 ambientMap = image.SampleLevel(panoramaSampler, panoramaUv(normal), max(0.0, panorama.w - 1.0)).rgb;
         ambient = lerp(ambient, min(ambientMap, 4.0), panorama.z * 0.58);
     }
-    float3 irradiance = (ambient * diffuse + volumeDiffuse(input.world, normal) *
-        ((1.0 - metallic) * occlusion)) * baseLinear;
+    // Block the low-frequency sky, preserving direct lamps, sun shadow maps
+    // and emissive surfaces. A local bounce can still light an underpass.
+    float cover = 0.0;
+    [branch] if (irradianceResources.x != noImage && irradianceInvSpacing.w > 0) {
+        Texture2D<float4> grid = ResourceDescriptorHeap[irradianceResources.x];
+        cover = overheadCover(grid, clampSampler, input.world, irradianceOrigin.xyz,
+            irradianceInvSpacing, irradianceResources.yzw);
+    }
+    float3 irradiance = (ambient * (diffuse * (1.0 - cover * 0.64)) + volumeDiffuse(input.world, normal) *
+        ((1.0 - metallic) * occlusion * (1.0 - cover * 0.22))) * baseLinear;
     float facing = saturate(dot(view, normal));
     bool glass = d.modes.x == 2 && d.glass.x > 0.0;
-    float indirect = skyAmbient.a * d.mapping.w * occlusion * 0.55;
+    float indirect = skyAmbient.a * d.mapping.w * occlusion * 0.55 * (1.0 - cover * 0.34);
     float3 reflected = 0;
     float3 receiverNormal = normal;
     float receiverRoughness = rough;
@@ -428,16 +445,29 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         }
     }
     [branch] if (sunColorIntensity.a != 0.0 && (dot(normal, sunDirection.xyz) > -d.mapping.z * 0.6 || d.optics.z > 0.0)) {
-        float shadowFactor = (d.modes.w & 2) != 0 ?
-            min(sunVisibility(input.world, geometricNormal), sunContactVisibility(input.world, geometricNormal)) : 1.0;
+        float shadowFactor = 1.0;
+        [branch] if ((d.modes.w & 2u) != 0u) {
+            float nearWeight;
+            shadowFactor = sunVisibility(input.world, geometricNormal, nearWeight);
+            // Jittered screen depth can paint a second, crawling tyre edge on
+            // the road. Fade contacts back in on walls and beyond the near map.
+            float contactWeight = 1.0 - nearWeight * smoothstep(0.57, 0.82, geometricNormal.y);
+            // At four taps the darkest attainable contact factor is 0.112.
+            [branch] if (contactWeight > 0.0 && (shadowResources.z < 2u || shadowFactor > 0.112))
+                shadowFactor = min(shadowFactor,
+                    lerp(1.0, sunContactVisibility(input.world, geometricNormal), contactWeight));
 #if defined(JSD_DXR)
-        [branch] if ((d.modes.w & 2u) != 0u && d.modes.x < 2u)
-            shadowFactor = citySunVisibility(input.world, geometricNormal, shadowFactor, Cutout || d.optics.z > 0.0);
+            [branch] if (d.modes.x < 2u)
+                shadowFactor = citySunVisibility(input.world, geometricNormal, shadowFactor, nearWeight,
+                    Cutout || d.optics.z > 0.0);
 #endif
+        }
         float sunVariance = min(0.2, 0.46 * sunDirection.w);
         float3 sunResponse = surfaceReflectance(normal, coatNormal, uvTangent, d.optics.y, view,
             sunDirection.xyz, sunDirection.xyz, baseLinear, metallic, saturate(roughAlpha + sunVariance),
             coat, saturate(coatAlpha + sunVariance), d.mapping.z, pavementPool);
+        sunResponse += solarGlint(normal, coatNormal, view, sunDirection.xyz, roughAlpha, metallic,
+            coat, coatAlpha, glass ? 1.0 : pane, sunDirection.w);
         sunResponse += thinScatter(d, dot(normal, sunDirection.xyz), baseLinear);
         irradiance += sunResponse * sunColorIntensity.rgb * sunColorIntensity.a * shadowFactor;
     }
@@ -469,8 +499,16 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
             (dot(light.emitter.xyz, light.emitter.xyz) + dot(light.emitterCross.xyz, light.emitterCross.xyz)) / 3.0;
         weight *= light.shape.z > 0.5 ? 1.0 / max(0.08, squared + sourceSquared) : 0.11;
         if (weight <= (lowBeam ? 0.000001 : 0.00001)) continue;
-        if ((d.modes.w & 2) != 0)
-            weight *= localContactVisibility(input.world, geometricNormal, towards, distanceMetres, light.emitter.w);
+        [branch] if ((d.modes.w & 2u) != 0u && light.emitter.w >= 0.08 && sceneFeatures.y != 0u) {
+            // Keep the emitter and specular response even when its local
+            // shadow is too faint to warrant another depth march.
+            float energy = max(light.colorIntensity.r, max(light.colorIntensity.g, light.colorIntensity.b)) *
+                light.colorIntensity.a * weight;
+            float contact = shadowResources.z != 0u && !lowBeam ? smoothstep(0.001, 0.008, energy) : 1.0;
+            [branch] if (contact > 0.0)
+                weight *= lerp(1.0, localContactVisibility(input.world, geometricNormal, towards,
+                    distanceMetres, light.emitter.w), contact);
+        }
         // The highlight follows the emitter shape. Its remaining radius rounds the edge of the source.
         float3 highlight = towards;
         float emitterDistance = distanceMetres;
@@ -497,6 +535,15 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
             distantEmissionScale(dot(delta, delta), max(length(surfaceX), length(surfaceY)), upVector.w) : 1.0;
         emitted *= sampleMapFiltered(image, input, d, geometricNormal, uv, footprint).rgb;
     }
+    if ((d.modes.w & 8192u) != 0u) {
+    float3 inkBase=baseLinear;
+    float inkKey=dot(irradiance,float3(.2126,.7152,.0722))/max(.05,dot(inkBase,float3(.2126,.7152,.0722)))+0.0;
+    float inkFace=abs(dot(geometricNormal,view));
+    float band=.22+.40*smoothstep(.22,.27,inkKey)+.49*smoothstep(.66,.73,inkKey)+.22*smoothstep(1.34,1.42,inkKey);
+    float contour=smoothstep(.175,.275,inkFace);
+    float3 tintBand=lerp(float3(.56,.59,.85),float3(1.13,1.01,.92),smoothstep(.20,.75,inkKey));
+    irradiance=inkBase*tintBand*band*(.065+.935*contour)+float3(.014,.02,.055)*(1.-contour);
+}
     irradiance = (irradiance + emitted * (1.0 - pane)) * roomGlow;
     float finalAlpha = 1.0;
     if (d.modes.x >= 2) {

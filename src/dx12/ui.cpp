@@ -37,7 +37,7 @@ Overlay::Overlay(Device& gpu):gpu_(gpu) {
     };
     D3D12_ROOT_PARAMETER1 parameters[3]{};
     parameters[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[0].Constants={0,0,3};
+    parameters[0].Constants={0,0,4};
     parameters[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
     for (unsigned i=1;i<3;++i) {
         parameters[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -93,7 +93,7 @@ Overlay::Overlay(Device& gpu):gpu_(gpu) {
     pipeline.SampleMask=~0u;
     pipeline.SampleDesc.Count=1;
     pipeline.NumRenderTargets=1;
-    pipeline.RTVFormats[0]=outputFormat;
+    pipeline.RTVFormats[0]=gpu_.hdr10()?DXGI_FORMAT_R10G10B10A2_UNORM:outputFormat;
 
     auto& blend=pipeline.BlendState.RenderTarget[0];
     blend.BlendEnable=TRUE;
@@ -152,8 +152,8 @@ ID3D12GraphicsCommandList* Overlay::bind(ID3D12PipelineState* pipeline,Descripto
     commands->SetDescriptorHeaps(1,&heap);
     commands->SetGraphicsRootSignature(root_.Get());
     const std::uint32_t constants[]{std::bit_cast<std::uint32_t>(logicalWidth_),
-        std::bit_cast<std::uint32_t>(logicalHeight_),std::uint32_t(shell_)};
-    commands->SetGraphicsRoot32BitConstants(0,3,constants,0);
+        std::bit_cast<std::uint32_t>(logicalHeight_),std::uint32_t(shell_),std::uint32_t(gpu_.hdr10())};
+    commands->SetGraphicsRoot32BitConstants(0,4,constants,0);
     commands->SetGraphicsRootDescriptorTable(1,(source?source:empty_).gpu);
     commands->SetGraphicsRootDescriptorTable(2,(splash?splash:empty_).gpu);
     return commands;

@@ -101,6 +101,51 @@ void cityAndGlass() {
     require(order.indices.size()==1 && order.indices[0]==0,"Invalid glass-only frame");
 }
 
+void opaqueQueues() {
+    struct Draw { float nearDepth; unsigned pipeline,first,count; };
+    rf::gfx::dx12::OpaqueBatchOrder<Draw> order;
+    const auto compare=[&](std::vector<Draw> input) {
+        auto expected=input;
+        std::ranges::sort(expected,[](const Draw& a,const Draw& b){ return opaqueBatchBefore(a,b); });
+        order.sort(input);
+        require(std::ranges::equal(input,expected,[](const Draw& a,const Draw& b) {
+            return std::bit_cast<unsigned>(a.nearDepth)==std::bit_cast<unsigned>(b.nearDepth) &&
+                a.pipeline==b.pipeline && a.first==b.first && a.count==b.count;
+        }),"Opaque queue disagrees with depth, pipeline or instance order");
+    };
+
+    // Exercise every pipeline and ties at both digit boundaries. Reuse
+    // the same scratch across city, empty, preview and full-size frames.
+    constexpr std::array depths{1u,0x3f800000u,0x3f8007ffu,0x3f800800u,
+        0x3f87ffffu,0x3f880000u,0x7f7fffffu};
+    std::vector<Draw> city;
+    unsigned first=0;
+    for (unsigned i=0;i<20000u;++i) {
+        const auto bits=i%3u?depths[i%depths.size()]:1u+((i*2654435761u)%0x7f7fffffu);
+        const auto count=1u+i%13u;
+        city.push_back({std::bit_cast<float>(bits),i%16u,first,count});
+        first+=count;
+    }
+    compare(city);
+    compare({});
+    for (const auto size:{1u,1023u,1024u,4097u,20000u}) compare({city.begin(),city.begin()+size});
+
+    // Invalid radix inputs must retain comparator behavior even when
+    // discovered at the end of an otherwise valid queue.
+    city.resize(2048);
+    const auto tail=city.back();
+    for (auto bits:{0u,0x80000000u,0xbf800000u,0x7f800000u,0x7fc00000u}) {
+        city.back().nearDepth=std::bit_cast<float>(bits);
+        compare(city);
+    }
+    city.back()=tail;
+    city.back().pipeline=16u;
+    compare(city);
+    city.back()=tail;
+    std::ranges::reverse(city);
+    compare(city);
+}
+
 void opaqueDepth() {
     std::vector<Batch> batches;
     for (unsigned i=0;i<1024;++i)
@@ -122,5 +167,6 @@ int main() {
     cascades();
     cityAndGlass();
     opaqueDepth();
-    std::cout<<"DX12 scene order passed 127 cascade layouts, 20000 mixed draws and depth bands\n";
+    opaqueQueues();
+    std::cout<<"DX12 scene order passed 127 cascade layouts, 20000 mixed draws, depth bands and opaque queue equivalence\n";
 }

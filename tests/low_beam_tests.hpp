@@ -15,7 +15,7 @@ void lowBeamGraphicsTests(Renderer& renderer,Check check) {
     Environment dark;
     dark.skyColor=dark.groundColor={0.f,0.f,0.f,1.f};
     dark.sunIntensity=dark.ambientIntensity=dark.fogDensity=0.f;
-    const Camera camera{{0.f,10.f,-15.f},rf::normalized(V3{0.f,-10.f,54.f}),47.f,.08f,std::nullopt};
+    Camera camera{{0.f,10.f,-15.f},rf::normalized(V3{0.f,-10.f,54.f}),47.f,.08f,std::nullopt};
     Material surface{{.57f,.57f,.57f,1.f}};
     surface.roughness=.83f;
     const auto render=[&](SpotPattern pattern,bool wall,bool enabled) {
@@ -54,6 +54,20 @@ void lowBeamGraphicsTests(Renderer& renderer,Check check) {
         "The low-beam hotspot reaches the lane ahead with minimal spill outside the road");
     check(sample(traffic,lane)>sample(off,lane)+7.f && sample(traffic,lane)<sample(player,lane)*.78f,
         "The cheaper traffic projector keeps its ground beam with reduced illumination");
+
+    // A perpendicular target resolves the vertical profile without the
+    // subpixel footprint of distant pavement. The 50% ray from a 76 cm
+    // mount meets level ground near 52 m, up from 41.6 m.
+    camera={{0.f,.45f,47.f},{0.f,0.f,1.f},45.f,.08f,std::nullopt};
+    renderer.resetHistory();
+    renderer.begin(camera,dark);
+    renderer.primitive(Primitive::Box,{{0.f,.7f,52.1f},{8.f,3.8f,.2f},0.f},surface);
+    renderer.light(lowBeamLightCandela({0.f,.76f,0.f},{0.f,-.0088f,1.f},11600.f,195.f,{1.f,.92f,.77f,1.f}));
+    renderer.end();
+    const auto target=renderer.captureRgba();
+    const auto level=[&](float height) { return sample(target,{0.f,height,52.f}); };
+    check(level(-.18f)>level(0.f)+3.f && level(0.f)>level(.16f)+3.f && level(.16f)>level(.45f)+2.f &&
+        level(1.65f)<5.f,"The extended low beam rolls off progressively at 52 metres and stays below eye level");
     renderer.setSettings(previous);
 }
 

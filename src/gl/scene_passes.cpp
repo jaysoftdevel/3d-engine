@@ -7,7 +7,7 @@ using namespace vl;
 unsigned Renderer::Impl::drawTransparency(unsigned source) {
     if (transparentOrder.empty() && particleCommands.empty()) return source;
     prepareParticles();
-    if (transparentOrder.empty() && particleDepthOrder.empty()) return source;
+    if (transparentOrder.empty() && particleOrder.empty()) return source;
 
     const bool colorChanged=transparentColor!=source;
     if (colorChanged) {
@@ -15,7 +15,7 @@ unsigned Renderer::Impl::drawTransparency(unsigned source) {
         gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,source,0);
         transparentColor=source;
     }
-    if (particleColorFbo || !particleDepthOrder.empty()) {
+    if (particleColorFbo || !particleOrder.empty()) {
         const bool create=particleColorFbo==0;
         if (create) gl.GenFramebuffers(1,&particleColorFbo);
         if (create || colorChanged) {
@@ -30,6 +30,19 @@ unsigned Renderer::Impl::drawTransparency(unsigned source) {
     gl.DepthMask(0);
     gl.Enable(GL_BLEND);
 
+    // Write the reactive channel while shading transparent triangles.
+    // Custom shader replacements may omit this output, so keep the
+    // compatibility draw for them. Particles already write their own mask.
+    const bool maskNeeded=!transparentOrder.empty() &&
+        (settings().antiAliasing==AntiAliasing::TAA || motionTarget.fbo);
+    const bool inlineMask=maskNeeded && !customMaterialShader && caps.perAttachmentBlend;
+    const auto outputs=[&](bool oit) {
+        const unsigned targets[]{GL_COLOR_ATTACHMENT0,oit?GL_COLOR_ATTACHMENT0+1u:0u,
+                                 GL_COLOR_ATTACHMENT0+(oit?2u:1u)};
+        gl.DrawBuffers(inlineMask?3:oit?2:1,targets);
+        if (inlineMask) gl.BlendFunci(2,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+    };
+    if (inlineMask) gl.ColorMaski(2,0,0,0,1);
     const bool weighted=orderIndependent();
     const bool refracting=refractionActive();
     const std::span<const std::size_t> meshes=transparentOrder;
@@ -67,6 +80,7 @@ unsigned Renderer::Impl::drawTransparency(unsigned source) {
         gl.Enable(0x0C11); // GL_SCISSOR_TEST
         gl.Scissor(x0,y0,x1-x0,y1-y0);
         gl.BindFramebuffer(GL_FRAMEBUFFER,oitFbo);
+        outputs(true);
         const float cleared[4]{0,0,0,0}, uncovered[4]{1,1,1,1};
         gl.ClearBufferfv(0x1800,0,cleared);
         gl.ClearBufferfv(0x1800,1,uncovered);
@@ -87,9 +101,9 @@ unsigned Renderer::Impl::drawTransparency(unsigned source) {
     };
     // Composite each weighted group at its position among the ordered glass, glow and spray layers.
     std::size_t mesh=0,particle=0;
-    while (mesh<meshes.size() || particle<particleDepthOrder.size()) {
+    while (mesh<meshes.size() || particle<particleOrder.size()) {
         const auto meshFirst=[&] {
-            return mesh<meshes.size() && (particle==particleDepthOrder.size() || meshDepth(mesh)>=particleDepthOrder[particle]);
+            return mesh<meshes.size() && (particle==particleOrder.size() || meshDepth(mesh)>=particleOrder[particle].first);
         };
         if (meshFirst()) {
             const auto first=mesh++;
@@ -100,18 +114,19 @@ unsigned Renderer::Impl::drawTransparency(unsigned source) {
             if (groupWeighted) drawWeighted(group);
             else {
                 gl.BindFramebuffer(GL_FRAMEBUFFER,transparentFbo);
-                gl.DrawBuffer(GL_COLOR_ATTACHMENT0);
+                outputs(false);
                 drawCommands(surfaceProgram(),vp,false,true,false,group);
             }
         } else {
             const auto first=particle++;
-            while (particle<particleDepthOrder.size() && !meshFirst()) ++particle;
+            while (particle<particleOrder.size() && !meshFirst()) ++particle;
             drawParticles(first,particle-first);
         }
     }
 
     gl.Disable(GL_BLEND);
-    if (!transparentOrder.empty() && (settings().antiAliasing==AntiAliasing::TAA || motionTarget.fbo)) {
+    if (inlineMask) gl.ColorMaski(2,1,1,1,1);
+    if (maskNeeded && !inlineMask) {
         gl.BindFramebuffer(GL_FRAMEBUFFER,sceneFbo);
         const unsigned reactiveOutputs[]{0,0,GL_COLOR_ATTACHMENT0+2};
         gl.DrawBuffers(3,reactiveOutputs);
@@ -198,7 +213,7 @@ void Renderer::Impl::drawOpaqueScene(float farDistance) {
     gl.DepthMask(0);
     gl.UseProgram(skyProgram);
     matrix(skyProgram, "invProjection", invProjection);
-    matrix(skyProgram, "invView", inverse(view));
+    matrix(skyProgram, "invView", cameraInverseView);
     matrix(skyProgram, "previousVP", previousVP);
     scalar(skyProgram, "farDistance", farDistance);
     matrix(skyProgram,"starOrientation",environment.stars.orientation);
@@ -219,7 +234,6 @@ void Renderer::Impl::drawOpaqueScene(float farDistance) {
     scalar(skyProgram, "cloudDensity", environment.atmosphere.cloudDensity);
     scalar(skyProgram, "cloudBase", environment.atmosphere.cloudBase);
     scalar(skyProgram, "cloudThickness", environment.atmosphere.cloudThickness);
-    bind(skyProgram, "noiseVolume", noiseVolume, 1, 0x806F);
     // The sky shader only writes color, normal, surface and motion. Leave the other targets at their clear values.
     gl.DrawBuffers(std::min(colorCount,4),outputs);
     fullscreen(skyProgram, msaaFbo ? msaaFbo : sceneFbo);
@@ -291,7 +305,7 @@ unsigned Renderer::Impl::lightOpaqueScene() {
     sampler(lightingProgram,"directFiltered",directHistory[directIndex].texture,8);
     integer(lightingProgram,"denoiseDirect",stats.directLightFiltered);
     projectionTerms(lightingProgram);
-    matrix(lightingProgram, "view", view);matrix(lightingProgram,"invView",inverse(view));
+    matrix(lightingProgram, "view", view);matrix(lightingProgram,"invView",cameraInverseView);
     sampler(lightingProgram,"albedoMap",sceneAlbedo,6);
     bindAdvanced(lightingProgram);bindProbe(lightingProgram);
     // The world radiance volume's sampler needs a unit of its own even while unused; unit 17 is beyond the sixteen above.
@@ -303,6 +317,7 @@ unsigned Renderer::Impl::lightOpaqueScene() {
         sampler(lightingProgram,"bakedIrradiance",active?texture->second.object:0,18);
         scalar(lightingProgram,"irradianceStrength",active?volume.strength:0.f);
         if (active) {
+            scalar(lightingProgram,"irradianceWidth",volume.packedWidth());
             vector(lightingProgram,"irradianceOrigin",volume.origin);
             vector(lightingProgram,"irradianceInvSpacing",
                 {1.f/volume.spacing.x,1.f/volume.spacing.y,1.f/volume.spacing.z});

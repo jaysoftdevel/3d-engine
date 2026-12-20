@@ -1,0 +1,26 @@
+set(JSD_FSR2_ROOT "$ENV{JSD_FSR2_ROOT}" CACHE PATH "Optional AMD FidelityFX FSR 2.2 x64 SDK root")
+
+function(jsd_enable_fsr2 objects shared static)
+    if(NOT JSD_FSR2_ROOT)
+        return()
+    endif()
+    set(api "${JSD_FSR2_ROOT}/src/ffx-fsr2-api")
+    if(NOT EXISTS "${api}/dx12/ffx_fsr2_dx12.h" OR NOT EXISTS "${api}/ffx_fsr2.h")
+        message(FATAL_ERROR "JSD_FSR2_ROOT needs the AMD FSR 2.2 headers under src/ffx-fsr2-api")
+    endif()
+    target_include_directories(${objects} SYSTEM PRIVATE "${api}")
+    # Release libraries use the release CRT and iterator ABI.
+    target_compile_definitions(${objects} PRIVATE "$<$<NOT:$<CONFIG:Debug>>:JSD_HAS_FSR2=1>")
+    foreach(name ffx_fsr2_api_dx12_x64 ffx_fsr2_api_x64)
+        set(lib "${JSD_FSR2_ROOT}/lib/${name}.lib")
+        if(NOT EXISTS "${lib}")
+            message(FATAL_ERROR "Missing AMD FSR 2 library ${lib}")
+        endif()
+        foreach(target ${shared} ${static})
+            target_link_libraries(${target} PRIVATE
+                "$<BUILD_INTERFACE:$<$<NOT:$<CONFIG:Debug>>:${lib}>>"
+                "$<INSTALL_INTERFACE:$<$<NOT:$<CONFIG:Debug>>:${name}>>")
+        endforeach()
+    endforeach()
+    message(STATUS "AMD FSR 2 enabled for Direct3D 12 non-Debug builds")
+endfunction()

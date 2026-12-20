@@ -71,6 +71,7 @@ set(_jsd_scene_includes
     "${_jsd_shader_sources}/shaders/bloom_optics.inc"
     "${_jsd_shader_sources}/shaders/bloom_threshold.inc"
     "${_jsd_shader_sources}/shaders/light_distribution.inc"
+    "${_jsd_shader_sources}/shaders/celestial_model.inc"
     "${_jsd_shader_sources}/shaders/surface_weather.inc"
     "${_jsd_shader_sources}/shaders/emission_filter.inc"
     "${_jsd_shader_sources}/shaders/scene_fog.hlsli"
@@ -98,7 +99,7 @@ function(jsd_dxil file entry profile)
         set(_symbol "${entry}")
     endif()
     set(_result "${JSD_DX12_GENERATED}/${_symbol}.dxil")
-    set(_dependencies "${_jsd_shader_sources}/${file}")
+    set(_dependencies "${_jsd_shader_sources}/${file}" "${_jsd_shader_sources}/shaders/hdr10.hlsli")
     if(file STREQUAL "scene.hlsl")
         list(APPEND _dependencies ${_jsd_scene_includes})
     endif()

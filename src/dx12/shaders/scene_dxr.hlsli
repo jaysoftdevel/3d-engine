@@ -66,7 +66,7 @@ CityRayHit traceCity(float3 origin, float3 direction, uint mask, float coneSlope
     return hit;
 }
 
-float citySunVisibility(float3 world, float3 normal, float mapped, bool thin) {
+float citySunVisibility(float3 world, float3 normal, float mapped, float nearWeight, bool thin) {
     float cosine = dot(normal, sunDirection.xyz);
     [branch] if (rayResources.x == noImage || (rayResources.z & cityShadowMask) == 0u ||
         rayResources.w == 0u || sunColorIntensity.a <= 0.005 || cosine <= 0.0)
@@ -75,6 +75,14 @@ float citySunVisibility(float3 world, float3 normal, float mapped, bool thin) {
     float reach = float(rayResources.w);
     float fade = (1.0 - smoothstep(2.0 * reach, 3.0 * reach, distanceMetres)) *
         smoothstep(0.0, 0.075, cosine);
+    if (shadowResources.z != 0u) {
+        // A high sun and full near-map coverage already resolve the nearby
+        // caster geometry at street scale. A proxy box there can fill real
+        // gaps under balconies. Keep rays for long shadows and map borders.
+        float mappedAuthority = nearWeight * smoothstep(0.31, 0.60, sunDirection.y);
+        float limit = shadowResources.z == 1u ? 210.0 : shadowResources.z == 2u ? 158.0 : 126.0;
+        fade *= (1.0 - mappedAuthority) * (1.0 - smoothstep(limit * 0.72, limit, distanceMetres));
+    }
     float strength = (thin ? 0.63 : 0.90) * fade;
     // Skip traversal if even a fully opaque hit cannot affect this pixel.
     [branch] if (mapped <= 1.0 - strength) return mapped;

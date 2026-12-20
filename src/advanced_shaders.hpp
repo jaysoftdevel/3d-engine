@@ -278,7 +278,7 @@ vec2 edgeEnd(vec2 start,vec2 direction,float midpoint,float threshold,float side
 }
 vec2 edgeOffset(float m,float r,float l,float s,float n){
  float low=min(m,min(min(r,l),min(s,n))),high=max(m,max(max(r,l),max(s,n)));
- float range=high-low,threshold=max(.032,high*.12);
+ float range=high-low,threshold=max(.025,high*.105);
  float contrast=smoothstep(threshold*.78,threshold*1.26,range);
  if(contrast<=0.)return vec2(0.);
 
@@ -321,14 +321,17 @@ void main(){
   if(any(notEqual(shift,vec2(0.))))center=clamp(center+texture(source,texcoord+shift).rgb-base,low,high);
  }
  float contrast=dot(high-low,vec3(.25,.5,.25));
- float amount=sharpening*(1.-.86*smoothstep(.07,.38,contrast));
+ float amount=sharpening*(1.-.94*smoothstep(.055,.32,contrast));
  color=vec4(clamp(center+(center-(a+b+c+d)*.25)*amount,low,high),1);
 })GLSL";
 #define JSD_BLOOM_RGB vec3
 #define JSD_BLOOM_UV vec2
 #define JSD_BLOOM_ARGUMENT
 #define JSD_BLOOM_PARAMETER
-#define JSD_BLOOM_SAMPLE(uv) texture(source, uv).rgb
+#define JSD_BLOOM_SAMPLE(uv) textureLod(source, uv, 0.).rgb
+#define JSD_BLOOM_VEC4 vec4
+#define JSD_BLOOM_DEPTH sampler2D
+#define JSD_BLOOM_SKY(uv) step(1.,textureGather(depthMap,uv))
 #define JSD_BLOOM_STRING(...) #__VA_ARGS__
 #define JSD_BLOOM_TEXT(...) JSD_BLOOM_STRING(__VA_ARGS__)
 #define JSD_BLOOM_SCATTER_TEXT(...) JSD_BLOOM_STRING(__VA_ARGS__)
@@ -340,6 +343,9 @@ inline constexpr char bloomOptics[] =
 #undef JSD_BLOOM_TEXT
 #undef JSD_BLOOM_STRING
 #undef JSD_BLOOM_SAMPLE
+#undef JSD_BLOOM_VEC4
+#undef JSD_BLOOM_DEPTH
+#undef JSD_BLOOM_SKY
 #undef JSD_BLOOM_PARAMETER
 #undef JSD_BLOOM_ARGUMENT
 #undef JSD_BLOOM_UV
@@ -348,17 +354,21 @@ inline constexpr char bloomOptics[] =
 inline const std::string bloom = std::string(R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source,exposureMap;uniform float threshold,exposureEV;
 uniform vec2 targetSize;uniform int autoExposure;
+uniform sampler2D sceneDepth;uniform vec4 solarAperture;uniform vec2 solarJitter;
 )GLSL")+bloomOptics+R"GLSL(
 void main(){
  vec2 size=vec2(textureSize(source,0));
  float exposure=exp2(exposureEV)*(autoExposure!=0?texelFetch(exposureMap,ivec2(0),0).r:1.);
+ float sunlight=0.;
+ if(solarAperture.w>0. && all(lessThan(gl_FragCoord.xy,vec2(1))))
+  sunlight=solarVisibility(sceneDepth,vec2(textureSize(sceneDepth,0)),solarJitter,solarAperture,size.x/size.y,exposure);
  vec2 scale=size/targetSize,begin=floor(gl_FragCoord.xy)*scale;
  vec3 sum=vec3(0);
  if(all(equal(size,targetSize*2.))){
   ivec2 origin=ivec2(begin);
   for(int y=0;y<2;++y)for(int x=0;x<2;++x)
    sum+=bloomHighlight(texelFetch(source,origin+ivec2(x,y),0).rgb,exposure,threshold);
-  color=vec4(sum*.25,1);
+  color=vec4(sum*.25,sunlight);
   return;
  }
  // Threshold discrete HDR texels before averaging to retain thin emitters.
@@ -369,12 +379,18 @@ void main(){
   vec2 coverage=min(end,tap+1.)-max(begin,tap);
   sum+=bloomHighlight(texelFetch(source,ivec2(tap),0).rgb,exposure,threshold)*coverage.x*coverage.y;
  }
- color=vec4(clamp(sum/(scale.x*scale.y),vec3(0),vec3(60000)),1);
+ color=vec4(clamp(sum/(scale.x*scale.y),vec3(0),vec3(60000)),sunlight);
 })GLSL";
 inline const std::string bloomBlur = std::string(R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source;uniform vec2 pixel;uniform float quality;
+uniform vec2 sunUV;uniform vec3 solarTint;uniform float lensAspect;
 )GLSL")+bloomOptics+R"GLSL(
-void main(){color=vec4(clamp(bloomScatter(texcoord,pixel,quality),vec3(0),vec3(60000)),1);}
+void main(){
+ vec3 halo=bloomScatter(texcoord,pixel,quality);
+ float sunlight=texelFetch(source,ivec2(0),0).a;
+ if(sunlight>0.)halo+=sunlight*solarFlare(texcoord,sunUV,solarTint,lensAspect);
+ color=vec4(clamp(halo,vec3(0),vec3(60000)),1);
+}
 )GLSL";
 inline const char *luminance = R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source,depthMap;uniform vec2 sceneJitter;

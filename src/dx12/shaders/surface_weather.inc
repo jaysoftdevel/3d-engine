@@ -1,4 +1,48 @@
 JSD_WEATHER_TEXT(
+// Fixed in metres, independent of mesh topology, mip residency and frame time.
+// Each lattice point supplies three independent channels in a single hash.
+JSD_WEATHER_VECTOR pavementKnot(float x, float z) {
+    uint key = uint(int(x)) * 0x9e3779b1u + uint(int(z)) * 0x85ebca77u;
+    key = (key ^ (key >> 16u)) * 0x7feb352du;
+    key = (key ^ (key >> 15u)) * 0x846ca68bu;
+    key ^= key >> 16u;
+    return JSD_WEATHER_VECTOR(float(key & 1023u), float((key >> 10u) & 1023u),
+        float((key >> 20u) & 1023u)) * (1.0 / 1023.0) - 0.5;
+}
+JSD_WEATHER_VECTOR pavementNoise(float x, float z) {
+    float a = floor(x), b = floor(z);
+    float u = smoothstep(0.0, 1.0, x - a), v = smoothstep(0.0, 1.0, z - b);
+    return JSD_WEATHER_MIX(
+        JSD_WEATHER_MIX(pavementKnot(a,b), pavementKnot(a+1.0,b), u),
+        JSD_WEATHER_MIX(pavementKnot(a,b+1.0), pavementKnot(a+1.0,b+1.0), u), v);
+}
+struct PavingField {
+    float u, v, tone, retention;
+};
+
+// Only the small mineral grains reuse a source map. The larger patches and
+// offsets have no tile boundary. Smooth derivatives also keep the normal
+// basis and the mip footprint continuous across independently streamed roads.
+PavingField pavingField(JSD_WEATHER_VECTOR p, float u, float v, bool asphalt) {
+    float x = 0.917 * p.x + 0.399 * p.z;
+    float z = 0.917 * p.z - 0.399 * p.x;
+    float height = asphalt ? 0.0 : p.y;
+    JSD_WEATHER_VECTOR bed = pavementNoise(x*0.109 + z*0.028 + height*0.051,
+                                          z*0.142 - x*0.041 + height*0.183);
+    x += bed.x * 1.38;
+    z += bed.y * 1.28;
+    JSD_WEATHER_VECTOR fine = pavementNoise(0.52*x - 0.243*z + height*0.119,
+                                            0.291*x + 0.62*z - height*0.324);
+    float fresh = smoothstep(0.18, 0.35, bed.z + 0.31*fine.z + 0.12*fine.y);
+    PavingField field;
+    // Keep fitted concrete joints and paint coordinates on their authored paths.
+    field.u = asphalt ? x + 0.24*fine.x : u;
+    field.v = asphalt ? z + 0.22*fine.y : v;
+    field.tone = 1.0 + 0.23*bed.y + 0.137*fine.z - 0.148*fresh;
+    field.retention = 0.28*bed.x + 0.23*fine.y - 0.11*fresh;
+    return field;
+}
+
 struct WaterFilm {
     float pooling;
     float darkening;
@@ -103,15 +147,20 @@ float pavementSpecular(JSD_WEATHER_VECTOR n, JSD_WEATHER_VECTOR v, JSD_WEATHER_V
     float nl = clamp(dot(n, light), 0.0, 1.0);
     float nv = clamp(dot(n, v), 0.001, 1.0);
     JSD_WEATHER_VECTOR across = cross(n, v);
-    float stretch = 1.55 * (1.0 - 0.56 * pooling);
+    // A grazing emitter leaves a longer streak in standing water. Keep
+    // normal-incidence highlights circular and the lobe area unchanged.
+    float grazing = 1.0 - nv;
+    float stretch = 1.32 + grazing * grazing * (0.66 + 1.28 * pooling);
     float ratio = 1.0 + stretch * dot(across, across);
     float tx = dot(h, across), ty = dot(h, cross(across, n));
     float slope = max(0.0, 1.0 - nh * nh + stretch * (tx*tx - ty*ty / ratio));
-    float narrow = max(0.043, alpha);
+    // Keep an antialiased core over a wider bank of wet aggregate.
+    float narrow = max(0.047 - 0.010 * pooling, alpha);
     float wide = min(1.0, narrow + 0.119);
     float a2 = narrow*narrow, b2 = wide*wide;
     float da = slope + nh*nh*a2, db = slope + nh*nh*b2;
-    float d = JSD_WEATHER_MIX(a2/(da*da), b2/(db*db), 0.43 - 0.19 * pooling) / 3.14159265;
+    float bank = 0.47 - 0.23 * pooling;
+    float d = JSD_WEATHER_MIX(a2/(da*da), b2/(db*db), bank) / 3.14159265;
     float gl = sqrt(nl*nl + a2 * (1.0 - nl*nl));
     float gv = sqrt(nv*nv + a2 * (1.0 - nv*nv));
     return d * 0.5 * nl / max(0.001, nv*gl + nl*gv);
@@ -121,6 +170,31 @@ float pavementFresnel(float cosine, float pooling) {
     float f0 = JSD_WEATHER_MIX(0.04, 0.0204, pooling);
     float g = 1.0 - clamp(cosine, 0.0, 1.0);
     return f0 + (1.0 - f0) * g*g*g*g*g;
+}
+
+// Circumsolar sky reflected around the direct microfacet highlight. This
+// contribution belongs to the shadowed sun, never to the unoccluded probe.
+// Both roughness inputs already include the sub-pixel normal footprint.
+float solarGlint(JSD_WEATHER_VECTOR n, JSD_WEATHER_VECTOR top, JSD_WEATHER_VECTOR v,
+                 JSD_WEATHER_VECTOR l, float alpha, float metal, float coat, float topAlpha,
+                 float pane, float radius) {
+    float baseGloss = (1.0 - smoothstep(0.022, 0.235, alpha)) *
+        clamp(0.24 + 0.67 * metal + 2.8 * pane, 0.0, 1.0);
+    float topGloss = coat * (1.0 - smoothstep(0.026, 0.19, topAlpha));
+    float gloss = max(baseGloss, topGloss);
+    if (gloss <= 0.0 || radius >= 0.045) return 0.0;
+    // Keep the dominant interface. Interpolation of two independent mirror
+    // directions creates a false secondary glint on wet, normal-mapped roads.
+    bool useTop = topGloss > baseGloss;
+    JSD_WEATHER_VECTOR m = useTop ? top : n;
+    float alignment = clamp(dot(reflect(-v, m), l), 0.0, 1.0);
+    float width = 0.0026 + 0.15 * (useTop ? topAlpha : alpha) + 0.22 * radius;
+    float halo = width / (width + (1.0 - alignment));
+    float nv = clamp(dot(m, v), 0.0, 1.0);
+    float facing = smoothstep(0.0, 0.10, min(nv, dot(m, l)));
+    float reflectance = 0.18 + 0.29 * (1.0 - nv) * (1.0 - nv);
+    return gloss * facing * reflectance * (0.0040 / width) * halo * halo *
+        (1.0 - smoothstep(0.009, 0.045, radius));
 }
 
 JSD_WEATHER_VECTOR horizonRadiance(JSD_WEATHER_VECTOR ray, JSD_WEATHER_VECTOR direction,

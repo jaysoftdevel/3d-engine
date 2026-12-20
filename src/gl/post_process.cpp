@@ -218,8 +218,14 @@ void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
     gl.Uniform2f(uniform(tonemapProgram,"pixel"),1.f/postWidth,1.f/postHeight);
     gl.Uniform2f(uniform(tonemapProgram,"sceneJitter"),jitter[0],jitter[1]);
     uploadLensFlares(tonemapProgram);
-    fullscreen(tonemapProgram,display.fbo,postWidth,postHeight);
-    antialias(display.texture);
+    const auto aa=settings().antiAliasing;
+    // MSAA has already been resolved. At native size the unsharpened
+    // non-temporal presentation shader would simply copy the tone map.
+    const bool direct=postWidth==outputWidth && postHeight==outputHeight &&
+        aa!=AntiAliasing::TAA && aa!=AntiAliasing::FXAA && aa!=AntiAliasing::SMAA &&
+        settings().sharpening<=0.f;
+    fullscreen(tonemapProgram,direct?outputFramebuffer():display.fbo,postWidth,postHeight);
+    if (!direct) antialias(display.texture);
 }
 
 } // namespace rf::gfx

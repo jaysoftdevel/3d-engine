@@ -51,8 +51,12 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
                              float3 normal, float3 ray, float receiverDepth, float roughness) {
     float4 origin = mul(viewProjection, float4(world + normal * 0.039, 1.0));
     float4 slope = mul(viewProjection, float4(ray, 0.0));
-    const uint stepCount = reflectionOptions.x >= 4 ? 44u :
+    const uint fullSteps = reflectionOptions.x >= 4 ? 44u :
         reflectionOptions.x >= 3 ? 32u : reflectionOptions.x >= 2 ? 24u : 18u;
+    const uint stepCount = shadowResources.w != 0u ? min(shadowResources.w, fullSteps) : fullSteps;
+    // Keep fine near intersections on the car, then let probes and ray
+    // queries take over where the shortened screen-space trace leaves view.
+    const float growth = shadowResources.z >= 2u ? 0.0105 : 0.0076;
     const float maxTravel = lerp(90.0, 38.0, roughness);
     const float firstStep = max(0.065, receiverDepth * 0.003);
     float travel = 0.0;
@@ -61,7 +65,7 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
     float4 bestHit = 0.0;
     uint brackets = 0;
     [loop] for (uint i = 0; i < stepCount; ++i) {
-        float stepLength = firstStep + min(3.2, float(i * i) * 0.0076);
+        float stepLength = firstStep + min(3.2, float(i * i) * growth);
         float previousTravel = travel;
         travel += stepLength;
         float4 clip = origin + slope * travel;
@@ -331,7 +335,7 @@ float3 stabilizeReflection(float3 current, float2 receiverUv, int2 receiver, flo
             float4 tap = history.Load(int3(at, 0));
             if (tap.a <= 0.0) continue;
             float agreement = 1.0 - smoothstep(depthLimit, 2.0 * depthLimit, abs(tap.a - motion.z));
-            float w = agreement * (x ? fraction.x : 1.0 - fraction.x) * (y ? fraction.y : 1.0 - fraction.y);
+            float w = agreement * (x != 0 ? fraction.x : 1.0 - fraction.x) * (y != 0 ? fraction.y : 1.0 - fraction.y);
             received += tap.rgb * w;
             confidence += w;
         }
@@ -366,7 +370,14 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     float receiverDepth = reflectionDepthMetres(sampleDepth);
     float fade = (1.0 - smoothstep(0.43, 0.64, roughness)) *
         (1.0 - smoothstep(84.0, 140.0, receiverDepth));
-    if (fade <= 0.0) return 0.0;
+    float3 response = reflectionResponse(packed.y);
+    if (shadowResources.z != 0u) {
+        // Very rough dielectrics have already been shaded with a filtered
+        // environment in the material pass. Reject negligible corrections.
+        float peak = max(response.r, max(response.g, response.b));
+        fade *= smoothstep(0.002, 0.008, peak * fade);
+    }
+    [branch] if (fade <= 0.0) return 0.0;
     float2 pixelUv = (float2(receiver) + 0.5) * sourceSize.zw;
     float4 pointWorld = mul(inverseViewProjection, float4(pixelUv * float2(2, -2) + float2(-1, 1), sampleDepth, 1.0));
     float3 world = pointWorld.xyz / max(0.00001, pointWorld.w);
@@ -382,7 +393,17 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     float4 city = 0.0;
     [branch] if (screenWeight < 0.995) {
 #if defined(JSD_DXR)
-        city = traceCityReflection(world, normal, ray, roughness, receiverDepth);
+        float rayWeight = 1.0;
+        if (shadowResources.z != 0u) {
+            // Preserve bright, near wet-road and bodywork detail. Smooth
+            // the handoff to the prefiltered atlas on broad distant lobes.
+            float range = shadowResources.z == 1u ? 96.0 : shadowResources.z == 2u ? 80.0 : 64.0;
+            rayWeight = (1.0 - smoothstep(0.62, 0.86, screenWeight)) *
+                (1.0 - smoothstep(0.26, 0.39, roughness)) *
+                (1.0 - smoothstep(range * 0.65, range, receiverDepth));
+        }
+        [branch] if (rayWeight > 0.0)
+            city = traceCityReflection(world, normal, ray, roughness, receiverDepth) * rayWeight;
 #endif
         [branch] if (localReflectionResources.x != noImage && city.a < 1.0)
             city += cityReflection(world, ray, roughness) * (1.0 - city.a);
@@ -392,12 +413,14 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     if (screenWeight <= 0.0 && city.a <= 0.0) return float4(0.0, 0.0, 0.0, receiverDepth);
     Texture2D<float4> scene = ResourceDescriptorHeap[resources.z];
     float3 environment = environmentReflection(reflectionRay(ray), roughness);
-    float3 response = reflectionResponse(packed.y);
     float3 lowerLimit = -scene.Load(int3(receiver, 0)).rgb * 0.62;
     float3 delta = 0.0;
     [branch] if (screenWeight > 0.0) {
         float3 reflected = sampleReflectedRadiance(scene, depth, hit.xy, hit.z, roughness);
-        delta = max((reflected - environment) * response, lowerLimit) * screenWeight * 0.82;
+        // Narrow clearcoat and pooled water can resolve the actual sign
+        // or skyline. Replace the matching probe energy only once.
+        float fidelity = 1.0 - smoothstep(.10,.39,roughness);
+        delta = max((reflected - environment) * response, lowerLimit) * screenWeight * lerp(.82,.96,fidelity);
     }
     // Each source replaces only its share of the environment lobe. A city
     // miss has zero coverage, leaving the global sky unchanged.
@@ -407,15 +430,14 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     return float4(stabilizeReflection(delta * transmission, pixelUv, receiver, roughness, screenWeight), receiverDepth);
 }
 
-float4 compositeReflectionPs(ScreenVertex input) : SV_Target {
+// A zero contribution must still allow occlusion to shade the receiver.
+float3 reflectionContribution(float2 screenUv, int2 center, float receiverDepth) {
     Texture2D<uint2> material = ResourceDescriptorHeap[sceneFeatures.z];
-    Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
-    int2 center = reflectionTexel(input.uv);
     uint2 receiver = material.Load(int3(center, 0));
-    if (receiver.y == 0u) discard;
+    if (receiver.y == 0u) return 0.0;
     Texture2D<float4> trace = ResourceDescriptorHeap[sceneFeatures.w];
     int2 size = int2(reflectionOptions.yz);
-    float2 tracePixel = input.uv * float2(size) - 0.5;
+    float2 tracePixel = screenUv * float2(size) - 0.5;
     int2 base = int2(floor(tracePixel));
     int2 first = clamp(base, 0, size - 1);
     int2 last = clamp(base + 1, 0, size - 1);
@@ -426,10 +448,7 @@ float4 compositeReflectionPs(ScreenVertex input) : SV_Target {
         trace.Load(int3(last, 0))
     };
     // Four misses make no additive contribution. Keep every tap in the weights for mixed hits.
-    [branch] if (!any(taps[0].rgb) && !any(taps[1].rgb) && !any(taps[2].rgb) && !any(taps[3].rgb)) discard;
-    float centerDepth = depth.Load(int3(center, 0));
-    if (centerDepth <= 0.0) discard;
-    float receiverDepth = reflectionDepthMetres(centerDepth);
+    [branch] if (!any(taps[0].rgb) && !any(taps[1].rgb) && !any(taps[2].rgb) && !any(taps[3].rgb)) return 0.0;
     float3 normal = reflectionNormal(receiver.x);
     float roughness = float(receiver.x >> 24) / 255.0;
     // Project the receiver plane through the camera. A steep depth gradient along a
@@ -460,11 +479,21 @@ float4 compositeReflectionPs(ScreenVertex input) : SV_Target {
             float normalWeight = smoothstep(0.82, 0.99, dot(normal, reflectionNormal(packed.x)));
             float depthWeight = 1.0 - smoothstep(depthWidth * 0.3, depthWidth, depthGap);
             float roughWeight = 1.0 - smoothstep(0.045, 0.18, abs(roughness - float(packed.x >> 24) / 255.0));
-            float weight = (x ? blend.x : 1.0 - blend.x) * (y ? blend.y : 1.0 - blend.y) *
+            float weight = (x != 0 ? blend.x : 1.0 - blend.x) * (y != 0 ? blend.y : 1.0 - blend.y) *
                 normalWeight * depthWeight * roughWeight;
             total += tap.rgb * weight;
             weights += weight;
         }
     }
-    return float4(total / max(0.33, weights), 1.0);
+    return total / max(0.33, weights);
+}
+
+float4 compositeReflectionPs(ScreenVertex input) : SV_Target {
+    Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
+    int2 center = reflectionTexel(input.uv);
+    float deviceDepth = depth.Load(int3(center, 0));
+    if (deviceDepth <= 0.0) discard;
+    float3 delta = reflectionContribution(input.uv, center, reflectionDepthMetres(deviceDepth));
+    if (!any(delta)) discard;
+    return float4(delta, 1.0);
 }

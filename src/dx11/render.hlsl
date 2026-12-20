@@ -6,6 +6,8 @@ cbuffer Frame : register(b0) {
     float4 irradianceOrigin, irradianceInvSpacing;
     uint4 irradianceCells;
     float4 horizonLight,horizonDirection;
+    float4 atmosphere,cloudLayer,moonDirectionRadius,celestialOptions;
+    float4 starBasisX,starBasisY,starBasisZ;
 };
 cbuffer Instance : register(b1) {
     float4x4 model, normalModel;
@@ -180,6 +182,13 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     if (!front) geometric=-geometric;
     float3 normal=geometric;
     float2 uv=coordinates(input,normal);
+    float retained=0.0;
+    [branch] if (options.w>1.5) {
+        PavingField paving=pavingField(input.world,input.uv.x,input.uv.y,options.w<2.5);
+        uv=options.w<2.5?float2(paving.u,paving.v)*options.x:input.uv;
+        input.color.rgb*=paving.tone;
+        retained=paving.retention;
+    }
     float2 du=ddx(uv), dv=ddy(uv);
     float4 base=baseMap.SampleGrad(materialSampler,uv,du,dv)*input.color;
     if (features.x>.5 && features.x<1.5) clip(base.a-features.z);
@@ -205,7 +214,8 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     float3 nx=ddx(normal),ny=ddy(normal);
     float roughSpan=abs(ddx(orm.g))+abs(ddy(orm.g));
     float variance=min(.16,.20*(dot(nx,nx)+dot(ny,ny))+.30*roughSpan*roughSpan*finish.x*finish.x);
-    float dryRough=finish.x*orm.g;
+    orm.a=saturate(orm.a+retained);
+    float dryRough=finish.x*saturate(orm.g-.22*retained);
     float drainage=lerp(.74,1.0,smoothstep(.45,.96,abs(geometric.y)));
     if (weather.x>.5 && features.x<.5) {
         orm.a = pavementRetention(orm.a, input.color.a);
@@ -251,14 +261,21 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     float3 ambient=lerp(ground.rgb,sky.rgb,saturate(normal.y*.5+.5+.135*skySide))*sky.a;
     if (irradianceOrigin.w>0.0) {
         float3 cell=(input.world+normal*2.0-irradianceOrigin.xyz)*irradianceInvSpacing.xyz;
-        ambient+=sampleIrradianceAtlas(irradianceGrid,linearClamp,cell,irradianceCells.xyz)*
+        float cover=overheadCover(irradianceGrid,linearClamp,input.world,irradianceOrigin.xyz,
+            irradianceInvSpacing,irradianceCells.xyz);
+        ambient*=1.0-cover*.64;
+        ambient+=sampleIrradianceAtlas(irradianceGrid,linearClamp,cell,irradianceCells.xyz,irradianceInvSpacing.w)*
+            (1.0-cover*.22)*
             (irradianceOrigin.w*(.74+.26*saturate(1.0-normal.y)));
     }
     float3 lit=color*ambient*orm.r*(1.0-metal);
-    float nDotSun=saturate(dot(normal,sun.xyz));
-    if (sun.w>0 && nDotSun+.15>0)
-        lit+=lightResponse(color,normal,coatNormal,view,sun.xyz,rough,metal,coat,coatRough,pavementPool)*
-            sunColor.rgb*sun.w*shadow(input,normal,nDotSun);
+    float nDotSun=dot(normal,sun.xyz);
+    if (sun.w>0 && nDotSun+finish.w>0) {
+        float glint=solarGlint(normal,coatNormal,view,sun.xyz,rough*rough,metal,
+            coat,coatRough*coatRough,pane,starBasisZ.w);
+        lit+=(lightResponse(color,normal,coatNormal,view,sun.xyz,rough,metal,coat,coatRough,pavementPool)+glint)*
+            sunColor.rgb*sun.w*shadow(input,geometric,saturate(dot(geometric,sun.xyz)));
+    }
     if (lightGrid.x!=0u) {
         uint2 coordinate=min((uint2)input.clip.xy/lightGrid.z,lightGrid.xy-1u);
         uint slice=min((uint)log2(max(1.0,input.viewDepth)),lightGrid.w-1u);
@@ -298,6 +315,15 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
             emitted*=emissiveMap.SampleLevel(materialSampler,uv,lod).rgb;
         } else emitted*=emissiveMap.SampleGrad(materialSampler,uv,du,dv).rgb;
     }
+    if (weather.z>.5) {
+    float3 inkBase=color;
+    float inkKey=dot(lit,float3(.2126,.7152,.0722))/max(.05,dot(inkBase,float3(.2126,.7152,.0722)))+0.0;
+    float inkFace=abs(dot(normal,view));
+    float band=.22+.40*smoothstep(.22,.27,inkKey)+.49*smoothstep(.66,.73,inkKey)+.22*smoothstep(1.34,1.42,inkKey);
+    float contour=smoothstep(.175,.275,inkFace);
+    float3 tintBand=lerp(float3(.56,.59,.85),float3(1.13,1.01,.92),smoothstep(.20,.75,inkKey));
+    lit=inkBase*tintBand*band*(.065+.935*contour)+float3(.014,.02,.055)*(1.-contour);
+}
     lit+=emitted;
     float fogDistance=max(0.0,distance-18.0);
     float fogAlpha=1.0-exp(-fogDistance*fog.w*exp(-max(0.0,input.world.y)*depthRange.w));
@@ -306,24 +332,93 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     return float4(min(lit,128.0),opacity);
 }
 
-struct Screen { float4 clip : SV_Position; float2 uv : TEXCOORD0; };
+struct Screen {
+    float4 clip : SV_Position;
+    float2 uv : TEXCOORD0;
+    nointerpolation float3 solarLens : TEXCOORD1;
+};
 Screen screenVs(uint id : SV_VertexID) {
     Screen result;
     result.uv=float2((id<<1u)&2u,id&2u);
     result.clip=float4(result.uv*float2(2,-2)+float2(-1,1),0,1);
+    result.solarLens=0.0;
+    return result;
+}
+float solarTap(int2 pixel) {
+    // VS t4 is the reversed scene depth during resolve. Compare before
+    // filtering so a bright foreground surface can never serve as the sun.
+    int3 texel=int3(clamp(pixel,int2(0,0),int2(viewport.xy)-1),0);
+    if (shadowMap.Load(texel)>0.0) return 0.0;
+    float3 light=hdrImage.Load(texel).rgb;
+    return smoothstep(1.4,7.5,max(light.r,max(light.g,light.b)));
+}
+Screen resolveVs(uint id : SV_VertexID) {
+    Screen result=screenVs(id);
+    float4 projected=mul(viewProjection,float4(sun.xyz,0));
+    if (projected.w<=.1) return result;
+    float2 center=.5+projected.xy*float2(.5,-.5)/projected.w;
+    float2 edge=min(center,1.0-center);
+    float fade=smoothstep(0.0,.045,min(edge.x,edge.y))*saturate(sun.w*2.0)*saturate(sun.y*50.0);
+    if (fade<=0.0) return result;
+    // Integrate the disc in source pixels once per fullscreen vertex. HDR
+    // radiance fades the effect as weather moves in front of the sun.
+    float radius=.5*viewport.y*length(viewProjection[1].xyz)*min(.00465,starBasisZ.w)/projected.w;
+    float visibility=0.0;
+    [loop] for (int y=-1;y<=1;++y) {
+        [loop] for (int x=-1;x<=1;++x) {
+            float2 tap=center*viewport.xy-.5+float2(x,y)*(.61*radius);
+            int2 p=int2(floor(tap));
+            float2 f=frac(tap);
+            float top=lerp(solarTap(p),solarTap(p+int2(1,0)),f.x);
+            float bottom=lerp(solarTap(p+int2(0,1)),solarTap(p+int2(1,1)),f.x);
+            visibility+=lerp(top,bottom,f.y);
+        }
+    }
+    result.solarLens=float3(center,fade*smoothstep(0.0,.86,visibility/9.0));
     return result;
 }
 float4 skyPs(Screen input) : SV_Target {
     float4 worldPoint=mul(inverseViewProjection,float4(input.uv*float2(2,-2)+float2(-1,1),.01,1));
     float3 direction=safeNormalize(worldPoint.xyz/worldPoint.w-eye.xyz,float3(0,0,1));
-    float disc=smoothstep(.99985,.99995,dot(direction,sun.xyz));
-    return float4(skyRadiance(direction)+sunColor.rgb*sun.w*disc*.8,1);
+    float pixelAngle=max(.00001,.5*(length(ddx(direction))+length(ddy(direction))));
+    float3 glow=horizonRadiance(direction,horizonDirection.xyz,horizonLight.rgb);
+    float3 color;
+    if (atmosphere.x>.5)
+        color=skyScattering(direction,sun.xyz,sky.rgb,starBasisX.w,atmosphere.z)+glow;
+    else if (celestialOptions.y>.5)
+        color=sky.rgb*lerp(.077,.4,smoothstep(-.2,.12,sun.y))+glow;
+    else color=skyRadiance(direction);
+    color+=solarRadiance(direction,sun.xyz,sunColor.rgb*sun.w,starBasisZ.w,pixelAngle,atmosphere.z);
+    if (atmosphere.w>0.0) {
+        float3 starRay=safeNormalize(float3(dot(direction,starBasisX.xyz),dot(direction,starBasisY.xyz),
+            dot(direction,starBasisZ.xyz)),direction);
+        color+=stellarRadiance(starRay,pixelAngle,uint(celestialOptions.z))
+            *atmosphere.w*smoothstep(.035,.31,direction.y);
+    }
+    color=lunarRadiance(color,direction,sun.xyz,moonDirectionRadius.xyz,moonDirectionRadius.w,
+        celestialOptions.x,pixelAngle);
+    if (atmosphere.x>.5)
+        color=skyClouds(color,direction,sun.xyz,sunColor.rgb,glow,moonDirectionRadius.xyz,celestialOptions.x,
+            eye,cloudLayer,atmosphere.z,celestialOptions.w,starBasisY.w,pixelAngle);
+    return float4(max(color,0.0),1);
 }
 float3 toneMap(float3 value) {
     return sceneToDisplay(value,(int)tone.y,tone.x,style.y,style.x,speedOptions.z);
 }
 float luma(float3 c) { return dot(c,float3(.299,.587,.114)); }
 float3 radiance(float2 uv) { return hdrImage.SampleLevel(linearClamp,uv,0).rgb; }
+float3 lensGlare(float2 uv,float3 lens) {
+    float2 scale=float2(sourceSize.z/sourceSize.w,1.0);
+    float2 axis=(lens.xy-.5)*scale;
+    float2 p=(uv-.5)*scale;
+    float2 d=p-axis;
+    float r2=dot(d,d);
+    float veil=3.8/(1.0+2250.0*r2)+.58/(1.0+84.0*r2);
+    float streak=1.6/(1.0+62.0*d.x*d.x+32000.0*d.y*d.y);
+    float2 ghost=p+.57*axis;
+    float disc=(1.0-smoothstep(.00009,.00055,dot(ghost,ghost)))*smoothstep(.004,.061,dot(axis,axis));
+    return sunColor.rgb*(veil+streak+float3(.085,.26,.24)*disc)*(lens.z*tone.w/(.5+.5*tone.x));
+}
 float4 resolvePs(Screen input) : SV_Target {
     float2 uv=input.uv;
     float3 center=radiance(uv);
@@ -357,22 +452,27 @@ float4 resolvePs(Screen input) : SV_Target {
         }
         center+=bloom*tone.w;
     }
-    float3 result=toneMap(center);
+    // Apply the same low-frequency optical contribution to FXAA neighbours.
+    float3 lens=0.0;
+    [branch] if (input.solarLens.z>0.0) lens=lensGlare(uv,input.solarLens);
+    float3 result=toneMap(center+lens);
     if (style.z>.5) {
-        float nw=luma(toneMap(radiance(uv+sourceSize.xy*float2(-1,-1))));
-        float ne=luma(toneMap(radiance(uv+sourceSize.xy*float2(1,-1))));
-        float sw=luma(toneMap(radiance(uv+sourceSize.xy*float2(-1,1))));
-        float se=luma(toneMap(radiance(uv+sourceSize.xy*float2(1,1))));
+        float nw=luma(toneMap(radiance(uv+sourceSize.xy*float2(-1,-1))+lens));
+        float ne=luma(toneMap(radiance(uv+sourceSize.xy*float2(1,-1))+lens));
+        float sw=luma(toneMap(radiance(uv+sourceSize.xy*float2(-1,1))+lens));
+        float se=luma(toneMap(radiance(uv+sourceSize.xy*float2(1,1))+lens));
         float low=min(luma(result),min(min(nw,ne),min(sw,se)));
         float high=max(luma(result),max(max(nw,ne),max(sw,se)));
-        if (high-low>max(.04,high*.12)) {
+        float threshold=max(.024,high*.105);
+        float edgeWeight=smoothstep(.70*threshold,1.35*threshold,high-low);
+        if (edgeWeight>0.0) {
             float2 direction=float2(sw+se-nw-ne,nw+sw-ne-se);
             float rate=rcp(min(abs(direction.x),abs(direction.y))+(nw+ne+sw+se)*.03125+.008);
             direction=clamp(direction*rate,-6.0,6.0)*sourceSize.xy;
-            float3 inner=(toneMap(radiance(uv-direction/6.0))+toneMap(radiance(uv+direction/6.0)))*.5;
-            float3 outer=inner*.5+(toneMap(radiance(uv-direction*.5))+toneMap(radiance(uv+direction*.5)))*.25;
+            float3 inner=(toneMap(radiance(uv-direction/6.0)+lens)+toneMap(radiance(uv+direction/6.0)+lens))*.5;
+            float3 outer=inner*.5+(toneMap(radiance(uv-direction*.5)+lens)+toneMap(radiance(uv+direction*.5)+lens))*.25;
             float l=luma(outer);
-            result=l<low || l>high?inner:outer;
+            result=lerp(result,l<low || l>high?inner:outer,edgeWeight);
         }
     }
     return float4(result*(1.0-(style.w+speedOptions.y*.36)*smoothstep(.21,.72,length(radial))),1);

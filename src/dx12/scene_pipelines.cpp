@@ -69,7 +69,7 @@ ComPtr<ID3D12RootSignature> createRoot(Device& gpu,std::uint64_t& key) {
 
 enum class Depth { Off,Read,Write,Shadow,Sky };
 using Blend=AlphaMode;
-enum class Attachment { Color, ReflectionSurface, Motion, ReflectionSurfaceMotion, PreserveAlpha, MultiplyColor };
+enum class Attachment { Color, ReflectionSurface, Motion, ReflectionSurfaceMotion, PreserveAlpha, OccludedLighting };
 ComPtr<ID3D12PipelineState> makePipeline(SceneState& state,std::string_view name,D3D12_SHADER_BYTECODE vertex,
     D3D12_SHADER_BYTECODE pixel,DXGI_FORMAT format,Depth depth,Blend blend=Blend::Opaque,
     bool layout=false,bool twoSided=false,bool wireframe=false,Attachment attachment=Attachment::Color) {
@@ -127,12 +127,12 @@ ComPtr<ID3D12PipelineState> makePipeline(SceneState& state,std::string_view name
         for (unsigned index=1;index<desc.NumRenderTargets;++index)
             desc.BlendState.RenderTarget[index]=output;
     }
-    if (attachment==Attachment::MultiplyColor) {
+    if (attachment==Attachment::OccludedLighting) {
         output.BlendEnable=TRUE;
-        output.SrcBlend=D3D12_BLEND_ZERO;
-        output.DestBlend=D3D12_BLEND_SRC_COLOR;
+        // compositeOcclusionPs supplies reflection RGB and scalar visibility.
+        output.SrcBlend=output.DestBlend=D3D12_BLEND_SRC_ALPHA;
     }
-    if (attachment==Attachment::PreserveAlpha || attachment==Attachment::MultiplyColor)
+    if (attachment==Attachment::PreserveAlpha || attachment==Attachment::OccludedLighting)
         output.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
     return state.cache.create(name,desc,state.rootKey);
 }
@@ -177,6 +177,9 @@ SceneState::SceneState(Device& device,const GraphicsSettings& settings,const Ren
     if (gpu.adapterInfo().d3d12ShaderModel>=0x6a) resolveShader=bytecode(resolvePs610);
 #endif
     resolve=makePipeline(*this,"resolve",bytecode(fullscreenVs),resolveShader,outputFormat,Depth::Off);
+    if (gpu.hdr10())
+        resolveHdr10=makePipeline(*this,"resolve-pq",bytecode(fullscreenVs),resolveShader,
+            DXGI_FORMAT_R10G10B10A2_UNORM,Depth::Off);
     progress();
     temporalResolve=makePipeline(*this,"temporal-reconstruct",bytecode(fullscreenVs),bytecode(temporalPs),hdrFormat,Depth::Off);
     progress();
@@ -199,8 +202,8 @@ SceneState::SceneState(Device& device,const GraphicsSettings& settings,const Ren
     traceOcclusion=makePipeline(*this,"ambient-occlusion",bytecode(fullscreenVs),bytecode(ambientOcclusionPs),
         hdrFormat,Depth::Off);
     progress();
-    compositeOcclusion=makePipeline(*this,"ambient-occlusion-composite",bytecode(fullscreenVs),
-        bytecode(compositeOcclusionPs),hdrFormat,Depth::Off,Blend::Opaque,false,false,false,Attachment::MultiplyColor);
+    compositeOcclusion=makePipeline(*this,"occluded-lighting-composite",bytecode(fullscreenVs),
+        bytecode(compositeOcclusionPs),hdrFormat,Depth::Off,Blend::Opaque,false,false,false,Attachment::OccludedLighting);
     progress();
     // Opaque, alpha-mask (foliage), and both kinds of transparent material are used in normal driving.
     for (unsigned index=0;index<meshCount;++index) {

@@ -53,9 +53,12 @@ void Renderer::Impl::spatialUpscale(unsigned source) {
     }
     gl.UseProgram(spatialUpscaleProgram);
     sampler(spatialUpscaleProgram, "source", source, 0);
-    fullscreen(spatialUpscaleProgram, upscaleTarget.fbo, outputWidth, outputHeight);
+    const bool temporal=settings().antiAliasing==AntiAliasing::TAA;
+    const bool finish=temporal || settings().sharpening>0.f;
+    fullscreen(spatialUpscaleProgram,finish?upscaleTarget.fbo:outputFramebuffer(),outputWidth,outputHeight);
     stats.spatialUpscaling = true;
-    if (settings().antiAliasing==AntiAliasing::TAA) {
+    if (!finish) return;
+    if (temporal) {
         presentTemporal(upscaleTarget.texture);
         return;
     }

@@ -82,7 +82,10 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
         nearbyGlow = volumeDiffuse(eyeTime.xyz + ray * 22.0, ambientNormal);
         farGlow = volumeDiffuse(eyeTime.xyz + ray * (froxelOptions.x * 0.68), ambientNormal);
     }
-    float sunPhase = scatterPhase(dot(ray, sunDirection.xyz), 0.35);
+    // Small aerosol forward lobe, evaluated once per ray. The existing
+    // sun map clips the high-intensity shafts behind roofs and overpasses.
+    float solarCosine = dot(ray, sunDirection.xyz);
+    float sunPhase = lerp(scatterPhase(solarCosine, 0.35), scatterPhase(solarCosine, 0.79), 0.18);
     float3 sunScatter = sunColorIntensity.rgb * sunColorIntensity.a * (0.055 * sunPhase);
     float3 inverseRay = lerp(-1.0, 1.0, step(0, ray)) / max(abs(ray), 0.000001);
     float2 intervals[8];

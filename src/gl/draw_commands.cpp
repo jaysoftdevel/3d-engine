@@ -62,13 +62,19 @@ void Renderer::Impl::mesh(const GpuMesh &m, std::span<const GpuInstance> batch, 
 }
 void Renderer::Impl::uploadPreparedInstances() {
     preparedInstances.clear();
-    if (!caps.instanceStreaming || prepared.size()<64 || gpuDrivenActive()) return;
+    if (!caps.instanceStreaming || prepared.empty() || gpuDrivenActive()) return;
     preparedInstanceSlots.resize(prepared.size());
     preparedInstances.reserve(prepared.size());
-    for (size_t i=0;i<prepared.size();++i) if (prepared[i].source) {
+    // Pack exactly once in camera batch order. Off-screen casters must
+    // not split a visible run of instances of the same mesh and material.
+    const auto append=[&](std::size_t i) {
         preparedInstanceSlots[i]=unsigned(preparedInstances.size());
         preparedInstances.push_back(prepared[i].instance);
-    }
+    };
+    for (auto i:cameraOpaqueOrder) append(i);
+    for (auto i:transparentOrder) append(i);
+    if (cameraOpaqueOrder.size()!=opaqueOrder.size())
+        for (auto i:opaqueOrder) if (!prepared[i].cameraVisible) append(i);
     if (preparedInstances.empty()) return;
     instanceCapacity=std::max({std::size_t{8192},instanceCapacity,preparedInstances.size()*2+4096});
     gl.BindBuffer(GL_ARRAY_BUFFER,instanceBuffer);
@@ -180,7 +186,7 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
                         bits(a.emissive.r),
                         bits(a.emissive.g),
                         bits(a.emissive.b),
-                        unsigned(a.filterDistantEmission),
+                        unsigned(a.filterDistantEmission)|(unsigned(a.celShaded)<<1u),
                         unsigned(a.receiveShadow),
                         unsigned(a.alphaMode),
                         bits(a.alphaCutoff),
@@ -254,9 +260,14 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
       }
     };
     stats.preparationWorkers = jobs.parallelFor(commands.size(), 2048, prepare);
+    // All workers have finished reading the previous frame. Record the
+    // next history during the existing traversal, in submission order.
+    previousModels.clear();
     for (size_t index = 0; index < prepared.size(); ++index) {
         if (!prepared[index].source) continue;
         const auto &c = *prepared[index].source;
+        if (!compactScene && c.objectId && !c.staticTransform)
+            previousModels[c.objectId]={prepared[index].instance.model,c.tireContact.compression};
         const bool blend = c.material.alphaMode == AlphaMode::Blend || c.material.alphaMode == AlphaMode::Additive;
         (blend ? transparentOrder : opaqueOrder).push_back(index);
     }
@@ -285,7 +296,9 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
 }
 void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, bool transparent,
                                   bool depthOnly,std::span<const std::size_t> subset) {
-    common(p, matrix);
+    // A paged shadow update can cull to a smaller frustum than it rasterizes.
+    const auto &rasterMatrix = shadow ? lightVP : matrix;
+    common(p, rasterMatrix);
     if (transparent) {
         integer(p,"deferIndirect",0);
         integer(p,"hybridReflection",0);
@@ -294,7 +307,9 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         if (p!=reactiveProgram) bindLayerFog(p);
     }
     const bool cameraPass=!shadow && !probeCapture;
-    const CullingFrustum passFrustum(matrix);
+    // Camera visibility was resolved when the orders were built.
+    std::optional<CullingFrustum> passFrustum;
+    if (!cameraPass) passFrustum.emplace(matrix);
     const PreparedDraw *first = nullptr;
     const PreparedDraw *boundMaterial = nullptr;
     instanceScratch.clear();
@@ -312,6 +327,7 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
     const auto planes=gpuPass?frustumPlanes(matrix):FrustumPlanes{};
     const bool bindlessPass = p == sceneProgram && bindlessActive() && !shadow && !depthOnly;
     const bool refractionPass = transparent && p == surfaceProgram() && refractionActive();
+    unsigned runStart=0,runLength=0;
     const auto sameDepthState=[](const Material& a,const Material& b) {
         return a.alphaMode==AlphaMode::Opaque && b.alphaMode==AlphaMode::Opaque &&
             a.windStrength==b.windStrength && a.windWeightFromAlpha==b.windWeightFromAlpha &&
@@ -350,7 +366,7 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             boundMaterial=nullptr;
             const int slot=shader==virtualSceneProgram?0:shader==bindlessSceneProgram?1:shader==minimalOpaqueProgram?2:-1;
             if (slot>=0 && !alternateReady[slot]) {
-                common(shader,matrix);
+                common(shader,rasterMatrix);
                 alternateReady[slot]=true;
             } else gl.UseProgram(shader);
         }
@@ -362,7 +378,7 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             boundMaterial=first;
         }
         if (transparent && p == surfaceProgram())
-            gl.BlendFunc(GL_SRC_ALPHA, first->source->material.alphaMode == AlphaMode::Additive
+            gl.BlendFunci(0,GL_SRC_ALPHA,first->source->material.alphaMode == AlphaMode::Additive
                                            ? GL_ONE
                                            : GL_ONE_MINUS_SRC_ALPHA);
         if (meshlet) {
@@ -379,10 +395,20 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             ++stats.indirectDraws;
             return;
         }
-        if (instanceScratch.size()==1 && first->mesh->lods.empty() && !preparedInstances.empty() &&
-            preparedInstanceSerial==instanceSerial)
-            drawInstances(*first->mesh,instanceScratch,false,preparedInstanceSlots[std::size_t(first-prepared.data())]);
-        else
+        if (runLength) {
+            const auto level=first->lodLevel;
+            const auto& geometry=level?first->mesh->lods[level-1]:*first->mesh;
+            if (level && countDraws) {
+                stats.lodInstances+=runLength;
+                stats.lodTrianglesSaved+=runLength*((first->mesh->count-geometry.count)/3u);
+            }
+            // drawInstances falls back to uploading this span if a previous
+            // pass orphaned the shared buffer and changed its serial.
+            const auto range=std::span<const GpuInstance>(preparedInstances).subspan(runStart,runLength);
+            if (preparedInstanceSerial==instanceSerial) drawInstances(geometry,range,false,runStart);
+            else drawInstances(geometry,range,false);
+            runLength=0;
+        } else
             mesh(*first->mesh,instanceScratch,false,probeCapture?std::span<const unsigned>{}:std::span<const unsigned>{lodLevelScratch});
         instanceScratch.clear();
         lodLevelScratch.clear();
@@ -406,7 +432,7 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         if (depthOnly && draw.source->material.alphaMode != AlphaMode::Opaque)
             continue;
         if (!cameraPass && ((probeCapture?draw.bounds.distanceSquared(camera.position):draw.distanceSquared)>rangeSquared ||
-            !passFrustum.intersects(draw.bounds)))
+            !passFrustum->intersects(draw.bounds)))
             continue;
         if (p==oitSceneProgram)
             ++stats.orderIndependentDraws;
@@ -424,6 +450,21 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         }
         if (!first)
             first = &draw;
+        if (instanceScratch.empty() && !preparedInstances.empty() &&
+            (!probeCapture || draw.mesh->lods.empty())) {
+            const auto slot=preparedInstanceSlots[index];
+            if (!runLength) runStart=slot;
+            if (slot==runStart+runLength && first->lodLevel==draw.lodLevel) {
+                ++runLength;
+                continue;
+            }
+            // A filtered caster list or mixed LOD batch can have gaps.
+            // Repack only those batches, preserving their instance order.
+            const auto begin=preparedInstances.begin()+runStart;
+            instanceScratch.insert(instanceScratch.end(),begin,begin+runLength);
+            lodLevelScratch.assign(runLength,first->lodLevel);
+            runLength=0;
+        }
         instanceScratch.push_back(draw.instance);
         lodLevelScratch.push_back(draw.lodLevel);
     }
@@ -438,7 +479,7 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             // the GPU still applies the exact per-instance and per-cluster bounds.
             constexpr V3 margin{.004f,.004f,.004f};
             const DrawBounds padded{bounds.center,bounds.halfExtent+margin};
-            return padded.distanceSquared(camera.position)<=rangeSquared && passFrustum.intersects(padded);
+            return padded.distanceSquared(camera.position)<=rangeSquared && passFrustum->intersects(padded);
         };
         indirectPassOrder.clear();
         meshletPassOrder.clear();

@@ -105,6 +105,8 @@ float visibility(vec3 p){
 void main(){float depth=texture(depthMap,texcoord).r;vec4 q=invVP*vec4(texcoord*2.-1.,depth*2.-1.,1);
  vec3 delta=q.xyz/q.w-eye;float distance=min(length(delta),160.),stepSize=distance/float(steps);vec3 ray=normalize(delta),sum=vec3(0);float trans=1.;
  vec3 invRay=(vec3(greaterThanEqual(ray,vec3(0.)))*2.-1.)/max(abs(ray),vec3(.000001));
+ float solarCosine=dot(ray,normalize(sun));
+ float forwardPhase=phase(solarCosine,.79);
  vec2 intersections[8];
  for(int j=0;j<8;j++){if(j>=volumeCount)break;
   vec3 offset=volumePosition[j].xyz-eye,extent=volumeExtent[j].xyz;
@@ -135,7 +137,7 @@ void main(){float depth=texture(depthMap,texcoord).r;vec4 q=invVP*vec4(texcoord*
   if(sigma<=.0000001)continue;vec3 albedo=tint/sigma;g=clamp(weightedG/sigma,-.85,.85);
   p=eye+ray*(evaluatedAt/sigma);
   vec3 incoming=ambientColor;
-  if(intensity>0.)incoming+=sunColor*intensity*phase(dot(ray,normalize(sun)),g)*visibility(p);
+  if(intensity>0.)incoming+=sunColor*intensity*mix(phase(solarCosine,g),forwardPhase,.18)*visibility(p);
   for(int j=0;j<12;j++){if(j>=lightCount)break;vec4 a=fogLightPosition[j],b=fogLightColor[j],c=fogLightDirection[j],d=fogLightCone[j];vec3 l=a.xyz-p;float dd=dot(l,l);
    if(dd>a.w*a.w||dd<.001)continue;float dist=sqrt(dd),range=max(1.-pow(dist/a.w,4.),0.);
    float attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);

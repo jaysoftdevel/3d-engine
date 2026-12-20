@@ -117,7 +117,7 @@ void Renderer::submit(const Draw &draw) {
         draw.material.textureScale <= 0 || draw.material.macroVariation < 0 ||
         draw.material.macroVariation > 1 || draw.material.clearcoat < 0 || draw.material.clearcoat > 1 ||
         draw.material.clearcoatRoughness < 0 || draw.material.clearcoatRoughness > 1 ||
-        int(draw.material.projection) < 0 || int(draw.material.projection) > 1)
+        int(draw.material.projection) < 0 || int(draw.material.projection) > int(TextureProjection::WeatheredUV))
         throw std::invalid_argument("Invalid material mapping/coating");
     {
         const auto &m = draw.material;

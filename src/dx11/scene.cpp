@@ -1,4 +1,5 @@
 #include "scene.hpp"
+#include "frontier/detail/sun_shadow_grid.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -119,6 +120,7 @@ Scene::Scene(Device& device):gpu(device) {
     vertex=vertexShader(gpu,"sceneVs");
     shadowVertex=vertexShader(gpu,"shadowVs");
     fullscreen=vertexShader(gpu,"screenVs");
+    resolveVertex=vertexShader(gpu,"resolveVs");
     surface=pixelShader(gpu,"scenePs");
     maskShadow=pixelShader(gpu,"shadowPs");
     sky=pixelShader(gpu,"skyPs");
@@ -284,14 +286,11 @@ VisibilityBounds bounds(const Mesh& mesh,const Mat4& model) {
     };
     return {transformPoint(model,mesh.center),{radius(0),radius(1),radius(2)}};
 }
-Mat4 sunMatrix(V3 sun,V3 center,float range,unsigned edge) {
-    const auto basis=lookAt(sun,{});
+Mat4 sunMatrix(V3 sun,const Camera& camera,float range,unsigned edge) {
     const float step=range*2.f/float(edge);
-    for (const auto axis:{row(basis,0),row(basis,1)}) {
-        const float current=dot(center,axis);
-        center+=axis*(std::round(current/step)*step-current);
-    }
-    return orthographic(-range,range,-range,range,.1f,range*3.f+64.f)*lookAt(center+sun*(range+32.f),center);
+    const auto center=camera.position+camera.direction*range*.24f;
+    const auto view=detail::SunShadowGrid(sun).snapped(center,step,range+32.f,camera.position);
+    return orthographic(-range,range,-range,range,.1f,range*3.f+64.f)*view;
 }
 Mat4 zeroToOne() {
     auto result=Mat4::identity();
@@ -315,7 +314,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     const auto width=std::max(1u,unsigned(float(outputWidth)*scale+.5f));
     const auto height=std::max(1u,unsigned(float(outputHeight)*scale+.5f));
     hdr.ensure(gpu,width,height,DXGI_FORMAT_R16G16B16A16_FLOAT,true);
-    depth.ensure(gpu,width,height,DXGI_FORMAT_R32_TYPELESS,false);
+    depth.ensure(gpu,width,height,DXGI_FORMAT_R32_TYPELESS,!preview);
     const auto cameraFar=cam.farPlane>0?cam.farPlane:settings.viewDistance;
     const auto rasterFar=cameraRasterFar(cam.nearPlane,cameraFar);
     const float aspect=float(outputWidth)/float(outputHeight);
@@ -330,7 +329,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     const unsigned shadowEdge=preview || env.sunIntensity<=.005f || sun.y<.015f || settings.shadows==Quality::Off?
         0u:settings.shadows==Quality::Low?1024u:1536u;
     if (!preview && settings.shadows==Quality::Off && pass.shadow.texture) pass.shadow={};
-    const auto lightMatrix=shadowEdge?sunMatrix(sun,cam.position+cam.direction*shadowRange*.24f,shadowRange,shadowEdge):
+    const auto lightMatrix=shadowEdge?sunMatrix(sun,cam,shadowRange,shadowEdge):
         Mat4::identity();
     Frame constants{};
     constants.viewProjection=reverse*view;
@@ -343,6 +342,20 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     constants.ground=rgba(env.groundColor);
     constants.horizonLight=rgba(env.horizonGlow,std::clamp(env.rainIntensity,0.f,1.f));
     constants.horizonDirection=vector(env.horizonGlowDirection,0.f);
+    const auto& air=env.atmosphere;
+    const float twilight=air.enabled?std::clamp((sun.y+.14f)/.22f,0.f,1.f):0.f;
+    const float starVisibility=1.f-twilight*twilight*(3.f-2.f*twilight);
+    constants.atmosphere={air.enabled?1.f:0.f,env.storm,air.clouds!=Quality::Off?air.cloudCoverage:0.f,
+        env.stars.enabled?std::clamp(env.stars.intensity,0.f,20.f)*starVisibility:0.f};
+    constants.cloudLayer={air.cloudBase,air.cloudThickness,air.wind.x,air.wind.z};
+    const V3 moon=normalized(env.moon.direction);
+    constants.moonDirectionRadius=vector(moon,std::clamp(env.moon.angularRadius,.00025f,.2f));
+    constants.celestialOptions={moon.y>0.f?std::clamp(env.moon.intensity,0.f,20.f):0.f,
+        env.explicitSunDisc?1.f:0.f,float(env.stars.seed&0xffffffu),air.cloudDensity};
+    const auto& basis=env.stars.orientation.m;
+    constants.starBasisX={basis[0],basis[4],basis[8],air.turbidity};
+    constants.starBasisY={basis[1],basis[5],basis[9],float(air.clouds)};
+    constants.starBasisZ={basis[2],basis[6],basis[10],std::max(.00025f,env.sunAngularRadius)};
     const float density=env.aerial.extinctionPerMetre>0.f?env.aerial.extinctionPerMetre:
         env.fogDensity*settings.fogDensity*.09f;
     const Color scattered{env.aerial.albedo.r*env.skyColor.r*.87f,env.aerial.albedo.g*env.skyColor.g*.87f,
@@ -358,7 +371,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         if (const auto found=textures.find(volume.image.value);found!=textures.end()) {
             irradiance=found->second.view.Get();
             constants.irradianceOrigin=vector(volume.origin,volume.strength);
-            constants.irradianceInvSpacing={1.f/volume.spacing.x,1.f/volume.spacing.y,1.f/volume.spacing.z,0.f};
+            constants.irradianceInvSpacing={1.f/volume.spacing.x,1.f/volume.spacing.y,1.f/volume.spacing.z,volume.packedWidth()};
             constants.irradianceCells={volume.cells[0],volume.cells[1],volume.cells[2],0u};
         }
     }
@@ -389,6 +402,8 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             m.doubleSided,item.depth};
     });
     std::ranges::stable_sort(pass.transparent,[](const Candidate& a,const Candidate& b) { return a.depth>b.depth; });
+    const bool shadowed=!pass.casters.empty();
+    if (!shadowed) constants.depthRange[2]=0.f;
     if (!preview) pass.lights(constants,lights,view,projection,width,height,stats);
     ctx.UpdateSubresource(pass.frame.Get(),0,nullptr,&constants,0,0);
     ctx.VSSetConstantBuffers(0,1,pass.frame.GetAddressOf());
@@ -471,7 +486,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             {m.clearcoat,m.clearcoatRoughness,m.wetnessVariation,m.grazingOpacity},
             // The compatibility path can shade detailed water even without SSR.
             {m.surfaceWaterFilm?(report.requested.reflections==Quality::Ultra?2.f:1.f):0.f,
-                m.alphaMode==AlphaMode::Opaque && m.ormTexture.value?m.glassReflectance:0.f,0.f,0.f}};
+                m.alphaMode==AlphaMode::Opaque && m.ormTexture.value?m.glassReflectance:0.f,m.celShaded?1.f:0.f,0.f}};
         ctx.UpdateSubresource(pass.object.Get(),0,nullptr,&instance,0,0);
         if (boundMesh!=item.mesh) {
             constexpr UINT stride=sizeof(Vertex),offset=0;
@@ -491,7 +506,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     };
     ctx.OMSetBlendState(nullptr,nullptr,~0u);
     ctx.IASetInputLayout(pass.layout.Get());
-    if (shadowEdge) {
+    if (shadowed) {
         pass.shadow.ensure(gpu,shadowEdge,shadowEdge,DXGI_FORMAT_R32_TYPELESS,true);
         ctx.OMSetRenderTargets(0,nullptr,pass.shadow.depth.Get());
         ctx.ClearDepthStencilView(pass.shadow.depth.Get(),D3D11_CLEAR_DEPTH,1.f,0);
@@ -506,41 +521,46 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     if (!preview) pass.stamp(2);
     ctx.OMSetRenderTargets(1,hdr.color.GetAddressOf(),depth.depth.Get());
     ctx.ClearDepthStencilView(depth.depth.Get(),D3D11_CLEAR_DEPTH,0.f,0);
-    ctx.OMSetDepthStencilState(pass.off.Get(),0);
-    ctx.RSSetState(pass.raster.Get());
-    boundRaster=pass.raster.Get();
     place(0,0,width,height);
-    ctx.IASetInputLayout(nullptr);
-    ctx.VSSetShader(pass.fullscreen.Get(),nullptr,0);
-    ctx.PSSetShader(pass.sky.Get(),nullptr,0);
-    ctx.Draw(3,0);
-    ctx.IASetInputLayout(pass.layout.Get());
     ctx.VSSetShader(pass.vertex.Get(),nullptr,0);
     ctx.PSSetShader(pass.surface.Get(),nullptr,0);
     ctx.OMSetDepthStencilState(pass.write.Get(),0);
-    if (shadowEdge) ctx.PSSetShaderResources(4,1,pass.shadow.view.GetAddressOf());
+    if (shadowed) ctx.PSSetShaderResources(4,1,pass.shadow.view.GetAddressOf());
     if (constants.grid[0]) {
         ID3D11ShaderResourceView* lightsViews[]{pass.lightUpload.view.Get(),pass.rangeUpload.view.Get(),pass.indexUpload.view.Get()};
         ctx.PSSetShaderResources(8,3,lightsViews);
     }
     for (const auto& item:pass.opaque) draw(item,false);
-    if (!preview) pass.stamp(3);
+    // screenVs emits reversed depth zero. Shade only uncovered pixels,
+    // before compositing glass, glows and rain against the finished sky.
     ctx.OMSetDepthStencilState(pass.read.Get(),0);
-    auto* currentBlend=pass.blend.Get();
-    ctx.OMSetBlendState(currentBlend,nullptr,~0u);
-    for (const auto& item:pass.transparent) {
-        auto* desired=item.draw->material.alphaMode==AlphaMode::Additive?pass.add.Get():pass.blend.Get();
-        if (desired!=currentBlend) {
-            currentBlend=desired;
-            ctx.OMSetBlendState(currentBlend,nullptr,~0u);
+    ctx.RSSetState(pass.raster.Get());
+    boundRaster=pass.raster.Get();
+    ctx.IASetInputLayout(nullptr);
+    ctx.VSSetShader(pass.fullscreen.Get(),nullptr,0);
+    ctx.PSSetShader(pass.sky.Get(),nullptr,0);
+    ctx.Draw(3,0);
+    if (!preview) pass.stamp(3);
+    if (!pass.transparent.empty()) {
+        ctx.IASetInputLayout(pass.layout.Get());
+        ctx.VSSetShader(pass.vertex.Get(),nullptr,0);
+        ctx.PSSetShader(pass.surface.Get(),nullptr,0);
+        ID3D11BlendState* currentBlend=nullptr;
+        for (const auto& item:pass.transparent) {
+            auto* desired=item.draw->material.alphaMode==AlphaMode::Additive?pass.add.Get():pass.blend.Get();
+            if (desired!=currentBlend) {
+                currentBlend=desired;
+                ctx.OMSetBlendState(currentBlend,nullptr,~0u);
+            }
+            draw(item,false);
         }
-        draw(item,false);
+        ctx.OMSetBlendState(nullptr,nullptr,~0u);
+        ctx.IASetInputLayout(nullptr);
+        if (boundRaster!=pass.raster.Get()) ctx.RSSetState(pass.raster.Get());
     }
     if (!preview) pass.stamp(4);
     ctx.OMSetRenderTargets(1,&target,nullptr);
-    ctx.OMSetBlendState(nullptr,nullptr,~0u);
     ctx.OMSetDepthStencilState(pass.off.Get(),0);
-    ctx.RSSetState(pass.raster.Get());
     place(float(x),float(y),unsigned(outputWidth),unsigned(outputHeight));
     const bool bloom=!preview && settings.bloom!=Quality::Off && env.bloomScale>0.f;
     const auto& subject=env.speedEffects.subject;
@@ -555,10 +575,18 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     ctx.UpdateSubresource(pass.presentation.Get(),0,nullptr,resolveOptions.data(),0,0);
     ctx.PSSetConstantBuffers(2,1,pass.presentation.GetAddressOf());
     ctx.PSSetShaderResources(7,1,hdr.view.GetAddressOf());
-    ctx.IASetInputLayout(nullptr);
-    ctx.VSSetShader(pass.fullscreen.Get(),nullptr,0);
+    // Both scene targets have been detached. Only the resolve vertices read
+    // depth and HDR, so solar visibility adds no per-pixel texture lookups.
+    const bool solar=bloom && settings.bloomStrength>0.f && env.explicitSunDisc &&
+        env.sunIntensity>0.f && sun.y>0.f && dot(sun,cam.direction)>0.f;
+    if (solar) {
+        ID3D11ShaderResourceView* inputs[]{depth.view.Get(),nullptr,nullptr,hdr.view.Get()};
+        ctx.VSSetShaderResources(4,4,inputs);
+    }
+    ctx.VSSetShader(solar?pass.resolveVertex.Get():pass.fullscreen.Get(),nullptr,0);
     ctx.PSSetShader(pass.resolve.Get(),nullptr,0);
     ctx.Draw(3,0);
+    if (solar) ctx.VSSetShaderResources(4,4,empty);
     ctx.PSSetShaderResources(0,UINT(std::size(empty)),empty);
     if (!preview) {
         pass.stamp(5);

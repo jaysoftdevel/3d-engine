@@ -132,7 +132,7 @@ float4 temporalPs(ScreenVertex input) : SV_Target {
         [unroll] for (int j = 0; j < 2; ++j) {
             [unroll] for (int i = 0; i < 2; ++i) {
                 float4 neighbor = motionImage.Load(int3(clamp(origin + int2(i, j), 0, size - 1), 0));
-                float w = (i ? phase.x : 1.0 - phase.x) * (j ? phase.y : 1.0 - phase.y);
+                float w = (i != 0 ? phase.x : 1.0 - phase.x) * (j != 0 ? phase.y : 1.0 - phase.y);
                 float2 neighborVelocity = neighbor.w > 0.0 && neighbor.z > 0.0 ? neighbor.xy : float2(0, 0);
                 float2 delta = (neighborVelocity - motion.xy) * sourceSize.xy;
                 float conflict = smoothstep(0.36, 9.0, dot(delta, delta));
@@ -167,7 +167,7 @@ float4 temporalPs(ScreenVertex input) : SV_Target {
             float4 tap = previous.Load(int3(clamp(base + int2(x, y), 0, display - 1), 0));
             float agreement = motion.w <= 0.0 ? float(tap.a == 0.0) :
                 float(tap.a > 0.0) * (1.0 - smoothstep(depthLimit, depthLimit * 2.0, abs(tap.a - motion.z)));
-            float w = agreement * (x ? f.x : 1.0 - f.x) * (y ? f.y : 1.0 - f.y);
+            float w = agreement * (x != 0 ? f.x : 1.0 - f.x) * (y != 0 ? f.y : 1.0 - f.y);
             // Bound each sample before filtering to limit the spatial
             // influence of a barely covered HDR lamp or illuminated sign.
             saved += (detailed ? temporalColor(tap.rgb) : tap.rgb) * w;

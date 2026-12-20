@@ -251,7 +251,7 @@ inline void cinematicGraphicsTests(const std::function<void(bool, const char *)>
     r.end();
     r.validateFrame();
     auto clearSky = bytes();
-    test(cloud != clearSky, "ray-marched clouds change atmospheric sky pixels");
+    test(cloud != clearSky, "weather-dependent clouds change atmospheric sky pixels");
     std::array<unsigned char, 16> red{255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255};
     auto texture = r.createTexture(2, 2, red, false);
     r.begin(skyCamera, env);

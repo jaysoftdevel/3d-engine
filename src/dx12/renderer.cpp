@@ -54,8 +54,14 @@ Renderer::Impl::Impl(Platform& p,GraphicsSettings s,RendererStartup options):pla
     caps.localVideoMemoryBudgetBytes=adapter.localVideoMemoryBudgetBytes;
     caps.maximumFrameLatency=adapter.d3d12MaximumFrameLatency;
     caps.lowLatencyPresentation=caps.maximumFrameLatency!=0;
+    caps.hdr10Output=gpu.hdr10();
+    caps.variableRefreshPresentation=gpu.variableRefresh();
     report=resolveSettings(s,caps);
     sceneState=std::make_shared<dx12::SceneState>(gpu,report.effective,options,shader);
+    caps.fsr2Available=sceneState->fsr2.available();
+    wchar_t preference[2]{};
+    sceneState->preferFsr=caps.fsr2Available &&
+        GetEnvironmentVariableW(L"JSD_FSR2",preference,2)==1 && preference[0]==L'1';
     if (caps.nvidiaAdapter && caps.hardwareRayTracing) {
         caps.vendorUpscaling=sceneState->dlss.initialize(gpu);
         std::fprintf(stderr,"[JSD D3D12] %s\n",sceneState->dlss.status());

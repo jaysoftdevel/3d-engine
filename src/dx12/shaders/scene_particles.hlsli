@@ -23,35 +23,9 @@ ParticleVertex particleVs(uint vertex : SV_VertexID, uint instanceID : SV_Instan
     float3 center = sprite.positionSize.xyz;
     float3 motion = sprite.velocityRotation.xyz;
     float size = sprite.positionSize.w;
-    float alpha = sprite.color.a;
     output.age = sprite.shape.w;
     output.softness = sprite.shape.y;
     output.phase = sprite.velocityRotation.w;
-    if (sprite.flight.w > 0) {
-        float t = sprite.flight.x, drag = sprite.flight.z;
-        float3 gravity = float3(0, sprite.flight.y, 0);
-        if (drag < 0.015) {
-            center += (motion + 0.5 * gravity * t) * t;
-            motion += gravity * t;
-        } else {
-            // Use a series at tiny t to match the CPU's stable cull/sort trajectory.
-            float3 drift = sprite.windHeight.xyz + gravity / drag;
-            float3 initial = motion - drift;
-            float normalizedTime = drag * t;
-            float decay = exp(-normalizedTime);
-            float travel = normalizedTime < 0.01 ? t * (1.0 - normalizedTime * (0.5 - normalizedTime / 6.0)) :
-                (1.0 - decay) / drag;
-            center += drift * t + initial * travel;
-            motion = drift + initial * decay;
-        }
-        float3 ground = sprite.groundNormal.xyz;
-        if (dot(ground, ground) > 0.5)
-            alpha *= smoothstep(0.006, 0.026, dot(center, ground) - sprite.windHeight.w);
-        float life = max(0.0, 1.0 - output.age);
-        alpha *= sqrt(life) * (output.style == 2 ? 1.0 : life);
-        if (output.style == 7) size *= 1.0 + output.age * 1.65;
-        if (output.style == 8) size *= 1.0 + output.age * 2.65;
-    }
     if (output.style == 4) {
         // Expand distant emitters just enough to integrate their energy across pixel boundaries.
         float pixel = max(0.0, mul(viewProjection, float4(center, 1)).w) * rightVector.w;
@@ -71,7 +45,7 @@ ParticleVertex particleVs(uint vertex : SV_VertexID, uint instanceID : SV_Instan
     }
     output.world = center + (axis1 * offset.x + axis2 * offset.y) * size;
     output.position = mul(viewProjection, float4(output.world, 1));
-    output.color = float4(sprite.color.rgb, alpha);
+    output.color = sprite.color;
     return output;
 }
 float2 emitterIntegral(float2 x) {
@@ -88,6 +62,35 @@ float emitterCoverage(float2 uv, float2 footprint, float support) {
 }
 [earlydepthstencil]
 float4 particlePs(ParticleVertex input) : SV_Target {
+    if (input.style >= 11) {
+    float s=input.texturePosition.yx.x, t=input.texturePosition.yx.y;
+    float widthAA=min(.18,max(.014,fwidth(t)+fwidth(s)*.42));
+    float edge, accent;
+    if (input.style==11) {
+        float cloud=min(length(input.texturePosition.yx+float2(.30,.14))-.46,
+            min(length(input.texturePosition.yx-float2(.10,.23))-.56,length(input.texturePosition.yx-float2(.42,-.19))-.39));
+        edge=cloud+.023*sin(15.*s+6.*t);
+        accent=smoothstep(.07,.12,t+.18*s+.10*sin(7.*s));
+    } else if (input.style==12) {
+        float across=t-.13*sin(s*5.+input.age*9.);
+        float core=max(abs(across)-(.32-.27*s),abs(s)-.91);
+        float tongue=max(abs(t+.27+.1*s)-(.103-.085*s),abs(s+.12)-.68);
+        edge=min(core,tongue);
+        accent=1.-smoothstep(.04,.12,abs(across)+s*.12);
+    } else {
+        float bend=t-.14*s*s-.082*sin(4.*s+input.age*3.);
+        edge=max(abs(bend)-.11*(1.-s*s),abs(s)-.98);
+        float slash=max(abs(bend-.265+.14*s)-.044,abs(s+.22)-.41);
+        edge=min(edge,slash);
+        accent=smoothstep(-.4,.5,s);
+    }
+    float coverage=1.-smoothstep(-widthAA,widthAA,edge);
+    float outline=smoothstep(-.084-widthAA,-.084+widthAA,edge);
+    float3 paint=lerp(input.color.rgb*(.63+.45*accent),float3(.006,.010,.036),outline*.94);
+    if(input.style==12)paint+=float3(2.4,1.91,.54)*accent;
+    float inkAlpha=coverage*input.color.a;
+    return float4(paint,inkAlpha);
+}
     float r = dot(input.texturePosition, input.texturePosition);
     float opacity = exp(-r * 3.8) * (1.0 - smoothstep(0.62, 1.0, r));
     if (input.style == 4) {
@@ -101,11 +104,13 @@ float4 particlePs(ParticleVertex input) : SV_Target {
         opacity = (1.0 - smoothstep(0.05, 0.95, abs(input.texturePosition.x))) *
             (1.0 - smoothstep(0.12, 1.0, abs(input.texturePosition.y)));
     bool rain = input.style == 9;
-    if (rain) {
+    if (rain || input.style == 10) {
         float2 footprint = max(fwidth(input.texturePosition), 0.0001);
         float2 edge = 1.0 - smoothstep(float2(0.04, 0.18),
             min(1.0, float2(0.54, 0.91) + 0.42 * footprint), abs(input.texturePosition));
         opacity = edge.x * edge.y * min(1.0, 0.65 / footprint.x);
+        // The particle PSO already depth tests against opaque geometry.
+        if (input.style == 10) return float4(input.color.rgb, input.color.a * opacity);
     }
     bool smoke = input.style == 8;
     bool vapour = smoke || input.style == 1 || input.style == 7;

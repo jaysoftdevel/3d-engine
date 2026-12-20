@@ -21,6 +21,8 @@ struct Frame {
     Float4 irradianceOrigin,irradianceInvSpacing;
     std::array<unsigned,4> irradianceCells{};
     Float4 horizonLight,horizonDirection;
+    Float4 atmosphere,cloudLayer,moonDirectionRadius,celestialOptions;
+    Float4 starBasisX,starBasisY,starBasisZ;
 };
 struct Instance {
     Mat4 model,normal;
@@ -45,7 +47,7 @@ class Scene {
 public:
     explicit Scene(Device&);
     Device& gpu;
-    ComPtr<ID3D11VertexShader> vertex,shadowVertex,fullscreen;
+    ComPtr<ID3D11VertexShader> vertex,shadowVertex,fullscreen,resolveVertex;
     ComPtr<ID3D11PixelShader> surface,maskShadow,sky,resolve;
     ComPtr<ID3D11InputLayout> layout;
     ComPtr<ID3D11Buffer> frame,object,presentation,damage;

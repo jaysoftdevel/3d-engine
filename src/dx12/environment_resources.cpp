@@ -134,7 +134,7 @@ void Renderer::setReflectionGeometry(std::span<const ReflectionBox> geometry) {
         const auto& settings=impl->report.effective;
         if (!geometry.empty() && (settings.worldRayReflections || settings.worldRayShadows)) {
             state.prepareConfiguredPipelines(settings);
-            if (impl->caps.vendorUpscaling) state.prepareDlssPipelines();
+            if (impl->caps.vendorUpscaling || impl->caps.fsr2Available) state.prepareDlssPipelines();
         }
     }
     if (changed) resetHistory(false);

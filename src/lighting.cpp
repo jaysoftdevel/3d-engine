@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "frontier/detail/sun_shadow_grid.hpp"
 #include "shaders.hpp"
 #include "lighting_shaders.hpp"
 #include "scatter_shader.hpp"
@@ -106,9 +107,8 @@ void Renderer::Impl::drawShadows(){
   V3 center=camera.position+f*((begin+end)*.5f);
   float h=end*std::tan(camera.fovDegrees*pi/360),w=h*float(outputWidth)/outputHeight;
   const float extent=std::ceil((std::sqrt(h*h+w*w+std::pow((end-begin)*.5f,2.f))+2.15f)*16.f)/16.f;
-  auto lv=lookAt(center+sun*(extent+casterReach),center);const auto origin=transformPoint(lv,{});
-  float texel=2*extent/std::max(1,shadowSize/2);
-  lv.m[12]+=std::round(origin.x/texel)*texel-origin.x;lv.m[13]+=std::round(origin.y/texel)*texel-origin.y;
+  const float texel=2*extent/std::max(1,shadowSize/2);
+  const auto lv=detail::SunShadowGrid(sun).snapped(center,texel,extent+casterReach,camera.position);
   shadowMatrices[c]=orthographic(-extent,extent,-extent,extent,.1f,2*(extent+casterReach))*lv;
   }
   begin=std::max(camera.nearPlane,shadowBlendStarts[c]-1.20f);

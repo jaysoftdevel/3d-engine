@@ -8,6 +8,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -277,6 +278,7 @@ struct Device::Impl {
     GraphicsAdapter info;
     int width{},height{};
     unsigned swapFlags{};
+    bool hdr10{};
     bool recording{},outputActive{},vrs{};
 };
 
@@ -405,6 +407,24 @@ Device::Impl::Impl(HWND window,int initialWidth,int initialHeight,bool offscreen
         }
         require(result,"Create Direct3D 12 flip-model swap chain");
         require(created.As(&swap),"Get Direct3D 12 swap-chain interface");
+        // Choose the output once, before taking buffer references or building PSOs.
+        // On an SDR desktop DXGI can still advertise PQ conversion support.
+        ComPtr<IDXGIOutput> monitor;
+        ComPtr<IDXGIOutput6> advanced;
+        DXGI_OUTPUT_DESC1 monitorInfo{};
+        constexpr auto pq=DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        wchar_t forceSdr[2]{};
+        const bool sdr=GetEnvironmentVariableW(L"JSD_SDR",forceSdr,2)==1 && forceSdr[0]==L'1';
+        if (!sdr && SUCCEEDED(swap->GetContainingOutput(&monitor)) && SUCCEEDED(monitor.As(&advanced)) &&
+            SUCCEEDED(advanced->GetDesc1(&monitorInfo)) && monitorInfo.ColorSpace==pq &&
+            SUCCEEDED(swap->ResizeBuffers(frameCount,desc.Width,desc.Height,DXGI_FORMAT_R10G10B10A2_UNORM,swapFlags))) {
+            UINT support{};
+            hdr10=SUCCEEDED(swap->CheckColorSpaceSupport(pq,&support)) &&
+                (support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)!=0 && SUCCEEDED(swap->SetColorSpace1(pq));
+            if (!hdr10)
+                require(swap->ResizeBuffers(frameCount,desc.Width,desc.Height,outputFormat,swapFlags),
+                    "Restore Direct3D 12 SDR swap chain");
+        }
         if ((swapFlags&DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) &&
             SUCCEEDED(swap->SetMaximumFrameLatency(latency))) {
             const auto handle=swap->GetFrameLatencyWaitableObject();
@@ -569,7 +589,9 @@ void Device::Impl::createOutputs(int newWidth,int newHeight) {
     if (swap) {
         if (replacing)
             require(swap->ResizeBuffers(frameCount,static_cast<UINT>(newWidth),static_cast<UINT>(newHeight),
-                outputFormat,swapFlags),"Resize Direct3D 12 swap-chain buffers");
+                hdr10?DXGI_FORMAT_R10G10B10A2_UNORM:outputFormat,swapFlags),"Resize Direct3D 12 swap-chain buffers");
+        if (replacing && hdr10)
+            require(swap->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),"Restore HDR10 color space");
         for (unsigned i=0;i<frameCount;++i) {
             require(swap->GetBuffer(i,IID_PPV_ARGS(outputs[i].GetAddressOf())),"Get Direct3D 12 backbuffer");
             gpu->CreateRenderTargetView(outputs[i].Get(),nullptr,rtv(i));
@@ -640,6 +662,10 @@ ID3D12GraphicsCommandList* Device::commands() {
 }
 ID3D12DescriptorHeap* Device::srvHeap() const noexcept { return impl->shaderHeap.Get(); }
 GraphicsAdapter Device::adapterInfo() const { return impl->info; }
+bool Device::hdr10() const noexcept { return impl->hdr10; }
+bool Device::variableRefresh() const noexcept {
+    return impl->swap && (impl->swapFlags&DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)!=0;
+}
 bool Device::supportsVrs() const noexcept { return impl->vrs; }
 std::uint64_t Device::nextSceneFrameId() noexcept { return ++impl->sceneFrame; }
 void Device::resetQueueWait(bool enabled) noexcept {
@@ -750,6 +776,33 @@ FramePixels Device::capture() {
             start+std::size_t(row)*footprint.Footprint.RowPitch,rowBytes);
     const D3D12_RANGE written{0,0};
     readback->Unmap(0,&written);
+    if (state.hdr10) {
+        // Screenshot consumers always receive 8-bit sRGB, including in PQ mode.
+        static const auto linear=[] {
+            std::array<float,1024> lut{};
+            for (unsigned i=0;i<lut.size();++i) {
+                const float y=std::pow(float(i)/1023.f,1.f/78.84375f);
+                lut[i]=std::pow(std::max(0.f,y-.8359375f)/(18.8515625f-18.6875f*y),
+                    1.f/.1593017578125f)*(10000.f/203.f);
+            }
+            return lut;
+        }();
+        const auto srgb=[](float v) {
+            v=std::clamp(v,0.f,1.f);
+            const float s=v<.0031308f?12.92f*v:1.055f*std::pow(v,1.f/2.4f)-.055f;
+            return static_cast<unsigned char>(s*255.f+.5f);
+        };
+        for (std::size_t i=0;i<pixels.rgba.size();i+=4) {
+            auto* c=&pixels.rgba[i];
+            std::uint32_t bits{};
+            std::memcpy(&bits,c,sizeof(bits));
+            const float r=linear[bits&1023u],g=linear[(bits>>10)&1023u],b=linear[(bits>>20)&1023u];
+            c[0]=srgb(1.66049f*r-.58764f*g-.07285f*b);
+            c[1]=srgb(-.12455f*r+1.1329f*g-.00835f*b);
+            c[2]=srgb(-.01815f*r-.10058f*g+1.11873f*b);
+            c[3]=255;
+        }
+    }
     return pixels;
 }
 

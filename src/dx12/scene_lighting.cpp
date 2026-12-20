@@ -1,5 +1,6 @@
 #include "scene_state.hpp"
 #include "frontier/detail/light_shape.hpp"
+#include "frontier/detail/sun_shadow_grid.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@ void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights
         const auto projected=detail::projectLightVolume(index,volume,projection,nearPlane,farPlane);
         if (!projected) continue;
         bounds.push_back(*projected);
+        queue.contactLight|=light.contactShadowReach>=.08f;
         const float emitterRadius=std::min(light.radius,std::max(.015f,light.sourceRadiusMetres));
         queue.lights.push_back({vector4(light.position,light.radius),color4(light.color,light.intensity),
             vector4(direction,std::cos(light.outerCone)),
@@ -48,19 +50,12 @@ void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights
 
 Mat4 shadowMatrix(const Camera& camera,const Environment& env,float range,unsigned edge,
     Float4& filter) {
-    const auto sun=normalized(env.sunDirection);
-    auto center=camera.position+camera.direction*(range*.25f);
-    const auto axes=lookAt(sun,{});
-    const auto right=matrixRow(axes,0),up=matrixRow(axes,1);
+    const auto center=camera.position+camera.direction*(range*.25f);
     const float texelSize=2.f*range/float(edge);
     constexpr float nearPlane=.1f;
     const float farPlane=range*3.f+64.f;
     filter={1.f/float(edge),.9f,texelSize/(farPlane-nearPlane),texelSize};
-    for (const auto axis:{right,up}) {
-        const float coordinate=dot(center,axis);
-        center+=axis*(std::round(coordinate/texelSize)*texelSize-coordinate);
-    }
-    const auto view=lookAt(center+sun*(range+32.f),center);
+    const auto view=detail::SunShadowGrid(env.sunDirection).snapped(center,texelSize,range+32.f,camera.position);
     return orthographic(-range,range,-range,range,nearPlane,farPlane)*view;
 }
 

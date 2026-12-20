@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.135";
+inline constexpr const char *Version = "0.5.141";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -53,7 +53,10 @@ struct Transform {
     float yaw = 0;
     float pitch = 0, roll = 0;
 };
-enum class TextureProjection { UV, Triplanar };
+// Pavement uses world metres in XZ. WeatheredUV keeps the authored coordinates
+// of fitted surfaces such as bridge castings and sidewalk joints. Both add
+// world-anchored variation to color, roughness and moisture on opaque surfaces.
+enum class TextureProjection { UV, Triplanar, Pavement, WeatheredUV };
 enum class AlphaMode { Opaque, Mask, Blend, Additive };
 enum class SurfaceKind { Textured, Rock, Soil, Concrete, PaintedMetal, BareMetal, Rubber, Regolith, HullPanels, InteriorPanels, RobotArmor, DeckPlating, FabricWeave, Console, PressureDoor, SolarShield, PhotovoltaicCells, CorridorDeck };
 enum class WaterMotion { Still, Swell, Ripple };
@@ -131,6 +134,8 @@ struct Material {
     bool windWeightFromAlpha = false;
     // Broaden the texture footprint of small emitters such as distant rooms.
     bool filterDistantEmission = false;
+    // Quantized diffuse shading and an ink silhouette for character meshes.
+    bool celShaded = false;
 };
 // Result of Renderer::pick: what the visibility buffer holds at one pixel, with the triangle's attributes rebuilt
 // analytically from the pixel ray. Displacement applied by the vertex shader (wind, water, tires, panel damage) is not
@@ -265,6 +270,13 @@ struct IrradianceVolume {
     V3 origin{}, spacing{1,1,1};
     std::array<unsigned,3> cells{};
     float strength{};
+    // Optional square sky mask below one horizontal strip of XZ planes.
+    // Zero retains the original vertical strip without a sky mask.
+    unsigned skyMaskSize{};
+    bool skyMaskEnabled{true};
+    float packedWidth() const {
+        return skyMaskEnabled?float(skyMaskSize):-float(skyMaskSize);
+    }
     bool active() const {
         return image.value && strength>0.f && cells[0]>=2u && cells[1]>=2u && cells[2]>=2u &&
             spacing.x>0.f && spacing.y>0.f && spacing.z>0.f;
@@ -418,8 +430,10 @@ struct ProceduralScatter {
     std::array<AABB,2> exclusions{};
 };
 
-enum class ParticleStyle { Dust, Steam, Spark, Sand, Light, Chip, WaterDrop, WaterMist, Smoke, Rain };
-// Ballistic motion from the submitted position and velocity, evaluated on the GPU.
+// PrelitRain uses Rain's streak shape with caller-provided radiance. It
+// needs no light grid lookup, volumetric scattering or ballistic state.
+enum class ParticleStyle { Dust, Steam, Spark, Sand, Light, Chip, WaterDrop, WaterMist, Smoke, Rain, PrelitRain, InkSmoke, InkFlame, InkTrail };
+// Ballistic motion from the submitted position and velocity, sampled once for visibility and drawing.
 struct ParticleFlight {
     V3 wind{}, surfaceNormal{};
     float time=0, gravity=0, drag=0, surfaceHeight=0;
@@ -529,7 +543,7 @@ struct Statistics {
     unsigned meshletBatches = 0, meshletsTested = 0, meshletsCulled = 0;
     unsigned dxrInstances{};
     std::uint64_t dxrBytes{};
-    bool dxrReflections{}, dxrShadows{}, dlssActive{};
+    bool dxrReflections{}, dxrShadows{}, dlssActive{}, fsr2Active{};
 };
 
 struct SceneObserver {

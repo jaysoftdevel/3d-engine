@@ -218,7 +218,8 @@ float filterSun(SunSample s,float radius,int count){
  }
  return value/float(count);
 }
-float shadow(vec3 n){
+float shadow(vec3 n,out float nearWeight){
+ nearWeight=0.;
  if(shadowQuality==0||receiveShadow==0||cascadeCount==0)return 1.;
  float z=-(view*vec4(P,1.)).z;
  if(z>=shadowSplits[cascadeCount-1])return 1.;
@@ -232,6 +233,7 @@ float shadow(vec3 n){
  if(!nearSample.visible)return 1.;
  float blend=smoothstep(shadowBlendStarts[cascade],shadowSplits[cascade],z);
  blend=max(blend,1.-smoothstep(1.5,6.,nearSample.margin));
+ if(cascade==0)nearWeight=1.-blend;
  SunSample farSample=nearSample;
  bool overlap=blend>0. && cascade+1<cascadeCount;
  if(overlap){
@@ -251,6 +253,10 @@ float shadow(vec3 n){
  if(overlap)value=mix(value,filterSun(farSample,radius,taps),blend);
  else if(cascade==cascadeCount-1)value=mix(value,1.,blend);
  return value;
+}
+float shadow(vec3 n){
+ float unused;
+ return shadow(n,unused);
 }
 )SHADOW";
 inline const std::string emitterShape=std::string(lightDistribution)+R"EMITTER(

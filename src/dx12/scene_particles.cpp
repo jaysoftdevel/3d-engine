@@ -1,4 +1,5 @@
 #include "scene_state.hpp"
+#include "../particle_sample.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -55,48 +56,19 @@ void addSprites(FrameScratch& scratch,std::span<const ParticleSprite> sprites,co
     auto& additive=scratch.additiveSprites;
     transparent.clear();
     additive.clear();
-    for (const auto& event:sprites) {
-        if (!(event.size>0.f && event.color.a>0.f)) continue;
-        auto position=event.position,velocity=event.velocity;
-        float opacity=event.color.a;
-        float size=event.size;
-        if (event.flight) {
-            const auto& flight=*event.flight;
-            const V3 gravity{0.f,flight.gravity,0.f};
-            const float t=std::max(0.f,flight.time);
-            if (flight.drag<.015f) {
-                position+=(velocity+gravity*(.5f*t))*t;
-                velocity+=gravity*t;
-            } else {
-                const auto drift=flight.wind+gravity/flight.drag;
-                const auto initial=velocity-drift;
-                position+=drift*t+initial*(-std::expm1(-flight.drag*t)/flight.drag);
-                velocity=drift+initial*std::exp(-flight.drag*t);
-            }
-            if (dot(flight.surfaceNormal,flight.surfaceNormal)>.5f) {
-                const float ground=clamp((dot(position,flight.surfaceNormal)-flight.surfaceHeight-.006f)/.020f);
-                opacity*=ground*ground*(3.f-2.f*ground);
-            }
-            const float life=std::max(0.f,1.f-event.age);
-            opacity*=event.style==ParticleStyle::Spark?std::sqrt(life):life*std::sqrt(life);
-            if (event.style==ParticleStyle::WaterMist) size*=1.f+event.age*1.65f;
-            if (event.style==ParticleStyle::Smoke) size*=1.f+event.age*2.65f;
-            if (opacity<.001f) continue;
-        }
-        const float extent=size*(1.f+std::min(32.f,length(velocity)*std::max(0.f,event.stretch)));
+    for (const auto& source:sprites) {
+        if (!(source.size>0.f && source.color.a>0.f)) continue;
+        const auto event=sampleSprite(source);
+        if (event.ballistic && event.color.a<.001f) continue;
+        const auto position=event.position;
+        const float extent=event.size*(1.f+std::min(32.f,length(event.velocity)*std::max(0.f,event.stretch)));
         if (!frustum.intersects({position,{extent,extent,extent}})) {
             ++stats.culledSprites;
             continue;
         }
         Sprite sprite{vector4(event.position,event.size),vector4(event.velocity,event.rotation),color4(event.color),
-            {event.stretch,event.softness,float(event.style),event.age},{},{},{}};
-        if (event.flight) {
-            const auto& flight=*event.flight;
-            sprite.flight={std::max(0.f,flight.time),flight.gravity,flight.drag,1.f};
-            sprite.windHeight=vector4(flight.wind,flight.surfaceHeight);
-            sprite.groundNormal=vector4(flight.surfaceNormal);
-            ++stats.ballisticParticleSprites;
-        }
+            {event.stretch,event.softness,float(event.style),event.age}};
+        if (event.ballistic) ++stats.ballisticParticleSprites;
         if (event.style==ParticleStyle::Light || event.style==ParticleStyle::Spark) {
             additive.push_back(sprite);
             if (event.style==ParticleStyle::Light) {

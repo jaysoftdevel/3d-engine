@@ -1,4 +1,5 @@
 #include "scene_state.hpp"
+#include "driving_budget.hpp"
 #include <frontier/detail/reflection_extent.hpp>
 
 #include <algorithm>
@@ -123,6 +124,7 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     frame.displaySize={float(width),float(height),1.f/float(width),1.f/float(height)};
     const bool motionBuffer=frame.temporalResources[0]!=noIndex;
     const bool temporal=frame.temporalResources[3]!=0u;
+    const auto tier=frame.shadowResources[2];
     const bool ambientOcclusion=frame.occlusionResources[0]!=0u && !queue.opaque.empty();
     const auto resolveWidth=temporal?state.temporal.history.front().width:targets.width;
     const auto resolveHeight=temporal?state.temporal.history.front().height:targets.height;
@@ -139,10 +141,7 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
         frame.reflectionOptions[0]>=static_cast<unsigned>(Quality::High);
     if (reflections) {
         state.reflectionSurface.ensure(gpu,targets.width,targets.height,reflectionSurfaceFormat);
-        const auto halfWidth=(targets.width+1u)/2u,halfHeight=(targets.height+1u)/2u;
-        const float traceScale=std::min({1.f,1280.f/float(halfWidth),720.f/float(halfHeight)});
-        const auto traceWidth=std::max(1u,static_cast<unsigned>(float(halfWidth)*traceScale));
-        const auto traceHeight=std::max(1u,static_cast<unsigned>(float(halfHeight)*traceScale));
+        const auto [traceWidth,traceHeight]=traceExtent(targets.width,targets.height,tier);
         const auto& previous=reflectionHistory.traces[reflectionHistory.slot];
         if (preserveTrace && reflectionHistory.valid && state.temporal.valid &&
             previous.width==traceWidth && previous.height==traceHeight) {
@@ -180,8 +179,10 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     const bool fusedMotion=motionBuffer && !depthPrepass;
     const bool depthBeforeTranslucency=reflections || ambientOcclusion ||
         (frame.froxelGrid[0]!=0 && queue.lightSpriteStart!=0);
-    const bool neural=temporal && (&targets==&state.scene) && state.dlssFrame;
-    const bool lateDepth=!depthPrepass && !depthBeforeTranslucency && (frame.postLens[2]>0.f || neural);
+    const bool vendorResolve=temporal && (&targets==&state.scene) && (state.dlssFrame || state.fsrFrame);
+    const bool solarBloom=frame.resources[3]!=noIndex && frame.celestialOptions[1]>.5f &&
+        frame.sunDirection[1]>0.f && frame.sunColorIntensity[3]>0.f;
+    const bool lateDepth=!depthPrepass && !depthBeforeTranslucency && (frame.postLens[2]>0.f || vendorResolve || solarBloom);
     const bool traceRays=reflections && (frame.rayResources[2]&1u);
     const bool shadowRays=!queue.opaque.empty() && (frame.rayResources[2]&2u);
     const bool rayActive=state.prepareRays(shadowRays,traceRays,depthPrepass,motionBuffer,reflections);
@@ -349,16 +350,12 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
         drawFullscreenTarget(gpu,reflectionHistory.traces[reflectionHistory.slot],
             rayActive && traceRays?state.dxrTrace.Get():state.traceReflection.Get());
         gpu.transition(targets.hdr.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
-        commands->OMSetRenderTargets(1,&color,FALSE,nullptr);
-        viewport(commands,0,0,static_cast<int>(targets.width),static_cast<int>(targets.height));
-        commands->SetPipelineState(state.compositeReflection.Get());
-        commands->DrawInstanced(3,1,0,0);
-        commands->OMSetRenderTargets(1,&color,FALSE,&depthRead);
         if (stats) {
-            const unsigned passes=waveDepth?3u:hierarchy?4u:2u;
-            stats->drawCalls+=waveDepth?2u:passes;
-            stats->postPasses+=passes;
-            stats->screenReflectionPasses=passes;
+            // The final composite is shared with AO and counted below.
+            const unsigned steps=waveDepth?2u:hierarchy?3u:1u;
+            stats->drawCalls+=waveDepth?1u:steps;
+            stats->postPasses+=steps;
+            stats->screenReflectionPasses=steps+1u;
         }
     }
     if (&targets==&state.scene) {
@@ -367,30 +364,41 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     }
     if (ambientOcclusion) {
         auto& occlusion=state.occlusion;
-        const unsigned w=std::min(960u,(targets.width+1u)/2u),h=std::min(540u,(targets.height+1u)/2u);
+        const auto [w,h]=tier?traceExtent(targets.width,targets.height,tier):
+            std::array{std::min(960u,(targets.width+1u)/2u),std::min(540u,(targets.height+1u)/2u)};
         const auto& previous=occlusion.targets[occlusion.slot];
         if (occlusion.valid && motionBuffer && state.temporal.valid && previous.width==w && previous.height==h) {
             frame.occlusionResources[2]=previous.srv.index;
             frame.occlusionReprojection=occlusion.jitter;
         }
-        occlusion.slot=1u-occlusion.slot;
+        // Without motion there is no history read, so one target suffices.
+        occlusion.slot=motionBuffer?1u-occlusion.slot:0u;
+        if (!motionBuffer) occlusion.targets[1].release(gpu);
         auto& current=occlusion.targets[occlusion.slot];
         current.ensure(gpu,w,h);
         frame.occlusionResources[1]=current.srv.index;
         bindFrameConstants(gpu,frame);
         drawFullscreenTarget(gpu,current,state.traceOcclusion.Get());
-        commands->OMSetRenderTargets(1,&color,FALSE,nullptr);
-        viewport(commands,0,0,static_cast<int>(targets.width),static_cast<int>(targets.height));
-        commands->SetPipelineState(state.compositeOcclusion.Get());
-        commands->DrawInstanced(3,1,0,0);
-        commands->OMSetRenderTargets(1,&color,FALSE,&depthRead);
         occlusion.valid=motionBuffer;
         occlusion.jitter=frame.temporalOptions;
         if (stats) {
-            stats->drawCalls+=2;
-            stats->postPasses+=2;
+            ++stats->drawCalls;
+            ++stats->postPasses;
         }
     } else if (&targets==&state.scene) state.occlusion.valid=false;
+    if (ambientOcclusion || reflections) {
+        // Both traces consume opaque depth. AO never reads the scene color,
+        // so defer reflection blending until both traces are available.
+        commands->OMSetRenderTargets(1,&color,FALSE,nullptr);
+        viewport(commands,0,0,static_cast<int>(targets.width),static_cast<int>(targets.height));
+        commands->SetPipelineState(ambientOcclusion?state.compositeOcclusion.Get():state.compositeReflection.Get());
+        commands->DrawInstanced(3,1,0,0);
+        commands->OMSetRenderTargets(1,&color,FALSE,&depthRead);
+        if (stats) {
+            ++stats->drawCalls;
+            ++stats->postPasses;
+        }
+    }
     if (stats) gpu.timestamp(TimingPoint::Transparency);
     renderBatches(state,queue.transparent,ScenePass::Color,stats);
     if (stats) gpu.timestamp(TimingPoint::Particles);
@@ -426,13 +434,16 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
             resolveFrame.displaySize=historySize;
             bindFrameConstants(gpu,resolveFrame);
         }
-        bool neuralOutput=false;
-        if (neural) {
+        bool vendorOutput=false;
+        if (vendorResolve) {
             drawFullscreenTarget(gpu,state.dlssMotionTarget,state.dlssVelocity.Get());
             commands->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
-            neuralOutput=state.dlss.evaluate(targets.hdr.Get(),targets.depth.Get(),state.dlssMotionTarget.color.Get(),
-                frame.temporalOptions[0],frame.temporalOptions[1],frame.temporalResources[1]==noIndex);
-            // NGX owns command-list state during evaluation, even on failure.
+            auto evaluate=[&](auto& backend) {
+                return backend.evaluate(targets.hdr.Get(),targets.depth.Get(),state.dlssMotionTarget.color.Get(),
+                    frame.temporalOptions[0],frame.temporalOptions[1],frame.temporalResources[1]==noIndex);
+            };
+            vendorOutput=state.fsrFrame?evaluate(state.fsr2):evaluate(state.dlss);
+            // Both SDKs own command-list state during evaluation, even on failure.
             // Fullscreen passes use the bindless heap, frame CBV and draw index.
             ID3D12DescriptorHeap* heaps[]={gpu.srvHeap()};
             commands->SetDescriptorHeaps(1,heaps);
@@ -441,15 +452,16 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
             commands->SetGraphicsRoot32BitConstant(1,0,0);
             auto publish=frame;
             publish.displaySize=historySize;
-            if (neuralOutput) publish.temporalResources[2]=state.dlss.outputSrv();
+            if (vendorOutput) publish.temporalResources[2]=state.fsrFrame?state.fsr2.outputSrv():state.dlss.outputSrv();
             bindFrameConstants(gpu,publish);
             if (stats) {
-                stats->dlssActive=neuralOutput;
+                stats->dlssActive=vendorOutput && state.dlssFrame;
+                stats->fsr2Active=vendorOutput && state.fsrFrame;
                 ++stats->postPasses;
                 ++stats->drawCalls;
             }
         }
-        drawFullscreenTarget(gpu,history,neuralOutput?state.dlssPublish.Get():state.temporalResolve.Get());
+        drawFullscreenTarget(gpu,history,vendorOutput?state.dlssPublish.Get():state.temporalResolve.Get());
         frame.resources[2]=history.srv.index;
         frame.sourceSize=historySize;
         frame.upVector[3]=1.f;
@@ -503,7 +515,7 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     }
     commands->OMSetRenderTargets(1,&destination,FALSE,nullptr);
     viewport(commands,x,y,width,height);
-    commands->SetPipelineState(state.resolve.Get());
+    commands->SetPipelineState(gpu.hdr10() && &targets==&state.scene ? state.resolveHdr10.Get() : state.resolve.Get());
     commands->DrawInstanced(3,1,0,0);
     state.dxrSurface=false;
     if (depthPrepass || depthBeforeTranslucency || lateDepth)

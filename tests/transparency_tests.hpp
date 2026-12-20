@@ -126,6 +126,18 @@ void transparencyGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     };
     check(std::abs(single(true)-single(false))<=3,
           "a single transparent layer matches sorted blending");
+    const unsigned singleTriangles=renderer.statistics().triangles;
+    const auto previousAA=settings.antiAliasing;
+    settings.antiAliasing=AntiAliasing::TAA;
+    for (bool weighted : {false,true}) {
+        const auto intensity=single(weighted);
+        const auto& temporal=renderer.statistics();
+        check(renderer.settings().effective.antiAliasing==AntiAliasing::TAA &&
+              temporal.orderIndependentTransparency==weighted &&
+              singleTriangles>0 && temporal.triangles==singleTriangles && intensity>20,
+              "temporal coverage shares the original transparent geometry draw");
+    }
+    settings.antiAliasing=previousAA;
 
     // Additive surfaces commute and bypass the weighted target, so they still add on top of blended ones.
     settings.orderIndependentTransparency=true;

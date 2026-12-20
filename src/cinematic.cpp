@@ -6,23 +6,6 @@
 #include <stdexcept>
 namespace rf::gfx {
 using namespace vl;
-namespace {
-using ParticleInstance = std::array<float,28>;
-
-struct ParticlePose { V3 position,velocity; };
-ParticlePose particlePose(const ParticleSprite& particle) {
-    if (!particle.flight) return {particle.position,particle.velocity};
-    const auto& flight=*particle.flight;
-    const V3 gravity{0,flight.gravity,0};
-    const float t=flight.time;
-    if (flight.drag<.015f)
-        return {particle.position+(particle.velocity+gravity*(.5f*t))*t,particle.velocity+gravity*t};
-    const V3 drift=flight.wind+gravity/flight.drag;
-    const V3 initial=particle.velocity-drift;
-    return {particle.position+drift*t+initial*(-std::expm1(-flight.drag*t)/flight.drag),
-        drift+initial*std::exp(-flight.drag*t)};
-}
-}
 void Renderer::Impl::initializeCinematic() {
     schedule(skyProgram,true,cinematic::skyVertex, cinematic::sky);
     schedule(particleProgram,true,cinematic::particleVertex, cinematic::particleFragment);
@@ -41,7 +24,7 @@ void Renderer::Impl::initializeCinematic() {
     gl.GenBuffers(1, &particleVbo);
     gl.BindVertexArray(particleVao);
     gl.BindBuffer(GL_ARRAY_BUFFER, particleVbo);
-    for (unsigned n = 0; n < 7; n++) {
+    for (unsigned n = 0; n < 4; n++) {
         gl.EnableVertexAttribArray(n);
         gl.VertexAttribDivisor(n, 1);
     }
@@ -80,7 +63,7 @@ void Renderer::particles(std::span<const ParticleSprite> particles) {
               p.color.g, p.color.b, p.color.a, p.size, p.rotation, p.stretch, p.softness, p.age})
             if (!std::isfinite(f))
                 throw std::invalid_argument("nonfinite particle sprite");
-        if (p.size <= 0 || p.softness < 0 || p.stretch < 0 || int(p.style) < 0 || p.style>ParticleStyle::Rain)
+        if (p.size <= 0 || p.softness < 0 || p.stretch < 0 || int(p.style) < 0 || p.style>ParticleStyle::InkTrail)
             throw std::invalid_argument("invalid particle sprite");
         if (p.flight) {
             const auto& f=*p.flight;
@@ -92,17 +75,19 @@ void Renderer::particles(std::span<const ParticleSprite> particles) {
                 throw std::invalid_argument("invalid particle flight");
         }
     }
-    i.particleCommands.insert(i.particleCommands.end(), particles.begin(), particles.end());
+    i.particleCommands.reserve(i.particleCommands.size()+particles.size());
+    for (const auto& p:particles) i.particleCommands.push_back(sampleSprite(p));
     i.rendered = false;
 }
 void Renderer::Impl::bindParticleAttributes(std::size_t first) {
-    for (unsigned n=0;n<7;++n)
+    for (unsigned n=0;n<4;++n)
         gl.VertexAttribPointer(n,4,GL_FLOAT,0,sizeof(ParticleInstance),
             reinterpret_cast<const void*>(first*sizeof(ParticleInstance)+n*4*sizeof(float)));
     particleAttributeStart=first;
 }
 void Renderer::Impl::prepareParticles() {
-    particleDepthOrder.clear();
+    auto& order=particleOrder;
+    order.clear();
     if (particleCommands.empty())
         return;
     const float far=camera.farPlane>0?camera.farPlane:settings().viewDistance;
@@ -110,50 +95,36 @@ void Renderer::Impl::prepareParticles() {
         camera.fovDegrees,float(outputWidth)/float(outputHeight),camera.nearPlane,far));
     const V3 forward=normalized(camera.direction);
     const float inverseProjectionHeight=2.f/(projection.m[5]*float(height));
-    std::vector<std::pair<float,std::size_t>> order;
     order.reserve(particleCommands.size());
     for (std::size_t n=0;n<particleCommands.size();++n) {
         const auto& particle=particleCommands[n];
-        const auto pose=particlePose(particle);
-        const float depth=dot(pose.position-camera.position,forward);
+        const float depth=dot(particle.position-camera.position,forward);
         float size=particle.size,extension=1.f;
         if (particle.style==ParticleStyle::Light) {
             const float pixel=std::max(0.f,depth)*inverseProjectionHeight;
             size=std::max(size,2.45f*pixel)+1.5f*pixel;
         }
-        else {
-            if (particle.flight) {
-                if (particle.style==ParticleStyle::WaterMist) size*=1.f+1.65f*particle.age;
-                if (particle.style==ParticleStyle::Smoke) size*=1.f+2.65f*particle.age;
-            }
-            extension+=length(pose.velocity)*particle.stretch;
-        }
+        else extension+=length(particle.velocity)*particle.stretch;
         const float extent=1.415f*size*extension+.004f;
-        if (particle.color.a>=.001f && frustum.intersects({pose.position,{extent,extent,extent}}))
+        if (particle.color.a>=.001f && frustum.intersects({particle.position,{extent,extent,extent}}))
             order.emplace_back(depth,n);
     }
     stats.culledSprites=unsigned(particleCommands.size()-order.size());
     if (order.empty()) return;
     // Sort by the projected center used by the GPU so flight across a pane changes its layer.
-    std::stable_sort(order.begin(), order.end(),
-                     [](const auto& a,const auto& b) { return a.first>b.first; });
-    std::vector<ParticleInstance> gpu;
+    std::sort(order.begin(),order.end(),[](const auto& a,const auto& b) {
+        return a.first==b.first?a.second<b.second:a.first>b.first;
+    });
+    auto& gpu=particleInstances;
+    gpu.clear();
     gpu.reserve(order.size());
-    particleDepthOrder.reserve(order.size());
-    for (const auto& [depth,index]:order) {
-        particleDepthOrder.push_back(depth);
+    for (const auto& item:order) {
+        const auto index=item.second;
         auto &p = particleCommands[index];
         gpu.push_back({p.position.x, p.position.y, p.position.z, p.size, p.velocity.x, p.velocity.y,
                        p.velocity.z, p.stretch, p.color.r, p.color.g, p.color.b, p.color.a, p.rotation,
                        p.softness, p.age, float(p.style)});
-        if (p.flight) {
-            const auto& f=*p.flight;
-            auto& data=gpu.back();
-            const std::array flight{f.time,f.gravity,f.drag,1.f,f.wind.x,f.wind.y,f.wind.z,f.surfaceHeight,
-                f.surfaceNormal.x,f.surfaceNormal.y,f.surfaceNormal.z,0.f};
-            std::copy(flight.begin(),flight.end(),data.begin()+16);
-            ++stats.ballisticParticleSprites;
-        }
+        if (p.ballistic) ++stats.ballisticParticleSprites;
         if (p.style==ParticleStyle::Light) {
             ++stats.lightSprites;
             stats.farthestLightSpriteMetres=std::max(stats.farthestLightSpriteMetres,distance(camera.position,p.position));

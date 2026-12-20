@@ -34,10 +34,14 @@ void main(){
  for(int p=0;p<6&&visible;p++)
   if(dot(planes[p].xyz,centre)+planes[p].w<-radius)visible=false;
  // The cone test assumes a uniform scale and an outward winding, so it is skipped for sheared or stretched instances.
- if(visible&&useCone!=0u&&ml.cone.w<1.&&abs(lx-ly)<.01*scale&&abs(ly-lz)<.01*scale&&
-    max(xy,max(xz,yz))<.001*scale*scale&&dot(cross(sx,sy),sz)>0.){
-  vec3 axis=normalize(mat3(item.model)*ml.cone.xyz),toward=centre-eye;
-  if(dot(toward,axis)>=ml.cone.w*length(toward)+radius)visible=false;
+ if(visible&&useCone!=0u&&ml.cone.w<1.&&max(abs(lx-ly),abs(ly-lz))<.00001*scale&&
+    max(xy,max(xz,yz))<.00001*scale*scale&&dot(cross(sx,sy),sz)>0.){
+  // The spare range word holds the distance from the sphere centre to
+  // the common apex. Leave a margin for transform and winding roundoff.
+  vec3 axis=mat3(item.model)*ml.cone.xyz;
+  vec3 toward=(centre-eye)-axis*uintBitsToFloat(ml.range.z);
+  float margin=.003+.0001*(length(toward)+radius);
+  if(dot(toward,normalize(axis))>ml.cone.w*length(toward)+margin)visible=false;
  }
  if(countSurvivors!=0u&&visible)atomicAdd(survivors,1u);
  commands[id]=Command(ml.range.y,visible?1u:0u,ml.range.x,0u,slotBase+inst);

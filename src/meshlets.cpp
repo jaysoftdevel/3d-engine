@@ -2,6 +2,7 @@
 #include "meshlet_shader.hpp"
 #include <algorithm>
 #include <numeric>
+#include <bit>
 
 namespace rf::gfx {
 using namespace vl;
@@ -61,7 +62,9 @@ bool Renderer::Impl::buildMeshlets(GpuMesh &m) {
     for (std::size_t first = 0; first < triangles; first += trianglesPerMeshlet) {
         const std::size_t last = std::min(triangles, first + trianglesPerMeshlet);
         V3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f}, axis{};
-        std::vector<V3> normals;
+        struct FacePlane { V3 normal, point; };
+        std::array<FacePlane,trianglesPerMeshlet> faces;
+        unsigned faceCount=0;
         for (std::size_t k = first; k < last; ++k) {
             const unsigned t = order[k];
             const V3 a = vertices[indices[3 * t]].p, b = vertices[indices[3 * t + 1]].p, c = vertices[indices[3 * t + 2]].p;
@@ -71,8 +74,9 @@ bool Renderer::Impl::buildMeshlets(GpuMesh &m) {
             }
             const V3 face = cross(b - a, c - a);
             if (dot(face, face) > 1e-20f) {
-                normals.push_back(normalized(face));
-                axis = axis + normals.back();
+                const auto n=face*(1.f/std::sqrt(dot(face,face)));
+                faces[faceCount++]={n,a};
+                axis = axis + n;
             }
             for (unsigned corner = 0; corner < 3; ++corner)
                 sorted.push_back(indices[3 * t + corner]);
@@ -83,13 +87,21 @@ bool Renderer::Impl::buildMeshlets(GpuMesh &m) {
             for (unsigned corner = 0; corner < 3; ++corner)
                 radius = std::max(radius, distance(vertices[indices[3 * order[k] + corner]].p, centre));
         axis = dot(axis, axis) > 1e-12f ? normalized(axis) : V3{0, 1, 0};
-        float lowest = 1.f;
-        for (const V3 &n : normals)
-            lowest = std::min(lowest, dot(n, axis));
+        // Find an apex behind every face plane. From there the normal
+        // cone bounds the entire cluster, even for an eye close to the
+        // surface. The original sphere remains the frustum/range bound.
+        float lowest = faceCount ? 1.f : 0.f, retreat = 0.f;
+        for (unsigned i=0; i<faceCount; ++i) {
+            const auto& face=faces[i];
+            const float cosine=dot(face.normal,axis);
+            lowest=std::min(lowest,cosine);
+            if (cosine>.05f)
+                retreat=std::max(retreat,dot(centre-face.point,face.normal)/cosine);
+        }
         // A cone wider than a hemisphere cannot prove the cluster faces away, so its cutoff disables the test.
         const float cutoff = lowest > .05f ? std::sqrt(1.f - lowest * lowest) : 1.f;
         meshlets.push_back({{centre.x, centre.y, centre.z, radius + 1e-5f}, {axis.x, axis.y, axis.z, cutoff},
-                            {unsigned(3 * first), unsigned(3 * (last - first)), 0, 0}});
+                            {unsigned(3 * first), unsigned(3 * (last - first)), std::bit_cast<unsigned>(retreat), 0}});
     }
     gl.CreateVertexArrays(1,&m.meshletVao);
     gl.CreateBuffers(1,&m.meshletIbo);

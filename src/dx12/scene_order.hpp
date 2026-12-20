@@ -112,4 +112,64 @@ inline bool opaqueBatchBefore(const auto& a,const auto& b) {
     return a.first<b.first;
 }
 
+// The source queue is emitted in increasing instance-slot order. Three
+// stable scatters preserve that final tie-break and move whole batches,
+// leaving all instance indices and shadow/transparent queues unchanged.
+template<class Batch> class OpaqueBatchOrder {
+    std::vector<Batch> temporary_;
+    std::array<unsigned,2048> low_;
+    std::array<unsigned,4096> middle_,band_;
+
+    static unsigned depthBits(const Batch& b) { return std::bit_cast<unsigned>(b.nearDepth); }
+    static unsigned low(const Batch& b) { return depthBits(b)&0x7ffu; }
+    static unsigned middle(const Batch& b) { return (b.pipeline<<8u)|((depthBits(b)>>11u)&0xffu); }
+    static unsigned band(const Batch& b) { return depthBits(b)>>19u; }
+
+    static void starts(auto& counts) {
+        unsigned next=0;
+        for (auto& value:counts) {
+            const unsigned count=value;
+            value=next;
+            next+=count;
+        }
+    }
+
+public:
+    void sort(std::vector<Batch>& batches) {
+        const auto fallback=[&] {
+            std::ranges::sort(batches,[](const Batch& a,const Batch& b){ return opaqueBatchBefore(a,b); });
+        };
+        // Small previews cost less to compare than to clear and scan the bins.
+        if (batches.size()<1024u || batches.size()>UINT32_MAX) return fallback();
+
+        low_.fill(0);
+        middle_.fill(0);
+        band_.fill(0);
+        unsigned previous=0;
+        for (std::size_t i=0;i<batches.size();++i) {
+            const auto& b=batches[i];
+            // Positive finite IEEE-754 depth sorts by unsigned bit pattern.
+            // Check every precondition before changing the source queue.
+            if (depthBits(b)==0u || depthBits(b)>=0x7f800000u || b.pipeline>=16u ||
+                (i && b.first<=previous)) return fallback();
+            previous=b.first;
+            ++low_[low(b)];
+            ++middle_[middle(b)];
+            ++band_[band(b)];
+        }
+
+        // Least significant first: 11 fine depth bits, 8 more beneath the
+        // four pipeline bits, then the 12-bit depth band. No depth rounding.
+        starts(low_);
+        starts(middle_);
+        starts(band_);
+        if (temporary_.capacity()<batches.size()) temporary_.reserve(batches.capacity());
+        temporary_.resize(batches.size());
+        for (const auto& b:batches) temporary_[low_[low(b)]++]=b;
+        for (const auto& b:temporary_) batches[middle_[middle(b)]++]=b;
+        for (const auto& b:batches) temporary_[band_[band(b)]++]=b;
+        batches.swap(temporary_);
+    }
+};
+
 } // namespace rf::gfx::dx12

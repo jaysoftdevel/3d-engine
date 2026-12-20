@@ -1,3 +1,4 @@
+#include "shaders/hdr10.hlsli"
 #include "shaders/scene_inputs.hlsli"
 #define JSD_LIGHT_VECTOR float3
 #define JSD_LIGHT_TEXT(...) __VA_ARGS__

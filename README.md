@@ -1,10 +1,21 @@
-# JSD Game Engine 0.5.135
+# JSD Game Engine 0.5.141
 
 The OpenGL frame coordinator lives in `src/pipeline.cpp`. Its render targets,
 draw preparation, scene passes, resolve and readback are in `src/gl`. The
 Direct3D 12 implementation under `src/dx12` has separate modules for frame
 targets, scene passes, pipeline setup, lighting and resource streaming. Its
 HLSL entry point includes the shader stages from `src/dx12/shaders`.
+
+In 0.5.138 OpenGL shares instance data across compatible draws and writes
+the temporal mask while shading built-in transparent materials. Custom
+material shaders retain a separate mask pass. Direct3D 12 can blend screen
+reflections and ambient occlusion in one draw. The depth prepass for contact
+shadows runs only when a nearby receiver and a relevant light are present.
+Direct3D 11 draws the sky behind opaque geometry using the existing depth buffer.
+
+Use `ParticleStyle::PrelitRain` for inexpensive streaks with caller-supplied
+linear color and opacity. The renderer still tests scene depth. Use
+`ParticleStyle::Rain` when the material needs dynamic lighting.
 
 Windows uses native Direct3D 12 for desktop windows and offscreen rendering.
 The renderer prefers a discrete NVIDIA DXR adapter, then other discrete
@@ -31,6 +42,15 @@ reversed depth at both 4×4 and 16×16 in one dispatch on eligible devices.
 The optional NGX backend consumes HDR scene color, reversed depth and unjittered
 motion before exposure and tone mapping. Set `JSD_DLSS_ROOT` and
 `JSD_DLSS_PROJECT_ID` in the CMake cache for an x64 Windows SDK build.
+When GPU timing is enabled on NVIDIA DXR 1.1 at Ultra texture quality and
+a 30 Hz target, the renderer bounds reflection, shadow, fog and postprocessing
+work by internal render scale. The full fixed reference uses a zero target.
+An optional sky mask shares the diffuse irradiance atlas. Set `skyMaskSize`
+to its edge length and pack the XZ slices horizontally above the mask. The
+green channel stores coverage. Red stores coverage times the normalized
+elevation above the volume origin, in units of vertical spacing times the
+plane count. The original vertical layout remains valid with size zero.
+
 The Direct3D 11 compatibility renderer uses
 FXAA and HDR bloom. Graphics settings report the passes available on the
 active renderer.
@@ -48,7 +68,7 @@ scene before depth of field and motion blur.
 
 The OpenGL renderer supports a clipped horizontal reflection capture for nearby
 water, half-resolution ambient occlusion with depth- and normal-guided filtering,
-parallax room cards and GPU-evaluated particle trajectories. Existing render
+parallax room cards and shared particle trajectory sampling. Existing render
 settings select the cost of the ambient occlusion and reflection passes.
 
 An independent native C++20 engine for Linux and Windows. The source SDK contains the engine, bundled dependencies and optional regression tests.
@@ -179,6 +199,22 @@ See [SURFACES-0.5.11.md](docs/SURFACES-0.5.11.md) for API details.
 Version 0.5.13 adds an optional directional sky sphere with filtered, stable
 stars, atmospheric visibility and camera/FOV/aspect reprojection.
 See [Sky sphere](docs/SKY-SPHERE-0.5.13.md).
+
+### Sky and directional shadows in 0.5.137
+
+The OpenGL, Direct3D 11 and Direct3D 12 backends share the sky equations in
+`src/dx12/shaders/celestial_model.inc`. The solar and lunar directions are
+world-space unit vectors. Use `rf::gfx::cloudTransmission` from
+`frontier/detail/sky_clouds.hpp` once per sky update to estimate cloud
+transmission toward a light from the camera. This samples the two largest
+cloud scales. Smaller details affect only visible vapour. The client sets
+the final directional intensity and star contrast. Cloud quality selects the
+detail limit, and bloom controls the solar lens effects.
+
+Sun maps use a common light-space basis and a nearby grid origin. Moving
+the camera by a fraction of a texel no longer rotates the light projection
+at large world coordinates. Geometry can supply dedicated opaque shadow
+casters independently of the visible model.
 
 ## Editable engine projects
 
