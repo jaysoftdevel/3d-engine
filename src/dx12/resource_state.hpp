@@ -51,6 +51,7 @@ struct MeshSource {
     std::uint64_t requestedFrame{};
     float distance{};
     MeshBounds bounds{};
+    std::uint64_t drawFrame{};
     std::size_t bytes() const noexcept {
         return backing.bytes()+vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned);
     }

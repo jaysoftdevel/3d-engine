@@ -12,6 +12,19 @@ float averageHeightDensity(float start,float end){
  return abs(span)<.005?exp(clamp((start+end)*.5,-12.,4.)):
   max(0.,(heightPrimitive(start)-heightPrimitive(end))/span);
 }
+// The long column above the road picks up pale marine haze. Higher
+// rooflines receive bluer molecular light. The short forward lobe is
+// independent of opacity so even a wet street keeps its local contrast.
+vec3 aerialRadiance(vec3 ray,vec3 solar,vec3 horizonColor,vec3 lightColor){
+ float low=1.-smoothstep(.015,.32,abs(ray.y));
+ float mu=clamp(dot(ray,solar),-1.,1.);
+ float forward=1./(1.+11.*(1.-mu));
+ float day=smoothstep(-.14,.24,solar.y);
+ float twilight=1.-smoothstep(.09,.40,solar.y);
+ vec3 veil=mix(vec3(.84,.98,1.10),vec3(1.43,1.20,1.11),low);
+ vec3 sky=horizonColor*mix(vec3(1.05,1.13,1.19),veil,day);
+ return sky+lightColor*(.055+forward*(.37+.24*low+.13*twilight));
+}
 )GLSL";
 // Transparent surfaces are evaluated at their own world position. Additive emitters only lose transmission.
 inline const std::string layerFog=std::string(R"GLSL(
@@ -35,8 +48,7 @@ vec3 fogLayer(vec3 radiance,vec3 delta,float eyeHeight,bool additive){
  float farDistance=distance-nearDistance;
  if(layerAir.w>0. && farDistance>0.){
   float opacity=1.-exp(-clamp(layerAir.x*farDistance*averageHeightDensity(middle,start-travel),0.,12.));
-  float halo=pow(max(0.,dot(delta/distance,layerSun)),9.);
-  vec3 scatter=layerHorizon+layerSunColor*(.08+.58*halo);
+  vec3 scatter=aerialRadiance(delta/distance,layerSun,layerHorizon,layerSunColor);
   radiance=radiance*(1.-opacity)+(additive?vec3(0):scatter*opacity);
  }
  if(nearDistance>0.){
@@ -106,7 +118,8 @@ void main(){float depth=texture(depthMap,texcoord).r;vec4 q=invVP*vec4(texcoord*
  vec3 delta=q.xyz/q.w-eye;float distance=min(length(delta),160.),stepSize=distance/float(steps);vec3 ray=normalize(delta),sum=vec3(0);float trans=1.;
  vec3 invRay=(vec3(greaterThanEqual(ray,vec3(0.)))*2.-1.)/max(abs(ray),vec3(.000001));
  float solarCosine=dot(ray,normalize(sun));
- float forwardPhase=phase(solarCosine,.79);
+ float forwardPhase=phase(solarCosine,.76);
+ float aerosol=.20+.11*(1.-smoothstep(.035,.46,sun.y));
  vec2 intersections[8];
  for(int j=0;j<8;j++){if(j>=volumeCount)break;
   vec3 offset=volumePosition[j].xyz-eye,extent=volumeExtent[j].xyz;
@@ -137,7 +150,7 @@ void main(){float depth=texture(depthMap,texcoord).r;vec4 q=invVP*vec4(texcoord*
   if(sigma<=.0000001)continue;vec3 albedo=tint/sigma;g=clamp(weightedG/sigma,-.85,.85);
   p=eye+ray*(evaluatedAt/sigma);
   vec3 incoming=ambientColor;
-  if(intensity>0.)incoming+=sunColor*intensity*mix(phase(solarCosine,g),forwardPhase,.18)*visibility(p);
+  if(intensity>0.)incoming+=sunColor*intensity*mix(phase(solarCosine,g),forwardPhase,aerosol)*visibility(p);
   for(int j=0;j<12;j++){if(j>=lightCount)break;vec4 a=fogLightPosition[j],b=fogLightColor[j],c=fogLightDirection[j],d=fogLightCone[j];vec3 l=a.xyz-p;float dd=dot(l,l);
    if(dd>a.w*a.w||dd<.001)continue;float dist=sqrt(dd),range=max(1.-pow(dist/a.w,4.),0.);
    float attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);
@@ -166,8 +179,7 @@ vec3 aerialPerspective(vec3 source,vec2 uv,float depth){
  float column=averageHeightDensity(start,end)*(distance-aerialStart);
  float opacity=1.-exp(-clamp(extinction*column,0.,12.));
  if(depth>=.999999)opacity*=skyInfluence;
- float glow=pow(max(0.,dot(direction,aerialSun)),9.);
- return mix(source,aerialHorizon+aerialSunColor*(.08+.58*glow),opacity);
+ return mix(source,aerialRadiance(direction,aerialSun,aerialHorizon,aerialSunColor),opacity);
 }
 )GLSL";
 inline const std::string aerialFragment=std::string(R"GLSL(#version 460 core

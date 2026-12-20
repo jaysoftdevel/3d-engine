@@ -14,7 +14,7 @@
 namespace rf { class Jobs; }
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.146";
+inline constexpr const char *Version = "0.5.149";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -213,6 +213,14 @@ struct Draw {
     bool captureInProbes = true;
     // Optional distance for the main camera. Reflections and shadows retain their own limits.
     float viewDistanceOverride = 0.f;
+    // Transient coverage over the opaque receiver. A blended contact uses
+    // vertex alpha times instance alpha and never samples lights or textures.
+    bool contactOcclusion = false;
+    [[nodiscard]] unsigned fragmentMode() const {
+        // Mode 4 is private to the fragment shader. The blend state, authored
+        // material and serialized AlphaMode retain their original semantics.
+        return contactOcclusion && material.alphaMode==AlphaMode::Blend ? 4u : unsigned(material.alphaMode);
+    }
 };
 struct MeshPreview { std::span<const Draw> parts; };
 enum class Primitive { Box, Rock, Cylinder };
@@ -264,6 +272,9 @@ struct SpeedEffects {
     // Centre and radii of the sharp subject ellipse in bottom-left-origin screen UV.
     // Zero radii keep the default lower-centre protection.
     std::array<float,4> subject{};
+    // Normalized travel for the directional shutter. Zero disables the
+    // driving lens and preserves native material filtering.
+    float travel{};
 };
 // XYZ grid of linear diffuse irradiance. Each horizontal XZ plane occupies
 // consecutive rows in the texture, from the lowest plane upwards.
@@ -324,6 +335,13 @@ struct Environment {
     // The zero default is neutral for tools, menus and other JSD clients.
     struct DaylightGrade {
         float strength{}, wetness{}, lowSun{};
+        // Additional scene finish. Strength selects daylight vs night, and
+        // finish controls the final palette in both, independently of UI.
+        float finish{};
+        constexpr bool valid() const {
+            return strength>=0.f && strength<=1.f && wetness>=0.f && wetness<=1.f &&
+                   lowSun>=0.f && lowSun<=1.f && finish>=0.f && finish<=1.f;
+        }
     } daylightGrade{};
 };
 // A static, yaw-oriented proxy for off-screen reflection rays. Colors are linear.

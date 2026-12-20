@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <tuple>
 
 namespace rf::gfx {
@@ -344,7 +345,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     constants.ground=rgba(env.groundColor);
     constants.horizonLight=rgba(env.horizonGlow,std::clamp(env.rainIntensity,0.f,1.f));
     const auto& grade=env.daylightGrade;
-    constants.daylightGrade={grade.strength,grade.wetness,grade.lowSun,0.f};
+    constants.daylightGrade={grade.strength,grade.wetness,grade.lowSun,grade.finish};
     constants.horizonDirection=vector(env.horizonGlowDirection,0.f);
     const auto& air=env.atmosphere;
     const float twilight=air.enabled?std::clamp((sun.y+.14f)/.22f,0.f,1.f):0.f;
@@ -396,7 +397,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         if (draw.surfaceDamage.marks.value) box.halfExtent+=V3{.5f,.5f,.5f};
         const auto d=dot(box.center-cam.position,cam.direction);
         const auto range=draw.viewDistanceOverride>0.f?draw.viewDistanceOverride:settings.viewDistance;
-        const Candidate candidate{&draw,&mesh,basis,d};
+        const Candidate candidate{&draw,&mesh,basis,draw.fragmentMode()==4u?std::numeric_limits<float>::max():d};
         const bool solid=draw.material.alphaMode<AlphaMode::Blend;
         if (draw.drawInCamera && box.distanceSquared(cam.position)<=range*range && frustum.intersects(box)) {
             (solid?pass.opaque:pass.transparent).push_back(candidate);
@@ -491,7 +492,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             normalMatrix(model):Mat4{};
         const Instance instance{model,normals,rgba(m.albedo),rgba(m.emissive,m.filterDistantEmission?1.f:0.f),
             {m.roughness,m.metallic,m.wetness,m.diffuseWrap},
-            {float(m.alphaMode),m.receiveShadow?1.f:0.f,m.alphaCutoff,!casting && !cameraDepth && boundNormal->normalXY?1.f:0.f},
+            {float(item.draw->fragmentMode()),m.receiveShadow?1.f:0.f,m.alphaCutoff,!casting && !cameraDepth && boundNormal->normalXY?1.f:0.f},
             {m.textureScale,m.depthBias,m.normalTexture.value?m.normalScale:0.f,float(m.projection)},
             {float(markCount),sprite,item.draw->tireContact.radius,item.draw->tireContact.compression},
             {m.windStrength,m.windWeightFromAlpha?1.f:0.f,float(m.waterMotion),m.waveStrength},

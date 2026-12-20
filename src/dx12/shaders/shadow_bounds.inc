@@ -11,6 +11,13 @@ bool shadowFootprintFits(uint x, uint y) {
     return (x & 15u) >= 1u && (x & 15u) <= 13u && (y & 15u) >= 1u && (y & 15u) <= 13u;
 }
 
+// The contact term is a product of attenuations in [0,1]. Even a fully
+// covered sample cannot darken a stronger mapped shadow under min().
+static const float contactOpacityLimit = 0.84f;
+bool sunContactCanDarken(float mapped, float weight) {
+    return weight > 0.0f && mapped > 1.0f - contactOpacityLimit * weight;
+}
+
 // 0 keeps the full filter, 1 is fully lit, 2 is fully occluded.
 uint classifyShadowBounds(uint bounds, float z, float slopeSum, float band) {
     float width = 2.0f * slopeSum + band + 0.000002f;

@@ -18,11 +18,12 @@ float3 triplanarWeights(float3 normal) {
 }
 
 float4 sampleMapFiltered(Texture2D<float4> image, SceneVertex v, Instance d, float3 normal, float2 roomUv,
-    float footprint) {
+    float footprint, float travelFootprint = 1.0) {
     float scale = d.mapping.x;
     // Use isotropic mip filtering for tiny bright panes. A narrow anisotropic
     // tap can retain a subpixel light when a facade is viewed at a steep angle.
     uint flags = footprint > 1.0 ? d.modes.w & ~(7u << 5u) : d.modes.w;
+    footprint *= travelFootprint;
     if (d.modes.y == 0)
         return materialSample(image, roomUv, ddx(v.uv) * (scale * footprint), ddy(v.uv) * (scale * footprint), flags);
     float3 weights = triplanarWeights(normal);
@@ -93,7 +94,7 @@ float3 decodeMappedNormal(float4 encoded, uint flags) {
     if ((flags & 512u) != 0) n.z = sqrt(max(0.0, 1.0 - dot(n.xy, n.xy)));
     return n;
 }
-float3 mappedNormal(Texture2D<float4> image, SceneVertex v, Instance d, float3 normal, float2 uv, out float variation) {
+float3 mappedNormal(Texture2D<float4> image, SceneVertex v, Instance d, float3 normal, float2 uv, out float variation, float travelFootprint) {
     variation = 0;
     if (d.modes.y == 0) {
         float3 dx = ddx(v.world), dy = ddy(v.world);
@@ -107,12 +108,13 @@ float3 mappedNormal(Texture2D<float4> image, SceneVertex v, Instance d, float3 n
         float3 across = cross(normal, tangent);
         float3 rawAcross = (dy * ux.x - dx * uy.x) / determinant;
         across *= dot(across, rawAcross) >= 0 ? 1.0 : -1.0;
-        float3 map = decodeMappedNormal(materialSample(image, uv, ux * d.mapping.x, uy * d.mapping.x, d.modes.w), d.modes.w);
+        float3 map = decodeMappedNormal(materialSample(image, uv, ux * (d.mapping.x * travelFootprint), uy * (d.mapping.x * travelFootprint), d.modes.w), d.modes.w);
         variation = saturate(1.0 - length(map));
         return normalizeOr(normal * map.z + (tangent * map.x + across * map.y) * d.coating.w, normal);
     }
     float3 weights = triplanarWeights(normal);
-    float3 dx = ddx(v.world) * d.mapping.x, dy = ddy(v.world) * d.mapping.x;
+    float3 dx = ddx(v.world) * (d.mapping.x * travelFootprint);
+    float3 dy = ddy(v.world) * (d.mapping.x * travelFootprint);
     float3 p = v.world * d.mapping.x;
     float3 relief = 0;
     if (weights.x > 0.0) {

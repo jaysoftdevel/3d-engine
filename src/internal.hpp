@@ -49,6 +49,7 @@ public:
     // Program identity checks in material setup must not link unused passes.
     friend bool operator==(unsigned id,const ShaderProgram& program) { return id!=0 && id==program.handle; }
 };
+IndexedTriangles packGlTriangles(std::span<const Vertex>);
 struct GpuMesh {
     unsigned vbo = 0, ibo = 0;
     // Small indexed meshes keep indices at byte zero, followed by vertices.
@@ -638,13 +639,15 @@ struct Renderer::Impl {
         std::vector<unsigned> indices;
         detail::MeshArchive::Ref backing{};
         std::size_t bytes() const { return backing.bytes()+vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned); }
-        unsigned requestedFrame=0;
+        unsigned requestedFrame=0,drawFrame=~0u;
         float distance=0;
         bool requested=false;
     };
     std::unordered_map<unsigned,StreamMesh> stagedMeshes;
     std::unordered_set<unsigned> residentStreamedMeshes;
     std::vector<unsigned> meshRequests, textureRequests;
+    struct MeshVictim { unsigned age; float distance; unsigned id; };
+    std::vector<MeshVictim> meshVictims;
     std::vector<std::pair<float,unsigned>> meshRequestPriorities;
     detail::TextureQueues textureRequestQueues;
     unsigned streamingFrame{};
@@ -721,7 +724,7 @@ struct Renderer::Impl {
     void bindSky(unsigned program);
     unsigned shutterBlur(unsigned source,float exposureFraction,const TargetBuffer& output);
     unsigned lensBlur(unsigned current,float farDistance,const TargetBuffer& output);
-    void mapDisplay(unsigned current,unsigned bloom,bool direct);
+    void mapDisplay(unsigned current,unsigned bloom,bool direct,bool inlineLens);
     void drawOpaqueScene(float farDistance);
     unsigned lightOpaqueScene();
     void postProcessScene(unsigned source,float farDistance);

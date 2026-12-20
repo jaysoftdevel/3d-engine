@@ -207,6 +207,31 @@ void postProcessingGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     renderer.setSettings(chart);
     env.daylightGrade={0.f,1.f,1.f};
     check(centerChip(shadow)==ungraded,"A disabled grade is an exact bypass even on a wet street");
+    env.daylightGrade={0.f,1.f,0.f,1.f};
+    const auto nightChip=centerChip(shadow);
+    const auto nightLamp=centerChip({.9f,.04f,.014f,1.f});
+    check(nightChip[2]>nightChip[1]+4 && nightChip[1]>nightChip[0] &&
+          nightLamp[0]>nightLamp[1] && nightLamp[0]>nightLamp[2],
+          "Night finish separates ambient shadows and warm emitters");
+    check(centerChip({0,0,0,1})==black && renderer.statistics().postPasses==passes,
+          "The scene finish keeps zero black and reuses the display pass");
+    chart.saturation=0.f;
+    renderer.setSettings(chart);
+    const auto grayFinish=centerChip(sky);
+    check(grayFinish[0]==grayFinish[1] && grayFinish[1]==grayFinish[2],"Scene finish respects calibration");
+    chart.saturation=1.f;
+    renderer.setSettings(chart);
+    for(const float strength:{0.f,.5f,1.f}) {
+        env.daylightGrade={strength,1.f,0.f,1.f};
+        int previous=-1;
+        for(const float v:{.005f,.017f,.04f,.09f,.18f,.30f,.57f,1.0f,1.6f,3.8f,9.f}) {
+            const auto code=centerChip({v,v,v,1});
+            check(code[1]>previous,"Finished gray ramp remains ordered across twilight");
+            previous=code[1];
+        }
+    }
+    env.daylightGrade.finish=1.1f;
+    check(!env.daylightGrade.valid(),"Reject invalid finish weight");
     env.daylightGrade={};
     chart.textureQuality=TextureQuality::Low;
     chart.bloomThreshold=1.f;

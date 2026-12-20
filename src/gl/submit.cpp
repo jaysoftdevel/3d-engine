@@ -45,7 +45,10 @@ void Renderer::submit(const Draw &draw) {
     const auto staged=i.stagedMeshes.find(draw.mesh.value);
     if (!i.meshes.contains(draw.mesh.value) && staged==i.stagedMeshes.end())
         throw std::invalid_argument("Unknown mesh handle");
-    if (staged!=i.stagedMeshes.end()) staged->second.requestedFrame=i.streamingFrame;
+    if (staged!=i.stagedMeshes.end()) {
+        staged->second.requestedFrame=i.streamingFrame;
+        staged->second.drawFrame=i.streamingFrame;
+    }
     if (draw.material.albedoTexture.value && !i.textures.contains(draw.material.albedoTexture.value))
         throw std::invalid_argument("Unknown texture handle");
     if (draw.material.virtualTexture.value && (!i.vt.sources.contains(draw.material.virtualTexture.value) ||

@@ -51,9 +51,18 @@ float4 skyPs(ScreenVertex input) : SV_Target {
     if (atmosphere.x > 0.5)
         color = skyClouds(color, ray, sunDirection.xyz, sunColorIntensity.rgb, glow, moonDirectionRadius.xyz,
             celestialOptions.x, eyeTime, cloudLayer, atmosphere.z, celestialOptions.w, starBasisY.w, pixelAngle);
-    if (froxelGrid.x != 0) {
+    if (froxelGrid.x != 0 || (aerial.x > 0.0 && aerial.w > 0.0)) {
         float distanceMetres = rcp(max(aerialColor.w, 0.0001));
-        color = applyFog(color, eyeTime.xyz + ray * distanceMetres, distanceMetres);
+        float3 position = eyeTime.xyz + ray * distanceMetres;
+        // The sky already includes a long optical path. Match the OpenGL
+        // aerial extension while keeping the integrated near mist intact.
+        float transmission = froxelGrid.x != 0 ? beyondFroxelTransmission(position, distanceMetres)
+                                                : analyticAirTransmission(position, distanceMetres);
+        color = lerp(color, aerialRayColor(ray), (1.0 - transmission) * saturate(aerial.w));
+        if (froxelGrid.x != 0) {
+            float4 nearFog = sampleIntegratedFog(position, distanceMetres);
+            color = nearFog.rgb + color * nearFog.a;
+        }
     }
     return float4(max(color, 0), 1.0);
 }

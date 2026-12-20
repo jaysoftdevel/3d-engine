@@ -85,7 +85,8 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
     // Small aerosol forward lobe, evaluated once per ray. The existing
     // sun map clips the high-intensity shafts behind roofs and overpasses.
     float solarCosine = dot(ray, sunDirection.xyz);
-    float sunPhase = lerp(scatterPhase(solarCosine, 0.35), scatterPhase(solarCosine, 0.79), 0.18);
+    float aerosol = 0.20 + 0.11 * (1.0 - smoothstep(0.035, 0.46, sunDirection.y));
+    float sunPhase = lerp(scatterPhase(solarCosine, 0.35), scatterPhase(solarCosine, 0.76), aerosol);
     float3 sunScatter = sunColorIntensity.rgb * sunColorIntensity.a * (0.055 * sunPhase);
     float3 inverseRay = lerp(-1.0, 1.0, step(0, ray)) / max(abs(ray), 0.000001);
     float2 intervals[8];

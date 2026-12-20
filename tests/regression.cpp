@@ -409,19 +409,22 @@ int main(int argc, char **argv) {
                     changed.antiAliasing=AntiAliasing::SMAA;
                     changed.motionBlur=Quality::Low;
                     active.setSettings(changed);
-                    const auto draw=[&] {
-                        active.begin({{0,2,-5},{0,-.16f,1},62,.08f,std::nullopt});
+                    const auto draw=[&](float x) {
+                        active.begin({{x,2,-5},{0,-.16f,1},62,.08f,std::nullopt});
                         active.primitive(Primitive::Box,{{0,1,2},{2,2,2},0});
                         active.end();
                         active.check();
                     };
-                    draw();
+                    draw(0.f);
                     const auto afterSmaa=shaders.compiled+shaders.loaded;
                     test(afterSmaa>=configured+3,"SMAA variants link on first use");
-                    draw();
+                    draw(0.f);
+                    test(shaders.compiled+shaders.loaded==afterSmaa,
+                         "stationary frames leave the deferred shutter shader untouched");
+                    draw(.15f);
                     const auto linked=shaders.compiled+shaders.loaded;
-                    test(linked==afterSmaa+1,"motion blur links when the first history frame is available");
-                    draw();
+                    test(linked==afterSmaa+1,"motion blur links on the first moving frame with valid history");
+                    draw(.30f);
                     test(shaders.compiled+shaders.loaded==linked,"later frames reuse deferred shaders");
                     test(progress.completed==configured,"late shader use leaves completed startup progress alone");
                 }
@@ -517,6 +520,25 @@ int main(int argc, char **argv) {
             Camera camera{{8, 5, -12}, normalized(V3{-8, -3, 15}), 70, .08f};
             meshStreamingBudgetTests(renderer,test);
             {
+                const std::array<Vertex,3> corners{{
+                    {{0,0,0},{0,1,0}},{{1,0,1},{0,1,0}},{{1,0,0},{0,1,0}}}};
+                std::vector<Vertex> repeated;
+                for (unsigned i=0;i<4;++i) repeated.insert(repeated.end(),corners.begin(),corners.end());
+                repeated[3].u=.5f;
+                repeated[6].n={1,0,0};
+                const auto mesh=renderer.stageMesh(std::move(repeated));
+                const auto bytes=renderer.meshFootprint(mesh).targetBytes;
+                test(bytes==5u*sizeof(Vertex)+12u*sizeof(unsigned),
+                     "staged triangles pack repeated vertices and keep UV and normal seams");
+                renderer.begin(camera);
+                renderer.preloadMeshes(std::span(&mesh,1u));
+                test(renderer.meshFootprint(mesh).readyBytes==bytes &&
+                     renderer.statistics().meshUploadBytes==bytes,
+                     "GL preloading and memory accounting use the same staged representation");
+                renderer.end();
+                renderer.destroyMesh(mesh);
+            }
+            {
                 const std::vector<Vertex> corners{
                     {{0,0,0},{0,1,0}},{{1,0,0},{0,1,0}},{{1,0,1},{0,1,0}},{{0,0,1},{0,1,0}}};
                 const std::vector<unsigned> indices{0,2,1,0,3,2};
@@ -543,8 +565,10 @@ int main(int argc, char **argv) {
                 constexpr auto cap=96u*1024u*1024u;
                 constexpr auto vertexCount=(3u*1024u*1024u/sizeof(Vertex)/3u)*3u;
                 std::vector<Vertex> vertices(vertexCount);
-                for (std::size_t i=0;i<vertices.size();i+=triangle.size())
-                    std::copy(triangle.begin(),triangle.end(),vertices.begin()+i);
+                for (std::size_t i=0;i<vertices.size();++i) {
+                    vertices[i]=triangle[i%triangle.size()];
+                    vertices[i].u=float(i); // Keep this pressure fixture non-indexable.
+                }
                 const auto blocks=cap/(vertices.size()*sizeof(Vertex))+1;
                 std::vector<MeshId> cached;
                 for (std::size_t i=0;i<blocks;++i) {
@@ -707,16 +731,21 @@ int main(int argc, char **argv) {
                 option.viewDistance = 64;
                 option.motionBlur = blur;
                 renderer.setSettings(option);
-                for (int frame = 0; frame < 2; frame++) {
+                unsigned stillPasses=0;
+                for (int frame = 0; frame < 3; frame++) {
                     renderer.begin(camera);
                     Draw object;
                     object.mesh = motionBox;
                     object.objectId = 1234;
-                    object.transform = {{frame ? 1.f : -1.f, 1, 2}, {3, 2, 3}, 0};
+                    object.transform = {{frame==2 ? 1.f : -1.f, 1, 2}, {3, 2, 3}, 0};
                     object.material.albedo = {.9f, .15f, .1f, 1};
                     renderer.submit(object);
                     renderer.end();
                     renderer.check();
+                    if (frame==1) stillPasses=renderer.statistics().postPasses;
+                    if (frame==2)
+                        test(renderer.statistics().postPasses==stillPasses+unsigned(blur!=Quality::Off),
+                            "Stationary shutter skips one filter while moving models retain it");
                 }
                 auto file = std::filesystem::temp_directory_path() /
                             (std::string(label) + std::to_string(jsdTestProcessId()) + ".ppm");

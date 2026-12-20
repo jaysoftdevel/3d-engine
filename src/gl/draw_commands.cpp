@@ -3,6 +3,7 @@
 #include "../instance_packing.hpp"
 #include "../queue_order.hpp"
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -191,7 +192,7 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
                         bits(a.emissive.b),
                         unsigned(a.filterDistantEmission)|(unsigned(a.celShaded)<<1u),
                         unsigned(a.receiveShadow),
-                        unsigned(a.alphaMode),
+                        c.fragmentMode(),
                         bits(a.alphaCutoff),
                         bits(a.normalScale),
                         unsigned(a.doubleSided),
@@ -255,10 +256,14 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
             instance.normal[11]=0.f;
         }
         const unsigned selectedLod=lodLevel(geometry,instance);
+        // Contacts attenuate the opaque road before glass, particles and
+        // emissive halos. Sorting them first also keeps one instance run.
+        const float sortDepth=c.fragmentMode()==4u?std::numeric_limits<float>::max():
+            dot(bounds.center-camera.position,camera.direction);
         prepared[index] =
             {&c, &mesh->second,
              instance,
-             key(c),bounds,distanceSquared,dot(bounds.center-camera.position,camera.direction),damage.stamp,
+             key(c),bounds,distanceSquared,sortDepth,damage.stamp,
              selectedLod,inCamera};
       }
     };
@@ -386,6 +391,8 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
         if (!boundMaterial || (!std::equal(first->key.begin(),first->key.end()-1,boundMaterial->key.begin()) &&
             !((depthOnly || shadow) && sameDepthState(surface,boundMaterial->source->material)))) {
             material(shader,surface);
+            if (transparent && !customMaterialShader && first->source->fragmentMode()==4u && p==surfaceProgram())
+                integer(shader,"alphaMode",4);
             if (depthOnly && shader==shadowProgram && !shadow && !probeCapture)
                 scalar(shader,"overlayBias",surface.depthBias);
             boundMaterial=first;

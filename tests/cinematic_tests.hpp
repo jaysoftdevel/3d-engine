@@ -252,6 +252,21 @@ inline void cinematicGraphicsTests(const std::function<void(bool, const char *)>
     r.validateFrame();
     auto clearSky = bytes();
     test(cloud != clearSky, "weather-dependent clouds change atmospheric sky pixels");
+    // Hold the orientation and exposure fixed. Changing the clock alone
+    // must not reseed the cloud volume or dither its altitude samples.
+    const auto cloudView = [&](float time, V3 wind) {
+        auto weather = env;
+        weather.atmosphere.clouds = Quality::Ultra;
+        weather.atmosphere.time = time;
+        weather.atmosphere.wind = wind;
+        r.begin(skyCamera, weather);
+        r.end();
+        r.validateFrame();
+        return bytes();
+    };
+    const auto calm = cloudView(0.f, {});
+    test(calm == cloudView(120.f, {}), "stationary cloud layers stay stable in still air");
+    test(calm != cloudView(120.f, {3.f, 0.f, 1.f}), "wind advects clouds across a fixed sky view");
     std::array<unsigned char, 16> red{255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255};
     auto texture = r.createTexture(2, 2, red, false);
     r.begin(skyCamera, env);

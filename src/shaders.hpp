@@ -195,7 +195,9 @@ float panelWear(ivec2 damage,vec3 point,inout vec3 base,inout float rough,inout 
 )GLSL";
 inline constexpr char overlayDepth[]=R"GLSL(
 uniform float overlayBias,overlayNear;
+uniform vec3 cameraDepthPlane;
 vec4 offsetOverlay(vec4 clip){
+    if(cameraDepthPlane.z>0.)clip.z=fma(clip.w,cameraDepthPlane.x,cameraDepthPlane.y);
     float bias=clamp(overlayBias,0.,4.);
     // Bound a D24-sized offset by the projected depth of a physical gap.
     float w=max(clip.w,.001);
@@ -365,14 +367,16 @@ vec3 shade(vec3 base,vec3 n,vec3 v,vec3 l,vec3 highlight,float pr,float pm,float
 }
 )GLSL" + proceduralSurfaceCode + panelScratches + R"GLSL(
 void main(){
+ if(alphaMode==4){color=vec4(0.,0.,0.,clamp(tint.a,0.,1.));return;}
  vec2 uv=mapUV();
  vec4 base=tint;
- float retained=0.;
+ float retained=0.,depression=-1.;
  if(textureProjection>=2){
   PavingField paving=pavingField(P,texcoord.x,texcoord.y,textureProjection==2);
   uv=vec2(paving.u,paving.v)*textureScale;
   base.rgb*=paving.tone;
   retained=paving.retention;
+  depression=paving.depression;
  }
  if(textured!=0)base*=texture(albedoMap,uv);
  if(alphaMode==1&&base.a<alphaCutoff)discard;
@@ -393,7 +397,7 @@ void main(){
   // material maps by deriving small-scale retention from aggregate color.
   float retention=clamp(.95-2.7*base.g+retained,.24,.98);
   if(alphaMode==0)retention=pavementRetention(retention,tint.a);
-  WaterFilm water=layeredWater(P,wetness,retention,n.y,rainIntensity,coat,coatRough);
+  WaterFilm water=layeredWater(P,wetness,retention,n.y,rainIntensity,coat,coatRough,depression);
   film=water.pooling;
   coat=water.coat;
   coatRough=water.roughness;
@@ -506,6 +510,8 @@ vec3 brdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal){vec3 h=safeNormal(
 vec3 environmentDirection(vec3 d){float c=cos(-environmentRotation),s=sin(-environmentRotation);return vec3(c*d.x+s*d.z,d.y,-s*d.x+c*d.z);}
 vec3 weights(vec3 n){vec3 w=pow(abs(n),vec3(5));return w/max(dot(w,vec3(1)),.001);}
 vec2 roomUV,materialUV;
+uniform float travelBlur;
+float travelFootprint;
 float roomShade;
 float roadRelief;
 void sampleRoom() {
@@ -571,13 +577,14 @@ void sampleRelief() {
  roadRelief=crackDepth(point+travel.xz*hit)*fade;
 }
 vec4 mappedFiltered(sampler2D map,float footprint){
+ float gradientScale=textureScale*travelFootprint;
  if(textureProjection!=1){
-  if(interiorDepth>0.||parallaxDepthMetres>0.||footprint>1.)
-   return footprintSample(map,roomUV,dFdx(materialUV)*textureScale,dFdy(materialUV)*textureScale,footprint);
+  if(interiorDepth>0.||parallaxDepthMetres>0.||footprint>1.||travelBlur>0.)
+   return footprintSample(map,roomUV,dFdx(materialUV)*gradientScale,dFdy(materialUV)*gradientScale,footprint);
   return texture(map,materialUV*textureScale);
  }
  vec3 w=weights(normalize(N));
- vec3 p=P*textureScale,dx=dFdx(p),dy=dFdy(p);
+ vec3 p=P*textureScale,dx=dFdx(p)*travelFootprint,dy=dFdy(p)*travelFootprint;
  if(lowestTextures!=0||max(w.x,max(w.y,w.z))>.998){
   if(w.y>=w.x&&w.y>=w.z)return footprintSample(map,p.xz,dx.xz,dy.xz,footprint);
   if(w.x>=w.z)return footprintSample(map,p.zy,dx.zy,dy.zy,footprint);
@@ -660,13 +667,29 @@ void applyMicroDetail(inout vec3 base,inout vec3 n,inout float rough){
  }
 }
 void main(){
+#ifndef JSD_OIT
+ // Camera-only coverage after opaque lighting and reflections. Leave the
+ // background motion intact and mark only the affected temporal samples.
+ if(alphaMode==4){
+  float a=clamp(tint.a,0.,1.);
+  color=vec4(0.,0.,0.,a);
+  surface=vec4(0.,0.,0.,a<.001?0.:.5+.5*min(1.,a*1.18));
+  return;
+ }
+#endif
+ // Gradually widen opaque material footprints outside the driving corridor.
+ // Masked foliage keeps the same alpha coverage as the depth and shadow pass.
+ vec2 lens=currentClip.xy/max(.001,currentClip.w);
+ travelFootprint=1.+(alphaMode==0?travelBlur:0.)*smoothstep(82.,265.,currentClip.w)*
+     smoothstep(.0324,.70,dot(lens,lens));
  materialUV=texcoord;
- float pavingTone=1.,retained=0.;
+ float pavingTone=1.,retained=0.,depression=-1.;
  if(textureProjection>=2){
   PavingField paving=pavingField(P,texcoord.x,texcoord.y,textureProjection==2);
   materialUV=vec2(paving.u,paving.v);
   pavingTone=paving.tone;
   retained=paving.retention;
+  depression=paving.depression;
  }
  sampleRoom();
  sampleRelief();
@@ -697,8 +720,11 @@ if(hasNormal!=0){
   vec3 ny=w.y>0.?virtualSample(normalMap,vtCoords[1],0.).xyz*2.-1.:vec3(0,0,1);
   vec3 nz=w.z>0.?virtualSample(normalMap,vtCoords[2],0.).xyz*2.-1.:vec3(0,0,1);
 #else
-  vec3 w=weights(n),nx=decodeMappedNormal(texture(normalMap,P.zy*textureScale)),
-       ny=decodeMappedNormal(texture(normalMap,P.xz*textureScale)),nz=decodeMappedNormal(texture(normalMap,P.xy*textureScale));
+  vec3 w=weights(n),p=P*textureScale;
+  vec3 dx=dFdx(p)*travelFootprint,dy=dFdy(p)*travelFootprint;
+  vec3 nx=decodeMappedNormal(textureGrad(normalMap,p.zy,dx.zy,dy.zy)),
+       ny=decodeMappedNormal(textureGrad(normalMap,p.xz,dx.xz,dy.xz)),
+       nz=decodeMappedNormal(textureGrad(normalMap,p.xy,dx.xy,dy.xy));
 #endif
   variance=max(0.,1.-dot(w,vec3(length(nx),length(ny),length(nz))));
   vec3 relief=vec3(0,nx.y,nx.x)*w.x+vec3(ny.x,0,ny.y)*w.y+vec3(nz.x,nz.y,0)*w.z;
@@ -715,7 +741,8 @@ if(hasNormal!=0){
 #ifdef JSD_VIRTUAL_MATERIAL
    vec3 sampleNormal=virtualSample(normalMap,vtCoords[0],0.).xyz*2.-1.;
 #else
-   vec3 sampleNormal=decodeMappedNormal(parallaxDepthMetres>0.?mapped(normalMap):texture(normalMap,materialUV*textureScale));
+   vec3 sampleNormal=decodeMappedNormal(parallaxDepthMetres>0.?mapped(normalMap):
+      textureGrad(normalMap,materialUV*textureScale,duv1*(textureScale*travelFootprint),duv2*(textureScale*travelFootprint)));
 #endif
    variance=max(0.,1.-length(sampleNormal));
    sampleNormal.xy*=normalScale;n=safeNormal(mat3(T,B,n)*sampleNormal,n);
@@ -741,7 +768,9 @@ if(surfaceWaterFilm!=0 && alphaMode==0){
  r=clamp(r*(1.-.115*smoothstep(.71,.95,tint.a)*(1.-smoothstep(.975,1.,tint.a))),.06,1.);
  baseColor.a=1.;
 }
-materialLayers(base,r,metal,n,orm.a,variance);
+materialLayers(base,r,metal,n,orm.a,variance,depression);
+float environmentResponse=indirectSpecular;
+if(pavementPool>=0.)environmentResponse*=pavementReflection(wetness,pavementPool);
 coatAmount*=1.-.91*panelWear(panelDamage,L,base,r,metal,baseColor.a);
 float tread=treadDecal(geometricNormal);
 base*=1.-tread*.79;
@@ -768,9 +797,11 @@ bool glass=thinGlass(alphaMode);
 // keeps the coating on the glass even when several panes fit into one texel.
 float pane=alphaMode==0 && hasOrm!=0 && glassReflectance>.04 ?
    orm.a*(glassReflectance-.04)*(1.-metal):0.;
-base*=1.-pane;
+// Shade the room behind the opaque atlas, keeping exterior reflections
+// independent of its interior parallax and walls.
+base*=glazingTransmission(pane,clamp(dot(reflectionNormal,v),0.,1.));
 vec3 lit=glass?base*mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.38:
- deferIndirect!=0?vec3(0):indirectLighting(base,reflectionNormal,v,r,metal,P,orm.r,coatAmount,coatRoughness,indirectSpecular,false,probeReflectionsOnly!=0);
+ deferIndirect!=0?vec3(0):indirectLighting(base,reflectionNormal,v,r,metal,P,orm.r,coatAmount,coatRoughness,environmentResponse,false,probeReflectionsOnly!=0);
 if(sunIntensity!=0.){
  vec3 l=normalize(sun);
  float sunVisibility=0.;
@@ -788,7 +819,7 @@ if(sunIntensity!=0.){
    visibility=min(visibility,texelFetch(rtShadowMask,ivec2(gl_FragCoord.xy),0).r);
   float glint=solarGlint(n,coatNormal,v,l,r*r,metal,coatAmount,coatRoughness*coatRoughness,
                          glass?1.:pane,sunAngularRadius);
-  lit+=(layeredBrdf(base,n,v,l,r,metal,diffuseWrap)+glint)*sunColor*sunIntensity*visibility;
+  lit+=(layeredBrdf(base,n,v,l,r,metal,diffuseWrap,.46*sunAngularRadius)+glint)*sunColor*sunIntensity*visibility;
   sunVisibility=visibility;
  }
  if(subsurface>0.){
@@ -816,7 +847,9 @@ if(pane>0. && indirectSpecular>0.){
  vec3 ray=reflect(-v,reflectionNormal);
  vec3 incoming=probeSpecular(backgroundSpecular(ray,r),P,ray,r,probeWeights(P,true));
  float facing=clamp(dot(reflectionNormal,v),0.,1.);
- lit+=incoming*(pane*orm.r*indirectSpecular*(1.-pow(1.-facing,5.))*(1.-r*.55));
+ // Extra F0 contributes only the scale term of the split sum. The
+ // substrate's reflection already supplies the common grazing bias.
+ lit+=incoming*(pane*orm.r*indirectSpecular*materialDfg(facing,r).x);
 }
 vec3 e=emissive*surfaceEmission()*roomShade*(1.-pane);
 if(hasEmissive!=0){
@@ -853,7 +886,7 @@ normal=vec4(reflectionNormal*.5+.5,packCoatRoughness(coatRoughness,probeReflecti
 // A transparent fragment shares its coverage with the temporal mask.
 // Only alpha is enabled for this attachment during transparency.
 float flags=alphaMode>=2?(opacity<.001?0.:.5+.5*clamp(opacity*(alphaMode==3?1.8:1.18),0.,1.)):
-    packSurfaceFlags(indirectSpecular,reactive!=0,planarSurface!=0);
+    packSurfaceFlags(environmentResponse,reactive!=0,planarSurface!=0);
 surface=vec4(r,metal,orm.r,flags);
 motion=vec4(currentClip.xy/currentClip.w*.5-previousClip.xy/previousClip.w*.5,linearDepths);
 #ifdef JSD_OIT
@@ -955,14 +988,10 @@ void main(){
  }
  value=sum/max(weights,.001);
 })GLSL";
-inline const char *dofFragment = R"GLSL(#version 460 core
-in vec2 texcoord;
-out vec4 outputColor;
-uniform sampler2D source,depthMap,focusMap;
-uniform vec2 depthTerms,pixel,sceneJitter;
-uniform int autoFocus,physicalLens,samples;
-uniform float focusDistance,aperture,maxBlur,lensFocalLength,lensFNumber,lensSensorHeight,imageHeight;
-
+inline const std::string lensKernel=R"GLSL(
+uniform vec2 depthTerms;
+uniform int samples;
+uniform float maxBlur;
 float depthAt(vec2 uv) {
     ivec2 size=textureSize(depthMap,0);
     ivec2 at=clamp(ivec2(floor((uv+sceneJitter)*vec2(size))),ivec2(0),size-1);
@@ -970,32 +999,27 @@ float depthAt(vec2 uv) {
     return depthTerms.y/(deviceDepth*2.-1.+depthTerms.x);
 }
 
-void main() {
-    vec3 center=texture(source,texcoord).rgb;
-    float depth=depthAt(texcoord);
-    float focus=max(.08,autoFocus!=0?texelFetch(focusMap,ivec2(0),0).r:focusDistance);
+vec3 gatherLens(vec3 center,float depth,float focus,float scale){
     float difference=1.-focus/max(depth,.08);
-    float scale=aperture*maxBlur;
-    if (physicalLens!=0) {
-        float denominator=max(lensFNumber*(focus-lensFocalLength)*lensSensorHeight,1e-7);
-        scale=.5*lensFocalLength*lensFocalLength*imageHeight/denominator;
-    }
     float signedCircle=clamp(difference*scale,-maxBlur,maxBlur);
     float radius=abs(signedCircle);
     // In-focus pixels and subpixel circles require a single scene read.
     if (radius<.52 || samples<=0) {
-        outputColor=vec4(center,1);
-        return;
+        return center;
     }
     vec2 ray=vec2(.91,.414608);
     const mat2 turn=mat2(-.73737,.67549,-.67549,-.73737);
     float edge=max(.04,depth*.021);
-    float taps=float(samples);
+    // Fix the first eight directions and fade in the outer sample set.
+    // Tiny discs do not warrant the full Ultra kernel.
+    float refine=smoothstep(1.2,3.1,radius);
     vec3 sum=center;
     float total=1.;
     for (int i=0;i<32;++i) {
-        if (i>=samples) break;
-        float ring=sqrt((float(i)+.5)/taps);
+        bool inner=i<8;
+        if (i>=samples || (!inner && refine<=0.)) break;
+        float ring=inner?sqrt((float(i)+.5)*.125):
+            sqrt((float(i-8)+.5)/float(max(1,samples-8)));
         vec2 uv=clamp(texcoord+ray*pixel*(radius*ring),pixel*.5,vec2(1)-pixel*.5);
         ray=turn*ray;
         float tapDepth=depthAt(uv),delta=tapDepth-depth;
@@ -1004,15 +1028,36 @@ void main() {
         float overlap=smoothstep(radius*ring*.42,max(.54,radius*ring*.87),abs(tapCircle));
         float compatible=smoothstep(-edge*1.35,-edge*.24,delta)*
             (1.-.68*smoothstep(edge,edge*4.,delta));
-        float weight=overlap*compatible*float(tapCircle*signedCircle>0.)*(1.-.34*ring);
+        float weight=overlap*compatible*float(tapCircle*signedCircle>0.)*(1.-.34*ring)*(inner?1.:refine);
         if(weight<.003) continue;
         ivec2 at=ivec2(floor(uv/pixel));
-        vec3 tap=mix(texelFetch(source,at,0).rgb,texture(source,uv).rgb,
+        vec3 tap=mix(texelFetch(source,at,0).rgb,textureLod(source,uv,0.).rgb,
             (1.-smoothstep(edge*.35,edge*1.9,abs(delta)))*overlap);
         sum+=tap*weight;
         total+=weight;
     }
-    outputColor=vec4(mix(center,sum/total,smoothstep(.52,1.14,radius)),1);
+    return mix(center,sum/total,smoothstep(.52,1.14,radius));
+}
+)GLSL";
+inline std::string dofFragment = std::string(R"GLSL(#version 460 core
+in vec2 texcoord;
+out vec4 outputColor;
+uniform sampler2D source,depthMap,focusMap;
+uniform vec2 pixel,sceneJitter;
+uniform int autoFocus,physicalLens;
+uniform float focusDistance,aperture,lensFocalLength,lensFNumber,lensSensorHeight,imageHeight;
+
+)GLSL")+lensKernel+R"GLSL(
+void main() {
+    vec3 center=texture(source,texcoord).rgb;
+    float depth=depthAt(texcoord);
+    float focus=max(.08,autoFocus!=0?texelFetch(focusMap,ivec2(0),0).r:focusDistance);
+    float scale=aperture*maxBlur;
+    if (physicalLens!=0) {
+        float denominator=max(lensFNumber*(focus-lensFocalLength)*lensSensorHeight,1e-7);
+        scale=.5*lensFocalLength*lensFocalLength*imageHeight/denominator;
+    }
+    outputColor=vec4(gatherLens(center,depth,focus,scale),1);
 })GLSL";
 // Read the depth footprint once per vertex of the fullscreen triangle.
 inline const char *tonemapVertex = R"GLSL(#version 460 core
@@ -1040,8 +1085,10 @@ void main(){
     }
 }
 )GLSL";
-inline const char *tonemapFragment = R"GLSL(#version 460 core
+inline const std::string tonemapFragment = std::string(R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 outputColor;uniform sampler2D source,depthMap,normalMap,bloomMap,exposureMap,luminanceMap;uniform vec2 pixel,sceneJitter;uniform float fusion,bloomStrength,exposureEV,contrast,saturation,temperature,vignette,localExposure;uniform int toneMapper,autoExposure,refinedMeter;
+uniform vec2 fixedLens;
+)GLSL")+lensKernel+R"GLSL(
 const int MaxFlares=6;
 uniform int lensFlareCount;
 uniform vec4 flareSamples[MaxFlares],flareColor[MaxFlares];
@@ -1148,9 +1195,25 @@ vec4 windshieldFlow(vec2 uv) {
 #undef JSD_DISPLAY_TEXT
 R"GLSL(
 #undef JSD_DISPLAY_RGB
-uniform vec3 daylightGrade;
+#define JSD_LENS_COLOR vec3
+#define JSD_LENS_UV vec2
+#define JSD_LENS_SOURCE
+#define JSD_LENS_TAP(at) textureLod(bloomMap, at, 0.).rgb
+)GLSL"
+#define JSD_DIFFUSION_TEXT(...) #__VA_ARGS__
+#include "dx12/shaders/lens_diffusion.inc"
+#undef JSD_DIFFUSION_TEXT
+R"GLSL(
+#undef JSD_LENS_COLOR
+#undef JSD_LENS_UV
+#undef JSD_LENS_SOURCE
+#undef JSD_LENS_TAP
+uniform float bloomTier;
+uniform vec4 daylightGrade;
 
-void main(){vec3 color=texture(source,texcoord).rgb;if(fusion>0.){float d=texture(depthMap,texcoord+sceneJitter).r;vec3 n=texture(normalMap,texcoord+sceneJitter).xyz*2.-1.;vec3 sum=color;float weights=1.;for(int i=0;i<4;i++){vec2 uv=texcoord+vec2(i==0?1:i==1?-1:0,i==2?1:i==3?-1:0)*pixel;float delta=abs(texture(depthMap,uv+sceneJitter).r-d);vec3 nn=texture(normalMap,uv+sceneJitter).xyz*2.-1.;float w=clamp(1.-dot(n,nn),0.,1.)*exp(-delta*4000.)*fusion;sum+=texture(source,uv).rgb*w;weights+=w;}color=sum/weights;}
+void main(){vec3 color=texture(source,texcoord).rgb;
+if(fusion>0.){float d=texture(depthMap,texcoord+sceneJitter).r;vec3 n=texture(normalMap,texcoord+sceneJitter).xyz*2.-1.;vec3 sum=color;float weights=1.;for(int i=0;i<4;i++){vec2 uv=texcoord+vec2(i==0?1:i==1?-1:0,i==2?1:i==3?-1:0)*pixel;float delta=abs(texture(depthMap,uv+sceneJitter).r-d);vec3 nn=texture(normalMap,uv+sceneJitter).xyz*2.-1.;float w=clamp(1.-dot(n,nn),0.,1.)*exp(-delta*4000.)*fusion;sum+=texture(source,uv).rgb*w;weights+=w;}color=sum/weights;}
+if(fixedLens.y>0.)color=gatherLens(color,depthAt(texcoord),fixedLens.x,fixedLens.y);
 if (windshieldOptions.x > 0.001 || windshieldWiper >= 0.0) {
     vec4 wet = windshieldFlow(vec2(texcoord.x, 1.0 - texcoord.y));
     if (wet.z > 0.001) {
@@ -1161,15 +1224,26 @@ if (windshieldOptions.x > 0.001 || windshieldWiper >= 0.0) {
     }
     color *= 1.0 - 0.86 * wet.w;
 }
-if(bloomStrength>0.)color+=texture(bloomMap,texcoord).rgb*bloomStrength;
+if(bloomStrength>0.){
+ vec2 radius=pixel*max(.75,1./(1080.*pixel.y));
+ color+=lensDiffusion(texcoord,radius,bloomTier)*bloomStrength;
+}
 if(lensFlareCount>0)color+=lensArtifacts(texcoord);
 float exposure=exp2(exposureEV)*(autoExposure!=0?texture(exposureMap,vec2(.5)).r:1.);if(localExposure>0.){
- vec2 globalMeter=textureLod(luminanceMap,vec2(.5),7.).rg;float globalLog=globalMeter.x/max(globalMeter.y,.00001),localLog=0.,weights=0.;
+ // Each mip-2 tap already integrates a tile. Reuse the center and
+ // use four wider taps to match the second moment of the old 3x3 filter.
+ vec2 globalMeter=textureLod(luminanceMap,vec2(.5),7.).rg;
+ vec2 centerMeter=textureLod(luminanceMap,texcoord,2.).rg;
+ float globalLog=globalMeter.x/max(globalMeter.y,.00001);
+ float localLog=centerMeter.x/max(centerMeter.y,.00001),weights=1.;
  float depth=texture(depthMap,texcoord+sceneJitter).r,linearDepth=1./max(.00001,1.-depth);
- for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
-  vec2 uv=clamp(texcoord+vec2(x,y)/32.,vec2(0),vec2(1)),meter=textureLod(luminanceMap,uv,2.).rg;
+ float falloff=1./max(1.,linearDepth*.08);
+ const vec2 taps[4]=vec2[](vec2(1,0),vec2(-1,0),vec2(0,1),vec2(0,-1));
+ for(int i=0;i<4;i++){
+  vec2 uv=clamp(texcoord+taps[i]*(1.174/32.),vec2(0),vec2(1));
+  vec2 meter=textureLod(luminanceMap,uv,2.).rg;
   float other=texture(depthMap,uv+sceneJitter).r,otherDepth=1./max(.00001,1.-other);
-  float w=exp(-float(x*x+y*y)*.5-abs(otherDepth-linearDepth)/max(1.,linearDepth*.08));
+  float w=.9744*exp(-abs(otherDepth-linearDepth)*falloff);
   localLog+=meter.x/max(meter.y,.00001)*w;weights+=w;
  }
  float deltaEV=(globalLog-localLog/max(weights,.00001))*1.442695;
@@ -1184,7 +1258,7 @@ float exposure=exp2(exposureEV)*(autoExposure!=0?texture(exposureMap,vec2(.5)).r
  exposure*=exp2(correction*localExposure);
 }
 float lensTransmission=1.-vignette*smoothstep(.26,.70,length(texcoord-.5));
-outputColor=vec4(sceneToDisplay(color*lensTransmission,toneMapper,exposure,contrast,saturation,temperature,daylightGrade),1.0);
+outputColor=vec4(sceneToDisplay(color*lensTransmission,toneMapper,exposure,contrast,saturation,temperature,daylightGrade.xyz,daylightGrade.w),1.0);
 }
 )GLSL";
 inline const char *copyFragment = R"GLSL(#version 460 core
@@ -1227,7 +1301,10 @@ layout(location=0)in vec3 position;void main(){gl_Position=vec4(position,1);})GL
 inline const char *tessControl = R"GLSL(#version 460 core
 layout(vertices=4)out;uniform float tessLevel;uniform vec2 tileOrigin,cameraXZ;float level(vec2 p){return max(1.,round(tessLevel/(1.+length(p+tileOrigin-cameraXZ)/90.)));}void main(){gl_out[gl_InvocationID].gl_Position=gl_in[gl_InvocationID].gl_Position;if(gl_InvocationID==0){vec2 a=gl_in[0].gl_Position.xz,b=gl_in[1].gl_Position.xz,c=gl_in[2].gl_Position.xz,d=gl_in[3].gl_Position.xz;gl_TessLevelOuter[0]=level((a+d)*.5);gl_TessLevelOuter[1]=level((a+b)*.5);gl_TessLevelOuter[2]=level((b+c)*.5);gl_TessLevelOuter[3]=level((d+c)*.5);gl_TessLevelInner[0]=max(gl_TessLevelOuter[1],gl_TessLevelOuter[3]);gl_TessLevelInner[1]=max(gl_TessLevelOuter[0],gl_TessLevelOuter[2]);}})GLSL";
 inline const char *tessEvaluation = R"GLSL(#version 460 core
+uniform vec3 cameraDepthPlane;
 invariant gl_Position;layout(quads,equal_spacing,ccw)in;uniform float windStrength,windTime;uniform vec3 windVector;uniform mat4 vp,previousVP,view,previousView;uniform sampler2D heightMap;uniform vec2 tileOrigin;uniform vec4 terrainTint;out vec3 N;out vec3 P,L;out vec4 tint;out vec2 texcoord;out vec4 currentClip,previousClip;out vec2 linearDepths;flat out ivec2 panelDamage;
 float height(vec2 local){vec2 size=vec2(textureSize(heightMap,0));vec2 uv=(clamp(local/32.,vec2(0),vec2(1))*(size-1.)+.5)/size;return textureLod(heightMap,uv,0.).r;}
-void main(){vec2 a=mix(gl_in[0].gl_Position.xz,gl_in[1].gl_Position.xz,gl_TessCoord.x),b=mix(gl_in[3].gl_Position.xz,gl_in[2].gl_Position.xz,gl_TessCoord.x),local=mix(a,b,gl_TessCoord.y);float h=height(local);L=P=vec3(tileOrigin.x+local.x,h,tileOrigin.y+local.y);float dx=height(local+vec2(.25,0))-height(local-vec2(.25,0)),dz=height(local+vec2(0,.25))-height(local-vec2(0,.25));N=normalize(vec3(-dx,.5,-dz));texcoord=P.xz*.125;tint=terrainTint;panelDamage=ivec2(-1,0);currentClip=vp*vec4(P,1);previousClip=previousVP*vec4(P,1);linearDepths=vec2(-(previousView*vec4(P,1)).z,-(view*vec4(P,1)).z);gl_Position=currentClip;})GLSL";
+void main(){vec2 a=mix(gl_in[0].gl_Position.xz,gl_in[1].gl_Position.xz,gl_TessCoord.x),b=mix(gl_in[3].gl_Position.xz,gl_in[2].gl_Position.xz,gl_TessCoord.x),local=mix(a,b,gl_TessCoord.y);float h=height(local);L=P=vec3(tileOrigin.x+local.x,h,tileOrigin.y+local.y);float dx=height(local+vec2(.25,0))-height(local-vec2(.25,0)),dz=height(local+vec2(0,.25))-height(local-vec2(0,.25));N=normalize(vec3(-dx,.5,-dz));texcoord=P.xz*.125;tint=terrainTint;panelDamage=ivec2(-1,0);currentClip=vp*vec4(P,1);previousClip=previousVP*vec4(P,1);linearDepths=vec2(-(previousView*vec4(P,1)).z,-(view*vec4(P,1)).z);gl_Position=currentClip;
+if(cameraDepthPlane.z>0.)gl_Position.z=fma(currentClip.w,cameraDepthPlane.x,cameraDepthPlane.y);
+})GLSL";
 } // namespace rf::gfx::shader

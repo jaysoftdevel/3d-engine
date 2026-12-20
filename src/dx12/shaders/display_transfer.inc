@@ -58,12 +58,15 @@ JSD_DISPLAY_RGB daylightResponse(JSD_DISPLAY_RGB rgb, JSD_DISPLAY_RGB look) {
     // A restrained violet toe, sandstone mids, warm sunlit whites. The
     // cool sector turns toward aqua in humid light, preserving blue paint.
     float cool = smoothstep(0.025, 0.42, (rgb.b - rgb.r) * inv) * mid;
+    // Give bright blue skies back their full blue channel. Reserve the
+    // aqua split for skylight reflected into darker surfaces and puddles.
+    float glint = smoothstep(0.255, 0.84, y);
     float warm = (0.36 + 0.64 * mid) * (1.0 - cool);
     float sun = look.z * (0.35 + 0.65 * mid);
     JSD_DISPLAY_RGB tint = JSD_DISPLAY_RGB(0.032, -0.035, 0.058) * (1.0 - mid)
-        + JSD_DISPLAY_RGB(0.105, 0.008, -0.132) * warm
+        + JSD_DISPLAY_RGB(0.079, 0.005, -0.097) * warm
         + JSD_DISPLAY_RGB(0.165, -0.014, -0.17) * sun
-        + JSD_DISPLAY_RGB(-0.070, 0.079, -0.145) * (cool * (0.81 + 0.76 * look.y));
+        + JSD_DISPLAY_RGB(-0.051, 0.067, -0.105) * (cool * (0.63 + 0.81 * look.y) * (1.0 - glint));
     tint *= neutral * (1.0 - whites);
     // Conserve luminance across the split tone. Saturation and white
     // balance controls continue to work, including a monochrome output.
@@ -74,12 +77,56 @@ JSD_DISPLAY_RGB daylightResponse(JSD_DISPLAY_RGB rgb, JSD_DISPLAY_RGB look) {
     return max(rgb + (result - rgb) * look.x, 0.0);
 }
 
+// Opt-in finish on exposed linear light. The four values are constant
+// across the frame. Never touch UI or feed the result back to metering,
+// temporal history, planar reflections or the bloom threshold.
+JSD_DISPLAY_RGB finishScene(JSD_DISPLAY_RGB rgb, JSD_DISPLAY_RGB look, float finishAmount) {
+    rgb = daylightResponse(rgb, look);
+    if (finishAmount <= 0.0) return rgb;
+
+    const JSD_DISPLAY_RGB luma = JSD_DISPLAY_RGB(0.2126, 0.7152, 0.0722);
+    float y = dot(rgb, luma);
+    float day = smoothstep(0.02, 0.82, look.x);
+    float night = 1.0 - day;
+    float humid = day * look.y * (1.0 - look.z);
+    float toe = 1.0 - smoothstep(0.005, 0.095, y);
+    float shoulder = smoothstep(0.20, 1.32, y);
+    float spread = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
+    float chromatic = smoothstep(0.22, 1.24, spread / max(y, 0.006));
+
+    // Cool the indirect component, not saturated signal lights or paint.
+    // Cool wet skylight separates from warm masonry and low-angle sunlight.
+    float window = smoothstep(0.075, 0.48, y) * (1.0 - smoothstep(0.72, 1.55, y));
+    JSD_DISPLAY_RGB tint = JSD_DISPLAY_RGB(-0.19, 0.026, 0.355) *
+        (night * (0.90 + 0.24 * look.y + 0.48 * toe) * (1.0 - shoulder));
+    tint += JSD_DISPLAY_RGB(-0.125, 0.052, 0.093) * (humid * window);
+    tint += JSD_DISPLAY_RGB(0.046, -0.015, 0.029) * (day * toe);
+    JSD_DISPLAY_RGB shift = rgb * tint;
+    shift = (shift - dot(shift, luma)) * (1.0 - chromatic);
+
+    // Increase separation around midgray. Protect bright lamps from
+    // turning white and raise dim nighttime trim without a flat pedestal.
+    // Preserve hue in lights and body paint while easing the S-curve
+    // below middle grey. This leaves texture in deep asphalt shadows.
+    float gain = 1.0 + (0.19 * night - 0.10 * day) * toe
+        - (0.095 + 0.135 * night) * shoulder * (1.0 - 0.75 * chromatic);
+    float vibrance = (0.072 + 0.048 * night) * (1.0 - chromatic) * (1.0 - shoulder);
+    // Reduce yellow-green excess in high-chroma sunlit foliage. Work
+    // continuously in opponent coordinates, with zero adjustment on a
+    // neutral ramp, red brake lights, blue sky and gold hour highlights.
+    float leaf = smoothstep(0.04, 0.58, (rgb.g - max(rgb.r * 0.95, rgb.b)) / max(y, 0.02));
+    float shelter = day * leaf * (1.0 - look.z) * (1.0 - shoulder);
+    float colorScale = vibrance - 0.11 * shelter;
+    JSD_DISPLAY_RGB corrected = (rgb + shift + (rgb - y) * colorScale) * gain * (1.0 - 0.065 * shelter);
+    return max(rgb + (corrected - rgb) * finishAmount, 0.0);
+}
+
 JSD_DISPLAY_RGB sceneToDisplay(JSD_DISPLAY_RGB radiance, int curve, float exposure,
-                               float contrast, float saturation, float temperature, JSD_DISPLAY_RGB look) {
+                               float contrast, float saturation, float temperature, JSD_DISPLAY_RGB look, float finishAmount) {
     const JSD_DISPLAY_RGB displayLuminance = JSD_DISPLAY_RGB(0.2126, 0.7152, 0.0722);
     JSD_DISPLAY_RGB balance = JSD_DISPLAY_RGB(1.0 + temperature * 0.11, 1.0, 1.0 - temperature * 0.11);
     JSD_DISPLAY_RGB exposed = max(radiance, 0.0) * balance * (exposure / dot(balance, displayLuminance));
-    exposed = daylightResponse(exposed, look);
+    exposed = finishScene(exposed, look, finishAmount);
     float light = dot(exposed, displayLuminance);
     float tone = displayTone(light, curve);
     float gray = displayContrast(tone, contrast);

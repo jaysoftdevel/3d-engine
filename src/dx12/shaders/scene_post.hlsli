@@ -75,6 +75,17 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
     const float alphaFloor = temporalResources.w != 0u ? 0.0 : 0.995;
     float4 surface = vectors.Load(int3(clamp(int2((uv + temporalOptions.xy) * dimensions), 0, dimensions - 1), 0));
     float2 motion = shutterMotion(surface);
+    float roadExposure = 1.0;
+    [branch] if (postMotion.w > 0.0) {
+        float2 delta = (uv - 0.5) * float2(2.0, 1.72);
+        float2 offset = (uv - speedSubject.xy) / max(0.05, speedSubject.zw);
+        float mask = (1.0 - smoothstep(0.72, 1.34, dot(offset, offset))) *
+                     (1.0 - smoothstep(10.0, 17.0, surface.w));
+        roadExposure = lerp(1.0, (0.58 + 0.94 * smoothstep(0.04, 1.13, dot(delta, delta))) *
+            (1.0 - mask), postMotion.w);
+        roadExposure = min(roadExposure, postMotion.y * displaySize.y / (1080.0 * max(0.001, length(motion))));
+        motion *= roadExposure;
+    }
     float span = length(motion);
     [branch] if (span < 0.75 || center.a < alphaFloor) return center;
     int count = min(int(postMotion.z) / 2, max(2, int(ceil(span * 0.23))));
@@ -103,15 +114,19 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
             continue;
         }
         if (tap.z <= 0.0) continue;
-        float delta = length(shutterMotion(tap) - motion);
+        float delta = length(shutterMotion(tap) * roadExposure - motion);
         float agreement = 1.0 - smoothstep(max(1.25, span * 0.16), max(3.0, span * 0.48), delta);
         float depth = 1.0 - smoothstep(tolerance, tolerance * 2.7, abs(tap.w - surface.w));
         float weight = depth * agreement * kernel;
         if (weight < 0.003) continue;
-        float4 tapColor = image.Load(int3(pixel, 0));
+        // Filter coherent motion continuously. At depth boundaries never
+        // blend the colour of the adjacent lane, car or reactive particle.
+        float4 tapColor;
+        [branch] if (depth * agreement > 0.86)
+            tapColor = image.SampleLevel(clampSampler, tapUv, 0);
+        else tapColor = image.Load(int3(pixel, 0));
         if (tapColor.a < alphaFloor) continue;
-        sum += lerp(tapColor.rgb, image.SampleLevel(clampSampler, tapUv, 0).rgb,
-            0.30 * depth * agreement) * weight;
+        sum += tapColor.rgb * weight;
         total += weight;
     }
     float3 shutterColor = lerp(sum / total, revealed / max(0.001, revealedWeight),
@@ -122,14 +137,12 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
     return float4(lerp(center.rgb, shutterColor, smoothstep(0.75, 2.8, span) * (1.0 - 0.56 * core)), center.a);
 }
 
-float lensViewDepth(Texture2D<float> depth, int2 size, float2 uv) {
+float lensInverseDepth(Texture2D<float> depth, int2 size, float2 uv) {
     int2 pixel = clamp(int2((uv + temporalOptions.xy) * size), int2(0, 0), size - 1);
     float deviceDepth = depth.Load(int3(pixel, 0));
-    return postLensRange.x / max(0.000001, lerp(postLens.w, 1.0, deviceDepth));
-}
-
-float lensCircle(float distance, float scale) {
-    return clamp((1.0 - postLens.x / max(distance, postLensRange.x)) * scale, -postLens.z, postLens.z);
+    // Signed circle of confusion is affine in device depth. Reject
+    // subpixel discs before reconstructing linear distances.
+    return max(0.000001, lerp(postLens.w, 1.0, deviceDepth)) / postLensRange.x;
 }
 
 float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
@@ -139,11 +152,12 @@ float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
     depth.GetDimensions(width, height);
     int2 size = int2(width, height);
     int2 colorSize = int2(sourceSize.xy);
-    float distance = lensViewDepth(depth, size, uv);
+    float invDepth = lensInverseDepth(depth, size, uv);
     float scale = postLens.y * (postLensRange.z > 0.0 ? displaySize.y : 1.0);
-    float circle = lensCircle(distance, scale);
+    float circle = clamp((1.0 - postLens.x * invDepth) * scale, -postLens.z, postLens.z);
     float radius = abs(circle);
     [branch] if (radius < 0.58) return sharp;
+    float distance = rcp(invDepth);
     uint count = uint(postLensRange.y);
     float refinement = smoothstep(1.2, 3.1, radius);
     float3 sum = sharp;
@@ -159,10 +173,11 @@ float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
         float2 sampleUv = saturate(uv + direction * radius * ring * displaySize.zw);
         direction = float2(-0.73737 * direction.x - 0.67549 * direction.y,
                             0.67549 * direction.x - 0.73737 * direction.y);
-        float tapDepth = lensViewDepth(depth, size, sampleUv);
-        float delta = tapDepth - distance;
-        float tapCircle = lensCircle(tapDepth, scale);
+        float tapInverse = lensInverseDepth(depth, size, sampleUv);
+        float tapCircle = clamp((1.0 - postLens.x * tapInverse) * scale, -postLens.z, postLens.z);
         float sharedFocus = circle > 0.0 ? tapCircle : -tapCircle;
+        if (sharedFocus <= radius * ring * 0.38) continue;
+        float delta = rcp(tapInverse) - distance;
         float overlap = smoothstep(radius * ring * 0.38, max(0.58, radius * ring * 0.86), sharedFocus);
         // Reject foreground silhouettes from the background gather and avoid
         // carrying distant highlights into the sharply focused car and road.
@@ -172,9 +187,10 @@ float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
             (inner ? 1.0 : refinement);
         if (sampleWeight < 0.003) continue;
         int2 pixel = clamp(int2(sampleUv * colorSize), 0, colorSize - 1);
-        float3 rgb = image.Load(int3(pixel, 0)).rgb;
-        if (abs(delta) < edge * 0.61 && sharedFocus > 0.82)
-            rgb = lerp(rgb, image.SampleLevel(clampSampler, sampleUv, 0).rgb, overlap * 0.55);
+        float3 rgb;
+        [branch] if (abs(delta) < edge * 0.61 && sharedFocus > 0.82 && overlap > 0.75)
+            rgb = image.SampleLevel(clampSampler, sampleUv, 0).rgb;
+        else rgb = image.Load(int3(pixel, 0)).rgb;
         sum += rgb * sampleWeight;
         weight += sampleWeight;
     }
@@ -203,6 +219,18 @@ float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
 #undef JSD_BLOOM_ARGUMENT
 #undef JSD_BLOOM_UV
 #undef JSD_BLOOM_RGB
+
+#define JSD_LENS_COLOR float3
+#define JSD_LENS_UV float2
+#define JSD_LENS_SOURCE Texture2D<float4> halo,
+#define JSD_LENS_TAP(at) halo.SampleLevel(clampSampler, at, 0).rgb
+#define JSD_DIFFUSION_TEXT(...) __VA_ARGS__
+#include "lens_diffusion.inc"
+#undef JSD_DIFFUSION_TEXT
+#undef JSD_LENS_COLOR
+#undef JSD_LENS_UV
+#undef JSD_LENS_SOURCE
+#undef JSD_LENS_TAP
 
 float4 solarAperture() {
     float4 projected = mul(viewProjection, float4(sunDirection.xyz, 0.0));
@@ -320,18 +348,44 @@ float4 windshieldFlow(float2 uv) {
                   saturate(drops.z) * clearing * inset, blade * inset);
 }
 
-float4 resolvePs(ScreenVertex input) : SV_Target {
-    Texture2D<float4> image = ResourceDescriptorHeap[resources.z];
-    float2 uv = input.uv;
-    float2 footprint = abs(float2(ddx(uv.x), ddy(uv.y)));
+float edgeBrightness(float3 rgb, float exposure) {
+    float x = max(0.0, dot(rgb, exposureLuma) * exposure);
+    return sqrt(x / (1.0 + x));
+}
+
+float3 edgeBlend(float3 center, float3 other, float coverage, float exposure) {
+    // Limit energy leaking from subpixel HDR lamps into dark asphalt.
+    float a = (1.0 - coverage) / (1.0 + max(0.0, dot(center, exposureLuma) * exposure));
+    float b = coverage / (1.0 + max(0.0, dot(other, exposureLuma) * exposure));
+    return lerp(center, other, b / max(0.000001, a + b));
+}
+
+#define JSD_AA_ARGS Texture2D<float4> image, float2 uv, float2 pixelSize, float exposure,
+#define JSD_AA_RGB float3
+#define JSD_AA_LUMA(value) edgeBrightness(value, exposure)
+#define JSD_AA_TAP(x,y) edgeBrightness(image.SampleLevel(clampSampler, uv + float2(x,y) * pixelSize, 0).rgb, exposure)
+#define JSD_AA_BLEND(a,b,t) edgeBlend(a,b,t,exposure)
+#define JSD_AA_TEXT(...) __VA_ARGS__
+#include "diagonal_coverage.inc"
+#undef JSD_AA_TEXT
+#undef JSD_AA_BLEND
+#undef JSD_AA_TAP
+#undef JSD_AA_LUMA
+#undef JSD_AA_RGB
+#undef JSD_AA_ARGS
+
+float3 displayEdges(Texture2D<float4> image, float2 uv, float2 footprint, float exposure) {
     float3 color = resolveHdr(image, uv, footprint);
-    float exposure = effectiveExposure();
-    if (displayModes.y != 0 || displayModes.z != 0 || displayModes.w != 0) {
+    if (temporalResources.w != 0 || displayModes.y != 0 || displayModes.z != 0 || displayModes.w != 0) {
         float2 p = sourceSize.zw;
         float3 left = image.SampleLevel(clampSampler, uv - float2(p.x, 0), 0).rgb;
         float3 right = image.SampleLevel(clampSampler, uv + float2(p.x, 0), 0).rgb;
         float3 above = image.SampleLevel(clampSampler, uv - float2(0, p.y), 0).rgb;
         float3 below = image.SampleLevel(clampSampler, uv + float2(0, p.y), 0).rgb;
+        // Native TAA eventually stops jittering when parked. Residual stair
+        // steps also survive history rejection on fast-moving silhouettes.
+        if (temporalResources.w != 0)
+            color = diagonalResolve(image, uv, p, exposure, color, left, right, above, below, 1.0);
         if (displayModes.z != 0 || displayModes.w != 0) {
             float3 average = (left + right + above + below) * 0.25;
             float localBrightness = dot(average, exposureLuma) * exposure;
@@ -367,13 +421,27 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
             }
         }
     }
-    color = lensResolve(image, uv, color);
-    [branch] if (speedOptions.x > 0.0001 && temporalResources.z != noImage) {
-        Texture2D<float4> sharpImage = ResourceDescriptorHeap[temporalResources.z];
+    return color;
+}
+
+float4 resolvePs(ScreenVertex input) : SV_Target {
+    Texture2D<float4> image = ResourceDescriptorHeap[resources.z];
+    float2 uv = input.uv;
+    float2 footprint = abs(float2(ddx(uv.x), ddy(uv.y)));
+    float exposure = effectiveExposure();
+    float protection = 0.0;
+    if (speedOptions.x > 0.0001 && temporalResources.z != noImage) {
         float subject = length((uv - speedSubject.xy) / max(speedSubject.zw, 0.05));
-        float protection = 1.0 - smoothstep(0.98, 1.24, subject);
-        [branch] if (protection > 0.0)
-            color = lerp(color, resolveHdr(sharpImage, uv, footprint), protection);
+        protection = 1.0 - smoothstep(0.98, 1.24, subject);
+    }
+    // Do the edge work once in the fully protected subject, using the
+    // unblurred source so restoring the car cannot bring back stair steps.
+    float3 color = 0.0;
+    [branch] if (protection < 1.0)
+        color = lensResolve(image, uv, displayEdges(image, uv, footprint, exposure));
+    [branch] if (protection > 0.0) {
+        Texture2D<float4> sharpImage = ResourceDescriptorHeap[temporalResources.z];
+        color = lerp(color, displayEdges(sharpImage, uv, footprint, exposure), protection);
     }
     float speedEdge = 0;
     [branch] if (speedOptions.x > 0.0001 || speedOptions.y > 0.0001 || effects.x != 0.0)
@@ -390,7 +458,8 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
     }
     [branch] if (resources.w != noImage) {
         Texture2D<float4> bloom = ResourceDescriptorHeap[resources.w];
-        color += bloom.SampleLevel(clampSampler, uv, 0).rgb;
+        float2 spread = displaySize.zw * max(0.75, displaySize.y / 1080.0);
+        color += lensDiffusion(bloom, uv, spread, effects.w);
     }
     float vignette = saturate(bloomOptions.z * smoothstep(0.26, 0.70, length(uv - 0.5)));
     vignette = saturate(vignette + speedEdge * effects.x * 0.7);
@@ -399,7 +468,7 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
     [branch] if ((displayModes.x & 256u) != 0u) {
         // Retain linear highlight energy beyond paper white, with a 1000 nit shoulder.
         float3 balance = float3(1.0 + .11 * outputOptions.w, 1.0, 1.0 - .11 * outputOptions.w);
-        float3 exposed = daylightResponse(max(0.0, color * balance * ev), daylightGrade.xyz);
+        float3 exposed = finishScene(max(0.0, color * balance * ev), daylightGrade.xyz, daylightGrade.w);
         float light = dot(exposed, float3(.2126,.7152,.0722));
         float3 graded = max(0.0, lerp(light.xxx, exposed, outputOptions.z));
         graded *= pow(max(.001, light / .18), clamp(outputOptions.y - 1.0, -.35, .35));
@@ -408,6 +477,6 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
         return float4(jsdPQ(nits / (1.0 + peak * .001)), 1.0);
     }
     return float4(sceneToDisplay(color, int(displayModes.x), ev,
-        outputOptions.y, outputOptions.z, outputOptions.w, daylightGrade.xyz), 1.0);
+        outputOptions.y, outputOptions.z, outputOptions.w, daylightGrade.xyz, daylightGrade.w), 1.0);
 }
 

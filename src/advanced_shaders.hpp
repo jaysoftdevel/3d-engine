@@ -67,7 +67,8 @@ out vec4 color;
 uniform sampler2D source,motionMap,surfaceMap;
 uniform vec2 size,sceneJitter,jitterDelta;
 uniform int maxSamples;
-uniform float exposure,maxPixels;
+uniform float exposure,maxPixels,travel;
+uniform vec4 subject;
 
 ivec2 pixelAt(vec2 uv) {
     ivec2 motionSize=textureSize(motionMap,0);
@@ -84,6 +85,18 @@ void main() {
     vec4 surface=texelFetch(motionMap,pixel,0);
     float reactive=step(.5,texelFetch(surfaceMap,pixel,0).a);
     vec2 motion=shutterMotion(surface);
+    // Favour velocity at the periphery, with a shorter exposure near the
+    // vanishing point. Cover the car only while close to the camera.
+    float roadExposure=1.;
+    if (travel>0.) {
+        vec2 delta=(texcoord-.5)*vec2(2.,1.72);
+        vec2 offset=(texcoord-subject.xy)/max(vec2(.05),subject.zw);
+        float mask=subject.z>0.?(1.-smoothstep(.72,1.34,dot(offset,offset)))*
+            (1.-smoothstep(10.,17.,surface.w)):0.;
+        roadExposure=mix(1.,(.58+.94*smoothstep(.04,1.13,dot(delta,delta)))*(1.-mask),travel);
+        roadExposure=min(roadExposure,maxPixels/max(.001,length(motion)));
+        motion*=roadExposure;
+    }
     float span=length(motion);
     if (span<.75 || reactive>.5) return;
 
@@ -93,8 +106,8 @@ void main() {
     float weightSum=1.;
     vec3 revealed=vec3(0);
     float revealedWeight=0.,shutterWeight=1.;
-    for (int i=-12;i<=12;++i) {
-        if(abs(i)>radius || i==0) continue;
+    for (int i=-radius;i<=radius;++i) {
+        if(i==0) continue;
         float offset=float(i)/float(2*radius);
         vec2 uv=texcoord+motion*offset/size;
         if(any(lessThan(uv,vec2(0))) || any(greaterThan(uv,vec2(1)))) continue;
@@ -113,14 +126,15 @@ void main() {
             continue;
         }
         if (tap.z<=0.) continue;
-        vec2 tapMotion=shutterMotion(tap);
+        vec2 tapMotion=shutterMotion(tap)*roadExposure;
         float difference=length(tapMotion-motion);
         float agreement=1.-smoothstep(max(1.25,span*.16),max(3.,span*.48),difference);
         float depth=1.-smoothstep(tolerance,tolerance*2.7,abs(tap.w-surface.w));
         float weight=depth*agreement*kernel;
         if(weight<.003) continue;
         // A small reconstruction footprint smooths the shutter without giving an adjacent surface the whole tap.
-        vec3 tapColor=mix(texelFetch(source,sourcePixel,0).rgb,texture(source,uv).rgb,.30*depth*agreement);
+        vec3 tapColor=depth*agreement>.86?textureLod(source,uv,0.).rgb:
+            texelFetch(source,sourcePixel,0).rgb;
         result+=tapColor*weight;
         weightSum+=weight;
     }
@@ -260,53 +274,23 @@ uniform vec2 pixel,sceneJitter;uniform int sameSize;
 vec4 cubic(float v){float v2=v*v,v3=v2*v;return vec4(-.5*v+v2-.5*v3,1.-2.5*v2+1.5*v3,.5*v+2.*v2-1.5*v3,-.5*v2+.5*v3);}
 vec3 sampleCubic(vec2 uv){vec2 size=vec2(textureSize(source,0)),p=uv*size-.5,base=floor(p),f=fract(p);vec4 cx=cubic(f.x),cy=cubic(f.y);vec3 c=vec3(0);for(int y=0;y<4;y++)for(int x=0;x<4;x++)c+=texture(source,(base+vec2(x-1,y-1)+.5)/size).rgb*cx[x]*cy[y];return c;}
 float luma(vec3 c){return dot(c,vec3(.299,.587,.114));}
-float offsetLuma(vec2 offset){return luma(texture(source,texcoord+offset*pixel).rgb);}
-vec2 edgeEnd(vec2 start,vec2 direction,float midpoint,float threshold,float side){
- // Distribute confidence between taps as a threshold crosses them. A tiny change in the
- // tone-mapped input should move the endpoint smoothly instead of jumping to the next tap.
- const float steps[4]=float[4](1.,2.,3.5,5.5);
- vec2 total=vec2(0.);
- float remaining=1.;
- for(int i=0;i<4;i++){
-  float delta=luma(texture(source,start+steps[i]*direction).rgb)-midpoint;
-  float probability=remaining*smoothstep(threshold*.76,threshold*1.24,abs(delta));
-  total+=probability*vec2(steps[i],smoothstep(-threshold*.4,threshold*.4,delta*side));
-  remaining-=probability;
-  if(remaining<=.001)break;
- }
- return total+vec2(6.5*remaining,0.);
-}
-vec2 edgeOffset(float m,float r,float l,float s,float n){
- float low=min(m,min(min(r,l),min(s,n))),high=max(m,max(max(r,l),max(s,n)));
- float range=high-low,threshold=max(.025,high*.105);
- float contrast=smoothstep(threshold*.78,threshold*1.26,range);
- if(contrast<=0.)return vec2(0.);
-
- float nw=offsetLuma(vec2(-1,-1)),ne=offsetLuma(vec2(1,-1));
- float sw=offsetLuma(vec2(-1,1)),se=offsetLuma(vec2(1,1));
- float horizontal=abs(nw+sw-2.*l)+2.*abs(n+s-2.*m)+abs(ne+se-2.*r);
- float vertical=abs(nw+ne-2.*n)+2.*abs(l+r-2.*m)+abs(sw+se-2.*s);
- float axis=smoothstep(-.26,.26,(horizontal-vertical)/max(horizontal+vertical,.0001));
- vec2 direction=normalize(vec2(1.-axis,axis));
- float negative=mix(l,n,axis),positive=mix(r,s,axis);
- float side=clamp((abs(positive-m)-abs(negative-m))/max(range*.20,.008),-1.,1.);
- float neighbor=side<0.?negative:positive,opposite=side<0.?positive:negative;
- vec2 across=direction*pixel*side,along=vec2(-direction.y,direction.x)*pixel;
- float midpoint=(m+neighbor)*.5, crossingThreshold=max(.008,abs(neighbor-m)*.25);
- vec2 start=texcoord+across*.5;
- float polarity=m<midpoint?1.:-1.;
- vec2 before=edgeEnd(start,-along,midpoint,crossingThreshold,polarity);
- vec2 after=edgeEnd(start,along,midpoint,crossingThreshold,polarity);
- float crosses=mix(after.y,before.y,smoothstep(-.85,.85,after.x-before.x));
- float stair=max(0.,.5-min(before.x,after.x)/max(.001,before.x+after.x))*crosses;
- float average=(2.*(r+l+s+n)+nw+ne+sw+se)/12.;
- float detail=smoothstep(.04,1.,abs(average-m)/range);
- float thin=smoothstep(0.,.09*range*range,(m-neighbor)*(m-opposite))*
-     smoothstep(.40,.58,min(abs(m-neighbor),abs(m-opposite))/range);
- float alreadyFiltered=smoothstep(.12,.45,min(m-low,high-m)/range);
- float amount=min(mix(.45,.13,thin),max(stair,.42*detail*detail));
- return across*amount*(1.-alreadyFiltered)*contrast;
-}
+)GLSL"
+#define JSD_AA_ARGS
+#define JSD_AA_RGB vec3
+#define JSD_AA_LUMA(value) luma(value)
+#define JSD_AA_TAP(x,y) luma(textureLod(source,texcoord+vec2(x,y)*pixel,0.).rgb)
+#define JSD_AA_BLEND(a,b,t) mix(a,b,t)
+#define JSD_AA_STRING(...) #__VA_ARGS__
+#define JSD_AA_TEXT(...) JSD_AA_STRING(__VA_ARGS__)
+#include "dx12/shaders/diagonal_coverage.inc"
+#undef JSD_AA_TEXT
+#undef JSD_AA_STRING
+#undef JSD_AA_BLEND
+#undef JSD_AA_TAP
+#undef JSD_AA_LUMA
+#undef JSD_AA_RGB
+#undef JSD_AA_ARGS
+R"GLSL(
 void main(){
  vec3 base=texture(source,texcoord).rgb;
  // Additive particles are already filtered and do not have valid opaque-surface edges.
@@ -316,10 +300,7 @@ void main(){
  vec3 c=texture(source,texcoord+vec2(0,pixel.y)).rgb,d=texture(source,texcoord-vec2(0,pixel.y)).rgb;
  vec3 low=min(base,min(min(a,b),min(c,d))),high=max(base,max(max(a,b),max(c,d)));
  vec3 center=sameSize!=0?base:clamp(sampleCubic(texcoord),low,high);
- if(edgeStrength>0.){
-  vec2 shift=edgeOffset(luma(base),luma(a),luma(b),luma(c),luma(d))*edgeStrength;
-  if(any(notEqual(shift,vec2(0.))))center=clamp(center+texture(source,texcoord+shift).rgb-base,low,high);
- }
+ if(edgeStrength>0.)center=diagonalResolve(center,b,a,d,c,edgeStrength);
  float contrast=dot(high-low,vec3(.25,.5,.25));
  float amount=sharpening*(1.-.94*smoothstep(.055,.32,contrast));
  color=vec4(clamp(center+(center-(a+b+c+d)*.25)*amount,low,high),1);

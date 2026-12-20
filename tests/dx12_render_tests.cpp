@@ -723,7 +723,8 @@ int main() {
             renderer.setSettings(shutterSettings);
             renderer.resetHistory();
             rf::gfx::FramePixels image;
-            for (float movement : {-.64f,.17f}) {
+            unsigned stillPasses=0;
+            for (float movement : {-.64f,-.64f,.17f}) {
                 renderer.begin(shutterCamera,neutral);
                 for (int stripe=-7;stripe<=7;++stripe) {
                     rf::gfx::Material emit;
@@ -737,7 +738,10 @@ int main() {
                 subject.emissive={0,1.3f,0,1};
                 renderer.submit({box,{{0,0,-1.f},{.5f,.5f,.1f}},subject,60});
                 renderer.render();
+                if (movement<0.f) stillPasses=renderer.statistics().postPasses;
                 if (movement>0.f) {
+                    require(renderer.statistics().postPasses==stillPasses+unsigned(quality!=rf::gfx::Quality::Off),
+                        "Native shutter must skip only the stationary filter");
                     renderer.waitForGpu();
                     image=renderer.captureRgba();
                 }

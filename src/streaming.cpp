@@ -42,10 +42,14 @@ MeshId Renderer::stageMesh(std::vector<Vertex> vertices) {
     validateMesh(vertices);
     if (vertices.size()*sizeof(Vertex)>meshBudget)
         throw std::invalid_argument("Divide staged meshes into batches of at most 3 MiB");
-    compactMeshStorage(vertices);
     const MeshId id{impl->nextMesh++};
     if (impl->observer) impl->observer->meshCreated(id,vertices);
-    Impl::StreamMesh source{std::move(vertices),{}};
+    // Keep the exact GL representation across evictions. Re-indexing each
+    // upload on the render thread made cold scenery expensive to revisit.
+    auto packed=packGlTriangles(vertices);
+    if (!packed.indices.empty()) vertices=std::move(packed.vertices);
+    compactMeshStorage(vertices);
+    Impl::StreamMesh source{std::move(vertices),std::move(packed.indices)};
     source.backing=impl->meshArchive.stage(source.vertices,source.indices);
     impl->stagedMeshes.emplace(id.value,std::move(source));
     return id;
@@ -375,7 +379,13 @@ void Renderer::Impl::refreshStreamTexture(GpuTexture& t) {
 }
 
 void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
+    using Clock=std::chrono::steady_clock;
+    const bool driving=!preloadMeshes && !preloadView;
     if (!stagedMeshes.empty()) {
+        const auto meshStarted=Clock::now();
+        const auto meshDeadline=meshStarted+std::chrono::microseconds(2500);
+        unsigned uploadedMeshes=0;
+        stats.streamMeshLimitBytes=meshLimit;
         const auto uploadBudget=preloadMeshes?meshLimit:preloadView?meshBudget*3u:
             detail::uploadBudgetForFrame(meshBudget,environment.deltaSeconds);
         const auto retireMesh=[&](auto gpu,const StreamMesh& source) {
@@ -391,37 +401,49 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             return stagedMeshes.at(id).distance;
         });
         stats.pendingStreamedMeshes=static_cast<unsigned>(meshRequests.size());
-        std::vector<unsigned> inactive;
+        if (driving) meshArchive.prime(meshRequests,[&](unsigned id)->const auto& {
+            return stagedMeshes.at(id).backing;
+        });
+        // Keep only the next eviction at the front. Under pressure a full
+        // sort used to look up both source meshes in the map on every comparison.
+        const auto preferred=[](const MeshVictim& a,const MeshVictim& b) {
+            if (a.age!=b.age) return a.age<b.age;
+            return a.distance!=b.distance?a.distance<b.distance:a.id>b.id;
+        };
+        auto& inactive=meshVictims;
+        inactive.clear();
         std::size_t inactiveBytes=0;
         bool foundInactive=false;
         for (const auto id:meshRequests) {
             if (stats.meshUploadBytes>=uploadBudget) break;
+            // The byte allowance alone can admit thousands of tiny buffers.
+            // Always permit two eligible uploads and keep preload unrestricted.
+            if (driving && uploadedMeshes>=2u &&
+                (uploadedMeshes>=96u || Clock::now()>=meshDeadline)) break;
             const auto& source=stagedMeshes.at(id);
             const auto bytes=source.bytes();
             // A large request can wait without blocking smaller uploads this frame.
             if (bytes>uploadBudget-stats.meshUploadBytes) continue;
+            // Do not block on read-ahead, or evict resident detail in its
+            // place, until decoded. A submitted draw may have no fallback.
+            if (driving && source.drawFrame!=streamingFrame && !meshArchive.ready(source.backing)) continue;
             if (streamedMeshBytes+bytes>meshLimit) {
                 if (!foundInactive) {
                     for (const auto cached:residentStreamedMeshes) {
                         const auto& entry=stagedMeshes.at(cached);
                         if (entry.requestedFrame!=streamingFrame) {
-                            inactive.push_back(cached);
+                            inactive.push_back({streamingFrame-entry.requestedFrame,entry.distance,cached});
                             inactiveBytes+=entry.bytes();
                         }
                     }
-                    std::sort(inactive.begin(),inactive.end(),[&](unsigned a,unsigned b) {
-                        const auto& x=stagedMeshes.at(a);
-                        const auto& y=stagedMeshes.at(b);
-                        const auto ageX=streamingFrame-x.requestedFrame, ageY=streamingFrame-y.requestedFrame;
-                        if (ageX!=ageY) return ageX<ageY;
-                        return x.distance==y.distance?a>b:x.distance<y.distance;
-                    });
+                    std::make_heap(inactive.begin(),inactive.end(),preferred);
                     foundInactive=true;
                 }
                 // Retain the cache when the active set cannot fit the requested batch.
                 if (streamedMeshBytes+bytes>meshLimit+inactiveBytes) continue;
                 while (streamedMeshBytes+bytes>meshLimit) {
-                    const auto victim=inactive.back();
+                    std::pop_heap(inactive.begin(),inactive.end(),preferred);
+                    const auto victim=inactive.back().id;
                     inactive.pop_back();
                     const auto& entry=stagedMeshes.at(victim);
                     inactiveBytes-=entry.bytes();
@@ -431,14 +453,17 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
                 }
             }
             const auto data=meshArchive.read(source.backing,source.vertices,source.indices);
-            meshes.emplace(id,data.indices.empty()?upload(data.vertices):upload(data.vertices,data.indices));
+            meshes.emplace(id,upload(data.vertices,data.indices));
             residentStreamedMeshes.insert(id);
             streamedMeshBytes+=bytes;
             stats.meshUploadBytes+=bytes;
             ++stats.streamedMeshes;
+            ++uploadedMeshes;
             --stats.pendingStreamedMeshes;
         }
         stats.streamedMeshBytes=streamedMeshBytes;
+        if (settings().gpuProfiling) stats.meshStreamingCpuMilliseconds+=
+            std::chrono::duration<double,std::milli>(Clock::now()-meshStarted).count();
     }
     // Mesh-only warming can happen in the middle of scene submission.
     if (preloadMeshes) return;
@@ -459,7 +484,6 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         const auto found=textures.find(id);
         return found==textures.end()?nullptr:&found->second.demand;
     },resident);
-    using Clock=std::chrono::steady_clock;
     const auto burstDeadline=!preloadView && textureRequestQueues[0].size()>=detail::textureBurstBacklog?
         Clock::now()+detail::textureBurstCpuTime:Clock::time_point{};
     bool burst=false;

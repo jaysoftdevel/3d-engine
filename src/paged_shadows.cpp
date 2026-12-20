@@ -1,5 +1,6 @@
 #include <bit>
 #include "internal.hpp"
+#include "shadow_work.hpp"
 #include "frontier/detail/sun_shadow_grid.hpp"
 
 #include <algorithm>
@@ -111,7 +112,7 @@ void Renderer::Impl::renderPagedShadows(int previousCascades) {
     // Casters that appeared, vanished or changed since the cached frame mark the pages they touch.
     const auto byHash = [](const PagedCaster &a, const PagedCaster &b) { return a.hash < b.hash; };
     std::sort(pagedCasters.begin(), pagedCasters.end(), byHash);
-    std::sort(previousPagedCasters.begin(), previousPagedCasters.end(), byHash);
+    // The swap below preserves the sorted previous list.
     std::vector<DrawBounds> changed;
     for (std::size_t i = 0, j = 0; i < pagedCasters.size() || j < previousPagedCasters.size();) {
         if (j == previousPagedCasters.size() || (i < pagedCasters.size() && pagedCasters[i].hash < previousPagedCasters[j].hash))
@@ -188,35 +189,29 @@ void Renderer::Impl::renderPagedShadows(int previousCascades) {
     gl.PolygonOffset(.92f, 1.75f);
     unsigned rendered = 0;
     for (int c = 0; c < cascadeCount; ++c) {
-        int low[2]{pages, pages}, high[2]{-1, -1};
-        for (int py = 0; py < pages; ++py)
-            for (int px = 0; px < pages; ++px)
-                if (everything[c] || dirty[c][py * pages + px]) {
-                    low[0] = std::min(low[0], px);
-                    high[0] = std::max(high[0], px);
-                    low[1] = std::min(low[1], py);
-                    high[1] = std::max(high[1], py);
-                }
-        if (high[0] < 0)
-            continue;
-        const int x = (c % 2) * tile + low[0] * pageTexels, y = (c / 2) * tile + low[1] * pageTexels;
-        const int w = (high[0] - low[0] + 1) * pageTexels, h = (high[1] - low[1] + 1) * pageTexels;
-        rendered += unsigned((high[0] - low[0] + 1) * (high[1] - low[1] + 1));
+        const auto regions=detail::redrawRegions(dirty[c],everything[c]);
+        if (!regions[0].area()) continue;
         gl.Enable(0x0C11);
-        gl.Scissor(x, y, w, h);
-        gl.Clear(depthBit);
         gl.Viewport((c % 2) * tile, (c / 2) * tile, tile, tile);
-        // Crop the culling frustum only. Keep the viewport, vertex transform
-        // and raster precision identical to a full-cascade redraw.
-        const float x0 = -1.f + 2.f * float(low[0]) / pages, x1 = -1.f + 2.f * float(high[0] + 1) / pages;
-        const float y0 = -1.f + 2.f * float(low[1]) / pages, y1 = -1.f + 2.f * float(high[1] + 1) / pages;
-        Mat4 crop = Mat4::identity();
-        crop.m[0] = 2.f / (x1 - x0);
-        crop.m[5] = 2.f / (y1 - y0);
-        crop.m[12] = -(x1 + x0) / (x1 - x0);
-        crop.m[13] = -(y1 + y0) / (y1 - y0);
         lightVP = shadowMatrices[c];
-        drawCommands(shadowProgram, crop * lightVP, true);
+        for (const auto& region:regions) {
+            if (!region.area()) continue;
+            const int x = (c % 2) * tile + region.x0 * pageTexels, y = (c / 2) * tile + region.y0 * pageTexels;
+            const int w = (region.x1-region.x0)*pageTexels, h = (region.y1-region.y0)*pageTexels;
+            rendered += unsigned(region.area());
+            gl.Scissor(x, y, w, h);
+            gl.Clear(depthBit);
+            // Crop the culling frustum only. Keep the viewport, vertex transform
+            // and raster precision identical to a full-cascade redraw.
+            const float x0 = -1.f + 2.f * float(region.x0) / pages, x1 = -1.f + 2.f * float(region.x1) / pages;
+            const float y0 = -1.f + 2.f * float(region.y0) / pages, y1 = -1.f + 2.f * float(region.y1) / pages;
+            Mat4 crop = Mat4::identity();
+            crop.m[0] = 2.f / (x1 - x0);
+            crop.m[5] = 2.f / (y1 - y0);
+            crop.m[12] = -(x1 + x0) / (x1 - x0);
+            crop.m[13] = -(y1 + y0) / (y1 - y0);
+            drawCommands(shadowProgram, crop * lightVP, true);
+        }
         gl.Disable(0x0C11);
     }
     gl.Disable(0x8037);

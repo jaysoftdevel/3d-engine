@@ -163,26 +163,33 @@ float3 surfaceReflectance(float3 n, float3 coatNormal, float3 uvTangent, float a
         float shape = dot(slope, slope) + nh * nh;
         distribution = rcp(max(1e-9, pi * alpha.x * alpha.y * shape * shape + 0.021));
     }
-    float gl = sqrt(max(1e-7, (1.0 - squaredAlpha) * specularNl * specularNl + squaredAlpha));
-    float gv = sqrt(max(1e-7, (1.0 - squaredAlpha) * nv * nv + squaredAlpha));
-    float specular = distribution * 0.5 * specularNl / max(nv * gl + specularNl * gv, 0.001);
+    float specular = distribution * smithProjected(nv, specularNl, squaredAlpha);
     float3 substrateDiffuse = (1.0 - f) * base * ((1.0 - metal) * diffuse / pi);
+    substrateDiffuse *= roughDiffuse(nv, saturate(nl), vh, sqrt(roughAlpha));
     float3 substrateSpecular = f * specular;
     [branch] if (coat <= 0.0) return substrateDiffuse + substrateSpecular;
     float3 coatHalf = normalizeOr(v + specularDirection, coatNormal);
-    float coatD = filteredDistribution(saturate(dot(coatNormal, coatHalf)), coatAlpha * coatAlpha);
     float lightHalf = saturate(dot(specularDirection, coatHalf));
-    float coatF = coat * (0.04 + 0.96 * pow(1.0 - lightHalf, 5.0));
+    float coatF, topSpecular, diffuseTransmission;
     // The varnish has its own visibility term. Substrate specular crosses
     // the layer twice, so it loses more energy than diffuse as the angle closes.
-    float coatVisibility = 0.25 / max(lightHalf * lightHalf, 0.0144);
-    float topSpecular = coatD * coatVisibility * coatF * saturate(dot(coatNormal, specularDirection));
     [branch] if (pavementPool >= 0.0) {
         coatF = coat * pavementFresnel(lightHalf, pavementPool);
+        diffuseTransmission = 1.0 - coatF;
         topSpecular = coatF * pavementSpecular(coatNormal, v, specularDirection, coatHalf, coatAlpha, pavementPool);
+    } else {
+        float nhCoat = saturate(dot(coatNormal, coatHalf));
+        float alpha2 = coatAlpha * coatAlpha;
+        float shape = 1.0 + nhCoat * nhCoat * (alpha2 - 1.0);
+        float coatD = alpha2 / max(1.e-10, pi * shape * shape + 0.0036 * alpha2);
+        coatF = coat * (0.04 + 0.96 * pow5Unit(1.0 - lightHalf));
+        float coatVisibility = 0.25 / max(lightHalf * lightHalf, 0.0144);
+        float coatNl = saturate(dot(coatNormal, specularDirection));
+        topSpecular = coatD * coatVisibility * coatF * coatNl;
+        diffuseTransmission = coatTransmission(coat, saturate(dot(coatNormal, v)), coatNl);
     }
     float transmitted = 1.0 - coatF;
-    return (substrateDiffuse + substrateSpecular * transmitted) * transmitted + topSpecular;
+    return substrateDiffuse * diffuseTransmission + substrateSpecular * transmitted * transmitted + topSpecular;
 }
 
 float3 thinScatter(Instance d, float facing, float3 base) {
@@ -243,24 +250,35 @@ uint2 packReflectionSurface(float3 normal, float roughness, float3 response) {
 template<bool Cutout, bool CaptureReflection>
 float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface) {
     Instance d = instances[input.instance];
+    [branch] if (!Cutout && !CaptureReflection && d.modes.x == 4u) {
+        reflectionSurface = uint2(0, 0);
+        return float4(0, 0, 0, saturate(input.color.a));
+    }
     float3 geometricNormal = normalizeOr(input.normal, float3(0, 1, 0));
     if (!frontFace && (d.modes.w & 1) != 0) geometricNormal = -geometricNormal;
-    float retained = 0.0;
+    float retained = 0.0, depression = -1.0;
     [branch] if (d.modes.y >= 2u) {
         PavingField paving = pavingField(input.world, input.uv.x, input.uv.y, d.modes.y == 2u);
         input.uv = float2(paving.u, paving.v);
         input.color.rgb *= paving.tone;
         retained = paving.retention;
+        depression = paving.depression;
         d.modes.y = 0u; // Reuse ordinary UV filtering and tangent reconstruction.
     }
     float2 uv = input.uv * d.mapping.x;
     float roomGlow;
     sampledRoom(input, d, uv, roomGlow);
     float roadRelief = sampleRelief(input, geometricNormal, d.optics.x, d.mapping.x, uv);
+    // SV_Position.w is reciprocal clip W. Keep alpha-tested silhouettes
+    // identical to the prepass and sign text in the driving corridor sharp.
+    float2 lens = input.position.xy * sourceSize.zw * 2.0 - 1.0;
+    float travelFootprint = 1.0 + ((!Cutout && d.modes.x == 0u) ? postMotion.w : 0.0) *
+        smoothstep(82.0, 265.0, rcp(max(0.00001, input.position.w))) *
+        smoothstep(0.0324, 0.70, dot(lens, lens));
     float4 base = input.color;
     if (d.images.x != noImage) {
         Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(d.images.x)];
-        base *= sampleMap(map, input, d, geometricNormal, uv);
+        base *= sampleMapFiltered(map, input, d, geometricNormal, uv, 1.0, travelFootprint);
     }
     if (Cutout) clip(base.a - d.surface.w);
     base.rgb *= 1.0 - 0.33 * roadRelief;
@@ -269,12 +287,12 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     if (d.images.y != noImage) {
         Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(d.images.y)];
         float2 normalUv = d.optics.x > 0.0 ? uv : input.uv * d.mapping.x;
-        normal = mappedNormal(map, input, d, normal, normalUv, mipNormalVariation);
+        normal = mappedNormal(map, input, d, normal, normalUv, mipNormalVariation, travelFootprint);
     }
     float4 orm = 1.0;
     if (d.images.z != noImage) {
         Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(d.images.z)];
-        orm = sampleMap(map, input, d, geometricNormal, uv);
+        orm = sampleMapFiltered(map, input, d, geometricNormal, uv, 1.0, travelFootprint);
     }
     orm.a = saturate(orm.a + retained);
     float rough = clamp(d.surface.x * saturate(orm.g - 0.22 * retained), 0.07, 1.0);
@@ -295,9 +313,9 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float wetFootprint = max(length(surfaceX), length(surfaceY)) * upVector.w;
     [branch] if (detailedFilm)
         film = detailedPavement(input.world, d.coating.z, orm.a, geometricNormal.y, horizonLight.w,
-            d.coating.x, d.coating.y, wetFootprint, sunDirection.y);
+            d.coating.x, d.coating.y, wetFootprint, sunDirection.y, depression);
     else if (pavedFilm)
-        film = layeredWater(input.world, d.coating.z, orm.a, geometricNormal.y, horizonLight.w, d.coating.x, d.coating.y);
+        film = layeredWater(input.world, d.coating.z, orm.a, geometricNormal.y, horizonLight.w, d.coating.x, d.coating.y, depression);
     float pavementPool = detailedFilm ? film.pooling : -1.0;
     base.rgb *= 1.0 - film.darkening;
     base.rgb = lerp(base.rgb, float3(0.33, 0.26, 0.17), saturate(d.tire.z) * 0.36);
@@ -357,7 +375,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     coat *= 1.0 - tread * 0.68;
     rough = lerp(rough, max(rough, 0.94), 0.29 * roadRelief);
     float coatMix = pavedFilm ? max(wet * 0.46, film.pooling * 0.91) : max(wet * 0.70, d.coating.x * 0.62);
-    if (detailedFilm) coatMix = max(wet * 0.31, film.pooling * 0.965);
+    if (detailedFilm) coatMix = pavementLeveling(wet, film.pooling);
     float3 coatNormal = normalizeOr(lerp(normal, geometricNormal, coatMix), normal);
     [branch] if (pavedFilm) {
         float impact = film.pooling * horizonLight.w;
@@ -387,10 +405,11 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     // As in the GL path, the opaque atlas carries the glazing coverage in ORM.a.
     float pane = d.modes.x == 0 && d.images.z != noImage ?
         max(0.0, d.glass.y - 0.04) * orm.a * (1.0 - metallic) : 0.0;
-    float3 baseLinear = max(base.rgb, 0) * (1.0 - pane);
+    float facing = saturate(dot(view, normal));
+    float3 baseLinear = max(base.rgb, 0) * (roomGlow * glazingTransmission(pane, facing));
     float diffuse = (1.0 - metallic) * skyAmbient.a * occlusion;
-    float skySide = dot(normal.xz, sunDirection.xz) * saturate(sunColorIntensity.a);
-    float3 ambient = lerp(groundFog.rgb, skyAmbient.rgb, saturate(normal.y * 0.5 + 0.5 + 0.135 * skySide));
+    float3 ambient = hemisphereLight(normal, sunDirection.xyz, sunColorIntensity.rgb,
+        sunColorIntensity.a, groundFog.rgb, skyAmbient.rgb);
     if (resources.x != noImage && panorama.z > 0) {
         Texture2D<float4> image = ResourceDescriptorHeap[resources.x];
         float3 ambientMap = image.SampleLevel(panoramaSampler, panoramaUv(normal), max(0.0, panorama.w - 1.0)).rgb;
@@ -406,34 +425,47 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     }
     float3 irradiance = (ambient * (diffuse * (1.0 - cover * 0.64)) + volumeDiffuse(input.world, normal) *
         ((1.0 - metallic) * occlusion * (1.0 - cover * 0.22))) * baseLinear;
-    float facing = saturate(dot(view, normal));
+    // A metal has no diffuse lobe. A dielectric or resin layer must leave
+    // room for the reflected fraction at its exit interface.
+    float coatFacing = saturate(dot(view, coatNormal));
+    float coatReflection = 0.04 + 0.96 * pow5Unit(1.0 - coatFacing);
+    float diffuseF = 0.04 + max(0.0, 0.96 - rough) * pow5Unit(1.0 - facing);
+    if (!detailedFilm) irradiance *= (1.0 - diffuseF) * (1.0 - coat * coatReflection);
     bool glass = d.modes.x == 2 && d.glass.x > 0.0;
     float indirect = skyAmbient.a * d.mapping.w * occlusion * 0.55 * (1.0 - cover * 0.34);
+    if (detailedFilm) indirect *= pavementReflection(d.coating.z, film.pooling);
+    else indirect *= 1.0 + 0.36 * max(metallic, coat);
     float3 reflected = 0;
     float3 receiverNormal = normal;
     float receiverRoughness = rough;
     float3 receiverResponse = 0.0;
+    // Keep the environment lobe on probe-only materials. An empty packed
+    // response also terminates the screen/ray correction before a trace.
+    bool traceSurface = CaptureReflection && !Cutout && d.glass.w <= 0.0 && (d.modes.w & 16384u) == 0;
     [branch] if (glass || indirect != 0.0) {
         ReflectionRay ray = reflectionRay(reflect(-view, normal));
         reflected = environmentReflection(ray, rough);
-        [branch] if (indirect != 0.0) {
+        [branch] if (!glass && indirect != 0.0) {
             float3 f0 = lerp(0.04, baseLinear, metallic);
-            float3 baseFresnel = fresnel(f0 + pane, facing);
+            float2 dfg = integratedGGX(facing, rough);
+            float3 baseFresnel = detailedFilm ? fresnel(f0, facing) :
+                reflectedEnergy(f0, dfg) + pane * dfg.x;
             float3 coatedReflection = reflected * baseFresnel;
-            if (CaptureReflection && !Cutout && d.glass.w <= 0.0)
+            if (traceSurface)
                 receiverResponse = baseFresnel * (1.0 - smoothstep(0.38, 0.64, rough));
             [branch] if (coat > 0.001) {
-                float coatFacing = saturate(dot(view, coatNormal));
                 float coatF0 = lerp(0.04, 0.0204, film.pooling);
                 float coatF = coatF0 + (1.0 - coatF0) * pow(1.0 - coatFacing, 5.0);
                 float coatRoughness = max(sqrt(coatAlpha), rough * 0.35);
                 ReflectionRay coatRay = reflectionRay(reflect(-view, coatNormal));
                 float coatWeight = coat * coatF;
-                coatedReflection = coatedReflection * (1.0 - coatWeight) +
+                float through = 1.0 - coatWeight;
+                if (!detailedFilm) through *= through;
+                coatedReflection = coatedReflection * through +
                     environmentReflection(coatRay, coatRoughness) * coatWeight;
-                if (CaptureReflection && !Cutout && d.glass.w <= 0.0) {
+                if (traceSurface) {
                     float coatResponse = coatWeight * (1.0 - smoothstep(0.38, 0.64, coatRoughness));
-                    receiverResponse *= 1.0 - coatWeight;
+                    receiverResponse *= through;
                     float share = coatResponse / max(0.001, coatResponse +
                         dot(receiverResponse, float3(0.2126, 0.7152, 0.0722)));
                     receiverNormal = normalizeOr(lerp(normal, coatNormal, share), normal);
@@ -452,8 +484,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
             // Jittered screen depth can paint a second, crawling tyre edge on
             // the road. Fade contacts back in on walls and beyond the near map.
             float contactWeight = 1.0 - nearWeight * smoothstep(0.57, 0.82, geometricNormal.y);
-            // At four taps the darkest attainable contact factor is 0.112.
-            [branch] if (contactWeight > 0.0 && (shadowResources.z < 2u || shadowFactor > 0.112))
+            [branch] if (sunContactCanDarken(shadowFactor, contactWeight))
                 shadowFactor = min(shadowFactor,
                     lerp(1.0, sunContactVisibility(input.world, geometricNormal), contactWeight));
 #if defined(JSD_DXR)
@@ -544,7 +575,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float3 tintBand=lerp(float3(.56,.59,.85),float3(1.13,1.01,.92),smoothstep(.20,.75,inkKey));
     irradiance=inkBase*tintBand*band*(.065+.935*contour)+float3(.014,.02,.055)*(1.-contour);
 }
-    irradiance = (irradiance + emitted * (1.0 - pane)) * roomGlow;
+    irradiance += emitted * ((1.0 - pane) * roomGlow);
     float finalAlpha = 1.0;
     if (d.modes.x >= 2) {
         finalAlpha = saturate(base.a);
@@ -562,7 +593,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
             finalAlpha = lerp(finalAlpha, 1.0, pow(grazing, 2.8) * d.glass.z);
     }
     reflectionSurface = CaptureReflection ? packReflectionSurface(receiverNormal, receiverRoughness,
-        receiverResponse * (indirect * roomGlow)) : uint2(0, 0);
+        receiverResponse * indirect) : uint2(0, 0);
     return float4(applyFog(max(irradiance, 0), input.world, length(delta)), finalAlpha);
 }
 

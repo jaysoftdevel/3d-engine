@@ -2,6 +2,7 @@
 #include "../texture_filter.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <stdexcept>
 
@@ -59,35 +60,38 @@ void Renderer::Impl::releaseMeshBuffers(GpuMesh &m) {
     if (m.vbo) gl.DeleteBuffers(1,&m.vbo);
     m.vbo=m.ibo=0;
 }
-GpuMesh Renderer::Impl::upload(std::span<const Vertex> v) {
-    // Deduplicate complete vertices: UV/normal/color seams remain distinct.
-    using VertexKey = std::array<unsigned, 12>;
-    struct VertexHash {
-        size_t operator()(const VertexKey &key) const {
-            size_t h = 1469598103934665603ull;
-            for (auto value : key)
-                h = (h ^ value) * 1099511628211ull;
-            return h;
+IndexedTriangles packGlTriangles(std::span<const Vertex> v) {
+    // Exact vertex identity keeps normal, colour and UV seams. A flat table
+    // stores only indices so staging does not allocate a node per vertex.
+    if (v.empty()) return {};
+    using Key=std::array<unsigned,12>;
+    static_assert(sizeof(Vertex)==sizeof(Key));
+    IndexedTriangles result;
+    result.vertices.reserve(v.size());
+    result.indices.reserve(v.size());
+    std::vector<unsigned> slots(std::bit_ceil(2u*v.size()),~0u);
+    const auto mask=slots.size()-1u;
+    for (const auto& vertex:v) {
+        const auto key=std::bit_cast<Key>(vertex);
+        std::uint64_t hash=1469598103934665603ull;
+        for (auto value:key) hash=(hash^value)*1099511628211ull;
+        auto slot=std::size_t(hash^(hash>>32u))&mask;
+        while (slots[slot]!=~0u && std::bit_cast<Key>(result.vertices[slots[slot]])!=key)
+            slot=(slot+1u)&mask;
+        if (slots[slot]==~0u) {
+            slots[slot]=unsigned(result.vertices.size());
+            result.vertices.push_back(vertex);
         }
-    };
-    std::unordered_map<VertexKey, unsigned, VertexHash> lookup;
-    lookup.reserve(v.size());
-    std::vector<Vertex> vertices;
-    std::vector<unsigned> indices;
-    vertices.reserve(v.size());
-    indices.reserve(v.size());
-    for (const auto &vertex : v) {
-        std::array<float, 12> values{vertex.p.x, vertex.p.y, vertex.p.z, vertex.n.x, vertex.n.y, vertex.n.z,
-                                     vertex.c.r, vertex.c.g, vertex.c.b, vertex.c.a, vertex.u,   vertex.v};
-        auto key = std::bit_cast<VertexKey>(values);
-        auto [entry, inserted] = lookup.try_emplace(key, unsigned(vertices.size()));
-        if (inserted)
-            vertices.push_back(vertex);
-        indices.push_back(entry->second);
+        result.indices.push_back(slots[slot]);
     }
-    if (vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned)<v.size_bytes())
-        return upload(vertices,indices);
-    return upload(v,{});
+    if (result.vertices.size()*sizeof(Vertex)+result.indices.size()*sizeof(unsigned)>=v.size_bytes())
+        return {};
+    return result;
+}
+
+GpuMesh Renderer::Impl::upload(std::span<const Vertex> v) {
+    const auto packed=packGlTriangles(v);
+    return packed.indices.empty()?upload(v,{}):upload(packed.vertices,packed.indices);
 }
 
 GpuMesh Renderer::Impl::upload(std::span<const Vertex> v, std::span<const unsigned> indices) {

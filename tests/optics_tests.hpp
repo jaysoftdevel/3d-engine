@@ -86,6 +86,12 @@ template<class Check> void opticsGraphicsTests(Check check,rf::gfx::Renderer &re
     auto apertureFrame=[&](float fNumber){camera.optics->fNumber=fNumber;renderer.resetHistory();renderer.begin(camera,env);renderer.submit(object);return capture();};
     auto open=apertureFrame(1),stopped=apertureFrame(16);
     check(open!=stopped,"GPU thin lens aperture changes defocused edge pixels");
+    const auto separatePasses=renderer.statistics().postPasses;
+    camera.optics->focusDistanceMetres=1.f;
+    const auto fixedOpen=apertureFrame(1.f),fixedStopped=apertureFrame(16.f);
+    check(fixedOpen!=fixedStopped && renderer.statistics().postPasses+1==separatePasses,
+          "Known physical focus keeps the visible aperture response and saves one full-screen pass");
+    camera.optics->focusDistanceMetres.reset();
     settings.depthOfField=Quality::Off;settings.motionBlur=Quality::High;
     // Keep both zero-exposure and blur-disabled frames on the same rendering path.
     settings.textureQuality=TextureQuality::Low;
@@ -94,6 +100,13 @@ template<class Check> void opticsGraphicsTests(Check check,rf::gfx::Renderer &re
         for(int i=0;i<4;i++){object.transform.position.x=(i-2)*.5f;renderer.begin(camera,env);renderer.submit(object);result=capture();}return result;};
     auto shortShutter=shutterFrame(1.f/1000),longShutter=shutterFrame(1.f/30);
     check(shortShutter!=longShutter,"GPU physical shutter duration changes motion blur pixels");
+    const auto shutterPasses=renderer.statistics().postPasses;
+    env.speedEffects.travel=1.f;
+    env.speedEffects.subject={.5f,.5f,.2f,.25f};
+    const auto drivingMotion=shutterFrame(1.f/30);
+    check(drivingMotion!=longShutter && renderer.statistics().postPasses==shutterPasses,
+          "Travel protects the tracked subject without a separate speed pass");
+    env.speedEffects={};
     env.motionBlurScale=.18f;
     const auto reducedMotion=shutterFrame(1.f/30);
     env.motionBlurScale=0.f;

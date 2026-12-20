@@ -2,11 +2,23 @@
 #include "scene_dxr.hlsli"
 #endif
 
+#define JSD_RESPONSE_VECTOR float3
+#define JSD_RESPONSE_PAIR float2
+#define JSD_RESPONSE_MIX lerp
+#define JSD_RESPONSE_TEXT(...) __VA_ARGS__
+#include "material_response.inc"
+#undef JSD_RESPONSE_TEXT
+#undef JSD_RESPONSE_MIX
+#undef JSD_RESPONSE_PAIR
+#undef JSD_RESPONSE_VECTOR
+
 #include "shadow_bounds.inc"
 
 // Use four gathers for the near cascade. Follow the receiver plane at
 // each texel centre, including the two sides of a sloping body panel.
-float contactSun(Texture2D<float> depth, float2 texels, float z, float2 gradient, float4 filter) {
+float contactSun(Texture2D<float> depth, float2 texels, float z, float2 gradient, float4 filter,
+                 out float blockerTexels) {
+    blockerTexels = 0.0;
     float2 start = floor(texels) - 1.0;
     float2 slope = gradient * filter.x;
     float band = 0.003 * filter.z / filter.w;
@@ -20,18 +32,45 @@ float contactSun(Texture2D<float> depth, float2 texels, float z, float2 gradient
         [branch] if (result != 0u) return result == 1u ? 1.0 : 0.0;
     }
     float sum = 0.0, total = 0.0;
+    float depthSum = 0.0, blockers = 0.0;
     [unroll] for (int y = 0; y < 4; y += 2) {
         [unroll] for (int x = 0; x < 4; x += 2) {
             float2 origin = start + float2(x, y);
             float4 depths = depth.GatherRed(clampSampler, (origin + 1.0) * filter.x);
             float4 dx = origin.x - texels.x + float4(0, 1, 1, 0);
             float4 dy = origin.y - texels.y + float4(1, 1, 0, 0);
-            float4 weights = saturate(1.0 - (dx * dx + dy * dy) / (1.85 * 1.85));
+            float4 weights = saturate(1.0 - (dx * dx + dy * dy) / (1.65 * 1.65));
             weights *= weights;
             float4 reference = z + dx * slope.x + dy * slope.y;
             sum += dot(weights, smoothstep(-band, band, depths - reference));
             total += dot(weights, float4(1, 1, 1, 1));
+            // The orthographic map is linear. Reuse these same 16 depths
+            // to measure blocker distance and soften only separated edges.
+            float4 gap = max(0.0, (reference - depths) / filter.z);
+            float4 support = smoothstep(0.18, 0.46, gap) / (1.0 + gap * (0.18 * filter.w));
+            depthSum += dot(gap, support);
+            blockers += dot(support, float4(1, 1, 1, 1));
         }
+    }
+    blockerTexels = depthSum / max(blockers, 0.18);
+    return sum / total;
+}
+
+// Opposed pairs retain the contact centroid on long bridge shadows.
+// Fixed light-space offsets avoid temporal shimmer at standstill.
+float wideSunDisc(Texture2D<float> depth, float2 uv, float z, float2 gradient, float radius) {
+    float2 axis = float2(0.92387953, 0.38268343);
+    float sum = 0.0, total = 0.0;
+    [unroll] for (int tap = 0; tap < 6; ++tap) {
+        float t = (float(tap) + 0.5) / 6.0;
+        float2 offset = axis * (radius * sqrt(t));
+        float dz = dot(offset, gradient);
+        float weight = 1.0 - 0.55 * t;
+        sum += weight * (depth.SampleCmpLevelZero(shadowSampler, uv + offset, z + dz) +
+                         depth.SampleCmpLevelZero(shadowSampler, uv - offset, z - dz));
+        total += 2.0 * weight;
+        axis = float2(-0.73736888 * axis.x - 0.67549029 * axis.y,
+                       0.67549029 * axis.x - 0.73736888 * axis.y);
     }
     return sum / total;
 }
@@ -49,7 +88,10 @@ float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 proje
     weight = smoothstep(2.0 * filter.x, 0.065, edge) *
         smoothstep(0.0, 0.045, min(clipSpace.z, 1.0 - clipSpace.z));
     Texture2D<float> depth = ResourceDescriptorHeap[descriptor];
-    float z = clipSpace.z - max(0.00004, filter.z * (0.65 + grazing * 1.35));
+    // Gather comparisons follow the plane at each texel, so they need
+    // less separation than the coarse bilinear cascade.
+    float bias = penumbraQuality >= 3u ? 0.23 + grazing * 0.77 : 0.65 + grazing * 1.35;
+    float z = clipSpace.z - max(0.000025, filter.z * bias);
     float2 texels = uv / filter.x - 0.5;
     // At low sun angles the road itself can cross a constant comparison depth
     // within the kernel. Follow its geometric plane, including the flipped V
@@ -57,9 +99,9 @@ float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 proje
     float2 plane = mul((float3x3)projection, normal).xy * float2(0.5, -0.5);
     float2 slope = plane * (filter.w / (filter.x * max(0.08, 1.0 - grazing)));
     float2 gradient = clamp(slope, -10.0, 10.0) * (filter.z / filter.x);
-    float lit;
+    float lit, blockerTexels = 0.0;
     [branch] if (penumbraQuality >= 3u) {
-        lit = contactSun(depth, texels, z, gradient, filter);
+        lit = contactSun(depth, texels, z, gradient, filter, blockerTexels);
     } else {
         // Pair the weights of the 3x3 filter into four bilinear comparisons.
         float2 part = frac(texels);
@@ -74,20 +116,15 @@ float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 proje
             depth.SampleCmpLevelZero(shadowSampler, uv1, z + dz1.x + dz1.y) * (weight1.x * weight1.y);
         lit *= 1.0 / 9.0;
     }
-    // Extend only the penumbra of the near cascade. The kernel is locked to the
-    // shadow projection, so slow camera turns cannot rotate the shadow edge.
-    [branch] if (penumbraQuality >= 3 && lit > 0.015 && lit < 0.985 && edge > 4.0 * filter.x) {
-        float cloudSoftness = smoothstep(0.00465, 0.053, sunDirection.w);
-        float radius = lerp(1.57, penumbraQuality >= 4 ? 2.92 : 2.36, cloudSoftness);
-        float2 spread = radius * filter.x * float2(0.93, 0.57);
-        float2 side = float2(-spread.y, spread.x);
-        float dzSpread = dot(spread, gradient), dzSide = dot(side, gradient);
-        float surround = depth.SampleCmpLevelZero(shadowSampler, uv + spread, z + dzSpread) +
-            depth.SampleCmpLevelZero(shadowSampler, uv - spread, z - dzSpread) +
-            depth.SampleCmpLevelZero(shadowSampler, uv + side, z + dzSide) +
-            depth.SampleCmpLevelZero(shadowSampler, uv - side, z - dzSide);
-        float atEdge = smoothstep(0.015, 0.24, min(lit, 1.0 - lit));
-        lit = lerp(lit, surround * 0.25, atEdge * lerp(0.23, 0.52, cloudSoftness));
+    // A tyre touching asphalt has no optical penumbra. A distant deck
+    // casts a broader one determined by its actual separation from the road.
+    float width = blockerTexels * tan(sunDirection.w);
+    [branch] if (penumbraQuality >= 3u && width > 0.38 && lit > 0.002 && lit < 0.998) {
+        float radius = min(penumbraQuality >= 4u ? 4.0 : 3.0, sqrt(1.0 + width * width));
+        float border = smoothstep(radius + 0.5, radius + 1.5, edge / filter.x);
+        float coverage = smoothstep(0.002, 0.20, min(lit, 1.0 - lit));
+        float blend = smoothstep(0.38, 2.08, width) * coverage * border;
+        lit = lerp(lit, wideSunDisc(depth, uv, z, gradient, radius * filter.x), blend);
     }
     return lerp(1.0, lit, filter.y);
 }
@@ -154,7 +191,7 @@ float screenContactVisibility(float3 world, float3 normal, float3 ray, float rea
         // from that bias at each tap would leave bright lines between taps.
         float hit = 1.0 - smoothstep(thickness, 1.75 * thickness, gap);
         float support = 1.0 - smoothstep(0.04, 1.0, crossing / reach);
-        return 1.0 - 0.84 * hit * support * smoothstep(0.002, 0.027, border) * close;
+        return 1.0 - contactOpacityLimit * hit * support * smoothstep(0.002, 0.027, border) * close;
     }
     return 1.0;
 }
@@ -212,21 +249,22 @@ float2 panoramaUv(float3 direction) {
 }
 
 struct ReflectionRay {
-    float3 sky;
+    float3 direction;
     float2 uv;
 };
 
 ReflectionRay reflectionRay(float3 direction) {
     ReflectionRay ray;
-    float horizon = smoothstep(-0.2, 0.44, direction.y);
-    ray.sky = lerp(groundFog.rgb, skyAmbient.rgb, horizon) +
-        horizonRadiance(direction,horizonDirection.xyz,horizonLight.rgb) * 0.82;
+    ray.direction = direction;
     ray.uv = resources.x != noImage && panorama.z > 0.0 ? panoramaUv(direction) : float2(0, 0);
     return ray;
 }
 
 float3 environmentReflection(ReflectionRay ray, float rough) {
-    float3 color = ray.sky;
+    // The D3D path scales panorama and sky together at the receiver.
+    float3 color = reflectedHemisphere(ray.direction, rough, sunDirection.xyz, sunColorIntensity.rgb,
+        sunColorIntensity.a, groundFog.rgb, skyAmbient.rgb) * 1.51 +
+        horizonRadiance(ray.direction, horizonDirection.xyz, horizonLight.rgb) * 0.82;
     if (resources.x != noImage && panorama.z > 0) {
         Texture2D<float4> image = ResourceDescriptorHeap[resources.x];
         float3 reflected = image.SampleLevel(panoramaSampler, ray.uv, rough * panorama.w).rgb;
@@ -289,12 +327,15 @@ float3 aerialFogColor() {
 float3 aerialRayColor(float3 direction) {
     float3 tint = aerialFogColor();
     [branch] if (atmosphere.x > 0.0 && aerial.x > 0.0) {
-        float horizon = 1.0 - smoothstep(0.0, 0.43, abs(direction.y));
-        float daylight = smoothstep(-0.15, 0.19, sunDirection.y);
-        float towardsSun = saturate(dot(direction, sunDirection.xyz));
-        float solarScatter = towardsSun * towardsSun * towardsSun * horizon * daylight;
-        tint *= lerp(float3(0.85, 0.94, 1.02), float3(1.07, 1.01, 0.94), horizon);
-        tint += sunColorIntensity.rgb * solarScatter * min(0.065, sunColorIntensity.a * 0.034);
+        float horizon = 1.0 - smoothstep(0.015, 0.32, abs(direction.y));
+        float twilight = 1.0 - smoothstep(0.09, 0.40, sunDirection.y);
+        float mu = clamp(dot(direction, sunDirection.xyz), -1.0, 1.0);
+        float forwardLight = rcp(1.0 + 11.0 * (1.0 - mu));
+        // The sea-level aerosol veil is warmer than the upper skyline.
+        // Only direct sunlight drives the forward-scattering shoulder.
+        tint *= lerp(float3(0.68, 0.80, 0.97), float3(0.97, 0.97, 1.00), horizon);
+        float solarScatter = 0.055 + forwardLight * (0.37 + 0.24 * horizon + 0.13 * twilight);
+        tint += sunColorIntensity.rgb * solarScatter * min(0.53, sunColorIntensity.a * 0.107);
     }
     return tint;
 }

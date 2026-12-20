@@ -12,7 +12,11 @@ void meshStreamingBudgetTests(Renderer& renderer,Check check) {
     renderer.setSettings(GraphicsSettings::minimal());
     const auto placeholder=[](std::size_t bytes) {
         const auto count=bytes/(3u*sizeof(Vertex))*3u;
-        return std::vector<Vertex>(count,Vertex{{0,0,0},{0,1,0}});
+        // Distinct UVs keep the requested size even when the staging
+        // backend indexes repeated vertices before allocating GPU space.
+        std::vector<Vertex> vertices(count,Vertex{{0,0,0},{0,1,0}});
+        for (std::size_t i=0;i<count;++i) vertices[i].u=float(i);
+        return vertices;
     };
     constexpr std::size_t budget=3u*1024u*1024u;
     const auto first=renderer.stageMesh(placeholder(512u*1024u));
@@ -49,7 +53,7 @@ void meshStreamingBudgetTests(Renderer& renderer,Check check) {
     renderer.destroyMesh(large);
     renderer.destroyMesh(small);
 
-    if (renderer.capabilities().nativeDirect3D12) {
+    if (!renderer.capabilities().nativeDirect3D11) {
         // All requests fit the byte budget. The driver-facing allocation budget should
         // still leave a backlog, prioritise the closest requests and let preload finish it.
         std::array<MeshId,112> queued{};

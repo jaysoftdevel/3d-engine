@@ -1,4 +1,5 @@
 #include "../src/dx12/driving_budget.hpp"
+#include "../src/shadow_work.hpp"
 #include "../src/dx12/async_schedule.hpp"
 #include <frontier/detail/sun_shadow_grid.hpp>
 #include <frontier/detail/camera_depth.hpp>
@@ -15,9 +16,63 @@ namespace shadowTest {
 using uint=unsigned;
 #include "../src/dx12/shaders/shadow_bounds.inc"
 }
+namespace reflectionTest {
+float smoothstep(float start,float end,float value) {
+    const float t=std::clamp((value-start)/(end-start),0.f,1.f);
+    return t*t*(3.f-2.f*t);
+}
+#define JSD_REACH_TEXT(...) __VA_ARGS__
+#include "../src/dx12/shaders/reflection_reach.inc"
+#undef JSD_REACH_TEXT
+}
+void reflectionReachTests() {
+    using reflectionTest::roadTraceReach;
+    using reflectionTest::reflectionRootFraction;
+    using reflectionTest::reflectionFilmWeight;
+    require(std::abs(reflectionRootFraction(.03f,.09f,1.f)-.25f)<.00001f &&
+        reflectionRootFraction(.03f,.09f,0.f)==0.f &&
+        reflectionRootFraction(0.f,0.f,1.f)==0.f &&
+        reflectionRootFraction(.15f,-.05f,1.f)==0.f,
+        "Reflection interpolation crossed a depth discontinuity");
+    require(reflectionFilmWeight(1.f,1.f,1.35f,.2f)==1.f &&
+        reflectionFilmWeight(0.f,1.f,1.35f,.2f)==0.f &&
+        reflectionFilmWeight(1.f,0.f,1.35f,.2f)==0.f &&
+        reflectionFilmWeight(1.f,1.f,1.35f,.6f)==0.f &&
+        reflectionFilmWeight(1.f,1.f,.2f,.2f)==0.f,
+        "Glossy wet receiver weighting leaked onto dry, rough or vertical materials");
+    for (float up:{0.f,.72f,.81f,.96f,1.f}) {
+        for (float rough:{.08f,.18f,.31f,.42f,.60f,.79f}) {
+            float previous=1.f;
+            for (int i=0;i<1200;++i) {
+                const float z=i*.1f;
+                const float reach=roadTraceReach(z,up,rough);
+                require(reach>=0.f && reach<=previous+.000001f && previous-reach<.01f,
+                    "Road reflection reach must fade continuously with distance");
+                if (up<=.72f || z<=14.f)
+                    require(reach==1.f,"Vehicle-scale detail and vertical reflections lost trace range");
+                if (z>=96.f && up>=.96f)
+                    require(reach==0.f,"Horizon road reflections should use the filtered environment");
+                previous=reach;
+            }
+        }
+    }
+    require(roadTraceReach(46.f,1.f,.10f)==1.f && roadTraceReach(46.f,1.f,.52f)==0.f,
+        "Glassy puddles should keep detail farther than broad reflected lobes");
+}
 void shadowReductionTests() {
     using namespace rf::gfx::dx12;
     using namespace shadowTest;
+    for (unsigned i=0;i<=100;++i) {
+        const float weight=i*.01f;
+        for (unsigned j=0;j<=100;++j) {
+            const float mapped=j*.01f;
+            const float darkest=std::lerp(1.f,1.f-contactOpacityLimit,weight);
+            if (!sunContactCanDarken(mapped,weight))
+                require(mapped<=darkest+.000001f,"Skipped a visible sun contact blocker");
+        }
+    }
+    require(!sunContactCanDarken(.5f,.5f) && sunContactCanDarken(.9f,.5f),
+        "Sun contact skip must follow both mapped visibility and receiver weight");
     const ComputeSchedule full{true,true,true},withoutFog{false,true,true};
     require(reduceSunDepth(full,3,2048,1920,1080) && !reduceSunDepth(full,2,2048,1920,1080) &&
         !reduceSunDepth(withoutFog,4,2048,1920,1080) && !reduceSunDepth(full,4,2048,960,540),
@@ -94,6 +149,61 @@ void computeScheduleTests() {
             "A frame fence must cover all compute data before allocator reuse");
     }
 }
+void shadowWorkTests() {
+    using namespace rf;
+    using namespace rf::gfx::detail;
+    const auto validate=[](const std::array<bool,64>& dirty,bool full=false) {
+        const auto regions=redrawRegions(dirty,full);
+        int touched=0;
+        PageRect single;
+        for (int i=0;i<64;++i) {
+            const int x=i%8,y=i/8;
+            int visits=0;
+            for (const auto& region:regions)
+                visits+=x>=region.x0 && x<region.x1 && y>=region.y0 && y<region.y1;
+            if (full || dirty[i]) {
+                require(visits==1,"Shadow split skipped a dirty page");
+                single.add(x,y);
+            }
+            require(visits<=1,"Shadow regions must not overlap");
+            touched+=visits;
+        }
+        require(touched<=single.area() && (!regions[1].area() || touched+8<=single.area()),
+            "Shadow split increased raster work");
+        return touched;
+    };
+    std::array<bool,64> dirty{};
+    require(validate(dirty)==0 && validate(dirty,true)==64,"Empty or invalidated shadow pages");
+    for (int i=0;i<8;++i) dirty[i]=dirty[i*8]=true;
+    require(validate(dirty)==15,"One-page diagonal scroll should preserve 49 of 64 pages");
+    unsigned seed=53299;
+    for (unsigned i=0;i<4096;++i) {
+        for (auto& page:dirty) {
+            seed=seed*1664525u+1013904223u;
+            page=(seed>>26)<(i%64u);
+        }
+        validate(dirty);
+    }
+
+    const V3 eye{6200,4,-3900};
+    const auto view=cameraVisibilityMatrix(eye,{0,0,1},60.f,1.6f,.1f,2300.f);
+    const SunReceiverHull midday(view,{0,1,0},.1f);
+    require(!midday.contributes({eye+V3{0,0,-80},{1,1,1}}),
+        "Caster behind the eye should not reach the forward view at midday");
+    require(midday.contributes({eye+V3{0,125,1},{1,1,1}}),
+        "High offscreen roof casts onto the road");
+    for (V3 sun:{V3{0,1,0},V3{0,.20f,-1},V3{-.9f,.01f,.4f},V3{1,.1f,1},V3{0,-1,0}}) {
+        sun=normalized(sun);
+        const SunReceiverHull hull(view,sun,.1f);
+        for (float z:{.25f,22.f,186.f}) for (float x:{-.92f,.92f}) for (float y:{-.57f,.57f})
+            for (float reach:{.1f,32.f,150.f,520.f}) {
+                const auto caster=eye+V3{x*z,y*z,z}+sun*reach;
+                require(hull.contributes({caster,{.01f,.01f,.01f}}),
+                    "A caster on a visible receiver's ray was incorrectly rejected");
+            }
+    }
+}
+
 void shadowGridTests() {
     using namespace rf;
     using gfx::detail::SunShadowGrid;
@@ -132,9 +242,11 @@ void shadowGridTests() {
 }
 
 int main() {
+    reflectionReachTests();
     shadowReductionTests();
     computeScheduleTests();
     shadowGridTests();
+    shadowWorkTests();
     {
         rf::gfx::detail::CameraDepthCost small{1.7f},broad{1.7f},expensive{1.7f};
         for (unsigned i=0;i<100;++i) {

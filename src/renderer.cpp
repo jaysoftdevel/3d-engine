@@ -80,10 +80,8 @@ void Renderer::begin(const Camera &camera, const Environment &environment) {
         camera.nearPlane >= (camera.farPlane>0?camera.farPlane:i.settings().viewDistance) || length(camera.direction) < .001f)
         throw std::invalid_argument("Invalid camera projection");
     auto &a = environment.atmosphere;
-    const auto& grade=environment.daylightGrade;
-    for (float v : {grade.strength,grade.wetness,grade.lowSun})
-        if (!(v>=0.f && v<=1.f))
-            throw std::invalid_argument("Daylight grade outside [0,1]");
+    if (!environment.daylightGrade.valid())
+        throw std::invalid_argument("Scene grade outside [0,1]");
     for (float f : {a.time, a.turbidity, a.cloudCoverage, a.cloudDensity, a.cloudBase, a.cloudThickness,
                     a.wind.x, a.wind.y, a.wind.z, environment.shadowDistance, environment.imageRotation, environment.deltaSeconds})
         if (!std::isfinite(f))
@@ -97,7 +95,7 @@ void Renderer::begin(const Camera &camera, const Environment &environment) {
     if (environment.reflectionPlaneHeight && !std::isfinite(*environment.reflectionPlaneHeight))
         throw std::invalid_argument("Nonfinite planar reflection height");
     const auto& speed=environment.speedEffects;
-    if (!(speed.radialBlur>=0.f && speed.radialBlur<=1.f &&
+    if (!(speed.travel>=0.f && speed.travel<=1.f && speed.radialBlur>=0.f && speed.radialBlur<=1.f &&
           speed.peripheralStreaks>=0.f && speed.peripheralStreaks<=1.f &&
           speed.stretch>=-1.f && speed.stretch<=1.f && std::isfinite(speed.phase) &&
           speed.vignette>=0.f && speed.vignette<=1.f &&

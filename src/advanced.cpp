@@ -302,6 +302,8 @@ unsigned Renderer::Impl::shutterBlur(unsigned source,float exposureFraction,cons
     integer(motionProgram, "maxSamples", std::array{0, 7, 11, 19, 25}[quality]);
     scalar(motionProgram,"maxPixels",std::array{0.f,18.f,32.f,48.f,65.f}[quality]*postHeight/1080.f);
     scalar(motionProgram, "exposure", exposureFraction);
+    scalar(motionProgram,"travel",environment.speedEffects.travel);
+    gl.Uniform4fv(uniform(motionProgram,"subject"),1,environment.speedEffects.subject.data());
     gl.Uniform2f(uniform(motionProgram,"size"),postWidth,postHeight);
     gl.Uniform2f(uniform(motionProgram,"sceneJitter"),jitter[0],jitter[1]);
     gl.Uniform2f(uniform(motionProgram, "jitterDelta"), jitter[0]-previousJitter[0], jitter[1]-previousJitter[1]);
@@ -436,7 +438,7 @@ void Renderer::Impl::presentTemporal(unsigned source) {
     gl.Uniform2f(uniform(finish, "pixel"), 1.f / outputWidth, 1.f / outputHeight);
     scalar(finish, "sharpening", settings().sharpening);
     const float settling=static_cast<float>(stationaryFrames)/temporalJitterPeriod;
-    scalar(finish, "edgeStrength", historyValid?.42f+.58f*settling*settling:1.f);
+    scalar(finish, "edgeStrength", historyValid?.78f+.22f*settling*settling:1.f);
     integer(finish, "sameSize", 1);
     fullscreen(finish,outputFramebuffer(),outputWidth,outputHeight);
 }

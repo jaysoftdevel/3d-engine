@@ -128,6 +128,8 @@ void Renderer::begin(const Camera& camera,const Environment& environment) {
         !std::isfinite(camera.farPlane) || camera.farPlane<0.f ||
         camera.nearPlane>=(camera.farPlane>0.f?camera.farPlane:i.report.effective.viewDistance))
         throw std::invalid_argument("Invalid camera projection");
+    if (!environment.daylightGrade.valid())
+        throw std::invalid_argument("Scene grade outside [0,1]");
     if (camera.optics) camera.optics->validate();
     i.camera=camera;
     i.camera.direction=normalized(camera.direction);

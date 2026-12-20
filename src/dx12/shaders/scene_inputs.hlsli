@@ -81,7 +81,7 @@ cbuffer Frame : register(b0) {
     float4 reflectionReprojection; // previous jitter UV
     float4 postLens;           // focus depth, circle scale, maximum blur radius, near / far
     float4 postLensRange;      // near depth, tap limit, physical lens flag, reserved
-    float4 postMotion;        // shutter fraction, radius in 1080p pixels, tap limit, reserved
+    float4 postMotion;        // shutter fraction, radius in 1080p pixels, tap limit, travel
     column_major float4x4 sunFarViewProjection;
     float4 sunFarShadow;
     uint4 shadowResources;     // far sun SRV, near penumbra, driving budget tier, maximum SSR steps

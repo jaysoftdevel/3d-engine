@@ -99,6 +99,8 @@ void Renderer::begin(const Camera& camera,const Environment& environment) {
         !(camera.nearPlane>0.f && camera.nearPlane<range) || !std::isfinite(range) ||
         !(camera.fovDegrees>=10.f && camera.fovDegrees<=150.f))
         throw std::invalid_argument("Invalid Direct3D 11 camera");
+    if (!environment.daylightGrade.valid())
+        throw std::invalid_argument("Scene grade outside [0,1]");
     if (camera.optics) camera.optics->validate();
     auto& i=*impl;
     i.camera=camera;

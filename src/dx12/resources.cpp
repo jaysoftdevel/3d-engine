@@ -57,9 +57,14 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     const auto meshDeadline=meshStarted+std::chrono::microseconds(2500);
     constexpr unsigned meshAllocationsPerFrame=96;
     unsigned uploadedMeshes=0;
+    const bool driving=!preloadMeshes && !preloadView;
+    bool immediate=false;
     for (const auto& draw:draws)
-        if (const auto found=a.meshes.find(draw.mesh.value);found!=a.meshes.end() && meshes.contains(draw.mesh.value))
-            found->second.requestedFrame=a.frame;
+        if (const auto found=a.meshes.find(draw.mesh.value);found!=a.meshes.end()) {
+            found->second.drawFrame=a.frame;
+            if (meshes.contains(draw.mesh.value)) found->second.requestedFrame=a.frame;
+            else immediate=true;
+        }
     const float uploadInterval=copyPressure || policy.pressure?1.f/60.f:environment.deltaSeconds;
     const bool minimal=report.effective.textureQuality==TextureQuality::Lowest;
     const auto meshBudget=copyPressure || minimal?detail::StreamingBudget{}.meshUpload:limits.meshUpload;
@@ -76,7 +81,8 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         retireMesh(gpu,geometryPages,it->second);
         meshes.erase(it);
     };
-    unsigned meshEvictions=policy.pressure && !preloadMeshes && !preloadView?48u:~0u;
+    const auto evictions=evictionAllowance(driving,policy.pressure,immediate);
+    unsigned meshEvictions=evictions.meshes;
     const auto makeMeshRoom=[&](std::size_t bytes) {
         // A frame that fits the cache needs no scan of resident geometry.
         // Once space runs out, collect only unrequested victims and retain
@@ -113,6 +119,9 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     sortMeshRequests(a.meshRequests,a.meshRequestPriorities,[&](unsigned id) {
         return a.meshes.at(id).distance;
     });
+    if (driving) a.meshArchive.prime(a.meshRequests,[&](unsigned id)->const auto& {
+        return a.meshes.at(id).backing;
+    });
     stats.pendingStreamedMeshes=static_cast<unsigned>(a.meshRequests.size());
     for (const auto id:a.meshRequests) {
         if (stats.meshUploadBytes>=uploadBudget) break;
@@ -123,6 +132,9 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         auto& source=a.meshes.at(id);
         const auto bytes=source.bytes();
         if (bytes>uploadBudget-stats.meshUploadBytes) continue;
+        // Proxies and predicted meshes can remain queued until decoded.
+        // A submitted draw without a fallback keeps its same-frame path.
+        if (driving && source.drawFrame!=a.frame && !a.meshArchive.ready(source.backing)) continue;
         if (!makeMeshRoom(bytes)) continue;
         meshes.emplace(id,uploadMesh(gpu,geometryPages,source,a.meshArchive));
         a.residentMeshes.insert(id);
@@ -229,7 +241,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         const auto found=a.textures.find(id);
         return found==a.textures.end()?nullptr:&found->second.demand;
     },resident);
-    unsigned mipEvictions=policy.pressure && !preloadView?4u:~0u;
+    unsigned mipEvictions=evictions.mips;
     const auto makeTextureRoom=[&](std::size_t added,std::size_t limit) {
         if (added && textureDetail+added>limit+disposableTextureBytes) return false;
         if (textureDetail+added>limit && !textureVictimsSorted) {
@@ -263,12 +275,15 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             bytes=remainingBytes(bytes,partial->textureBytes);
         return bytes;
     };
-    const auto burstDeadline=!preloadView && !policy.pressure && !copyPressure &&
-        a.textureRequestQueues[0].size()>=detail::textureBurstBacklog?
-        Clock::now()+detail::textureBurstCpuTime:Clock::time_point{};
-    bool burst=false;
-    const auto missedDeadline=[&] { return burst && (Clock::now()>=burstDeadline || gpu.recentQueueWait()); };
+    // Pace normal uploads as well as catch-up work. Each lane can make
+    // progress even when the other hits a slow driver allocation.
+    const auto deadline=preloadView?Clock::time_point::max():Clock::now()+detail::textureBurstCpuTime;
     std::array<unsigned,2> allocations{};
+    bool burst=false;
+    const auto missedDeadline=[&](unsigned lane) {
+        if (preloadView || (!burst && !allocations[lane])) return false;
+        return Clock::now()>=deadline || (burst && gpu.recentQueueWait());
+    };
     const auto streamTexture=[&](unsigned id,unsigned lane,std::size_t& budget) {
         auto& source=a.textures.at(id);
         if (a.copyingTextures.contains(id)) return;
@@ -292,7 +307,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             source.residentTop=top;
             textureDetail+=added;
         };
-        while (budget && source.residentTop>goal && !missedDeadline()) {
+        while (budget && source.residentTop>goal && !missedDeadline(lane)) {
             const bool continuing=pending && pending->id==id;
             int newTop=source.residentTop-1;
             const auto& nextMip=source.levels[static_cast<std::size_t>(newTop)];
@@ -387,7 +402,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         // still run in either lane even while a large texture is being built.
         unsigned resumed=0;
         for (auto& pending:a.pendingTextures) {
-            if (!budget || missedDeadline()) break;
+            if (!budget || missedDeadline(lane)) break;
             if (!pending) continue;
             const auto id=pending->id;
             const auto& source=a.textures.at(id);
@@ -397,7 +412,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             ++resumed;
         }
         for (const auto& entry:a.textureRequestQueues[lane]) {
-            if (!budget || missedDeadline()) break;
+            if (!budget || missedDeadline(lane)) break;
             const auto id=entry.second;
             if (resumed && std::ranges::any_of(a.pendingTextures,[&](const auto& pending) {
                 return pending && pending->id==id; })) continue;
@@ -408,7 +423,8 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     else if (policy.pressure) streamLane(0u,textureBudget);
     else detail::shareTextureBudget(a.textureRequestQueues,detail::uploadBudgetForFrame(textureBudget,uploadInterval),
         stats,streamLane);
-    if (burstDeadline!=Clock::time_point{}) {
+    if (!preloadView && !policy.pressure && !copyPressure &&
+        a.textureRequestQueues[0].size()>=detail::textureBurstBacklog) {
         burst=true;
         streamLane(0u,detail::textureBurstAllowance(a.textureRequestQueues,textureBudget,stats));
     }

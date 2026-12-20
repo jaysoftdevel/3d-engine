@@ -61,6 +61,17 @@ constexpr ResidencyBudget residencyBudget(std::uint64_t dedicated,std::uint64_t 
     return {limits,pressure};
 }
 
+// A single large promotion can otherwise trigger hundreds of tiny cache
+// replacements, each mip replacement allocating a committed D3D resource.
+// Keep explicit loading unrestricted. A newly submitted mesh without a
+// resident proxy keeps its original same-frame admission policy.
+struct EvictionAllowance { unsigned meshes,mips; };
+constexpr EvictionAllowance evictionAllowance(bool driving,bool pressure,bool immediate) {
+    if (!driving) return {~0u,~0u};
+    if (pressure) return {48u,4u};
+    return {immediate?~0u:128u,12u};
+}
+
 // Callers remove victims from the back. A pressure trim consumes a small
 // suffix, so avoid sorting thousands of protected or retained resources.
 template<class Ids,class Prefer>

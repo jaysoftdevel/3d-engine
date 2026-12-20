@@ -2,6 +2,8 @@
 #include "../src/dx12/geometry_pages.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -51,6 +53,69 @@ void archiveTest() {
     check(!ref.file && resident.read(ref,small,indices).vertices.data()==small.data());
 }
 
+void forecastTest() {
+    using Archive=detail::MeshArchive;
+    Archive store(0);
+    std::vector<Archive::Ref> refs;
+    std::vector<unsigned> order;
+    const auto add=[&](unsigned count) {
+        const auto id=static_cast<unsigned>(refs.size());
+        std::vector<Vertex> vertices(count);
+        vertices.front().p.x=static_cast<float>(id);
+        vertices.back().u=-vertices.front().p.x;
+        std::vector<unsigned> indices{0u,1u,count-1u};
+        refs.push_back(store.stage(vertices,indices));
+        order.push_back(id);
+    };
+    const auto lookup=[&](unsigned id)->const auto& { return refs.at(id); };
+    const auto await=[&](unsigned id) {
+        const auto timeout=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+        while (!store.ready(refs[id]) && std::chrono::steady_clock::now()<timeout)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(store.ready(refs[id]));
+    };
+    const auto verify=[&](unsigned id) {
+        const auto mesh=store.read(refs[id],{},{});
+        check(mesh.vertices.front().p.x==static_cast<float>(id) &&
+            mesh.vertices.back().u==-static_cast<float>(id) &&
+            mesh.indices.size()==3u && mesh.indices.back()==mesh.vertices.size()-1u);
+    };
+    // Empty and RAM-only requests do not start a worker.
+    store.prime(order,lookup);
+    check(store.ready({}));
+    for (unsigned i=0;i<Archive::maxRequests+10u;++i) add(i%2u?3u:300u);
+    store.prime(order,lookup);
+    // Append to the same chunk and exercise an urgent synchronous draw
+    // while the worker is reading prior entries.
+    add(600u);
+    verify(order.back());
+    await(Archive::maxRequests-1u);
+    check(!store.ready(refs[Archive::maxRequests]));
+    for (unsigned i=0;i<Archive::maxRequests;++i) verify(i);
+
+    // Flip the forecast mid-decode. Dropped ready and queued items must
+    // not survive the new selection, even with repeated frame updates.
+    std::reverse(order.begin(),order.end());
+    store.prime(order,lookup);
+    order.resize(3);
+    for (unsigned turn=0;turn<20u;++turn) store.prime(order,lookup);
+    await(order.back());
+    check(!store.ready(refs[0]));
+    for (unsigned id:order) verify(id);
+    store.prime({},lookup);
+    verify(0);
+    order.clear();
+    constexpr unsigned vertices=(2u<<20)/sizeof(Vertex);
+    constexpr unsigned admitted=Archive::maxDecodedBytes/(vertices*sizeof(Vertex)+3u*sizeof(unsigned));
+    for (unsigned i=0;i<=admitted;++i) add(vertices);
+    store.prime(order,lookup);
+    await(order[admitted-1u]);
+    check(!store.ready(refs[order.back()]));
+    store.prime({},lookup);
+    check(!store.ready(refs[order.front()]));
+    store.prime(order,lookup); // Safe teardown with in-flight jobs.
+}
+
 void pageTest() {
     using Pool=dx12::GeometryPages<unsigned>;
     Pool pool;
@@ -95,6 +160,7 @@ void pageTest() {
 }
 int main() {
     archiveTest();
+    forecastTest();
     pageTest();
-    std::cout<<"Archive round trips, interleaved loads and 50000 page allocations passed\n";
+    std::cout<<"Archive round trips, bounded forecast, interleaved loads and 50000 page allocations passed\n";
 }

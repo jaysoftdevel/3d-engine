@@ -1,3 +1,7 @@
+#define JSD_REACH_TEXT(...) __VA_ARGS__
+#include "reflection_reach.inc"
+#undef JSD_REACH_TEXT
+
 float3 reflectionNormal(uint packed) {
     float2 oct = float2(packed & 4095u, (packed >> 12) & 4095u) * (2.0 / 4095.0) - 1.0;
     float3 normal = float3(oct, 1.0 - abs(oct.x) - abs(oct.y));
@@ -48,12 +52,10 @@ bool clearReflectionInterval(uint descriptor, int shift, int2 a, int2 b, float f
 // Screen-space intersection with the opaque depth buffer. Rays are fixed to
 // the receiver in world space so they remain stable when animation stops.
 float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, float3 world,
-                             float3 normal, float3 ray, float receiverDepth, float roughness) {
+                             float3 normal, float3 ray, float receiverDepth, float roughness, float reach, float film) {
     // Sample the base of vertical objects meeting smooth, wet pavement.
     // Only the near horizontal receiver gets the reduced self-hit bias.
-    float closeFilm = daylightGrade.x * daylightGrade.y * smoothstep(0.74, 0.97, normal.y) *
-        smoothstep(0.38, 0.95, eyeTime.y - world.y) * (1.0 - smoothstep(8.0, 18.0, receiverDepth)) *
-        (1.0 - smoothstep(0.29, 0.50, roughness));
+    float closeFilm = film * (1.0 - smoothstep(8.0, 18.0, receiverDepth));
     float bias = lerp(0.039, max(0.005, receiverDepth * 0.0011), closeFilm);
     float4 origin = mul(viewProjection, float4(world + normal * bias, 1.0));
     float4 slope = mul(viewProjection, float4(ray, 0.0));
@@ -63,7 +65,7 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
     // Keep fine near intersections on the car, then let probes and ray
     // queries take over where the shortened screen-space trace leaves view.
     const float growth = shadowResources.z >= 2u ? 0.0105 : 0.0076;
-    const float maxTravel = lerp(90.0, 38.0, roughness);
+    const float maxTravel = lerp(90.0, 38.0, roughness) * reach;
     const float firstStep = max(0.065, receiverDepth * 0.003);
     float travel = 0.0;
     float priorGap = -0.01;
@@ -114,12 +116,18 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
             float nearStep = previousTravel;
             float farStep = travel;
             float frontDepth = priorDepth;
+            // The far endpoint is always a sampled blocker. Carry its depth
+            // through bisection instead of fetching the same texel again.
+            float hitMetres = surfaceDepth;
             [unroll] for (uint refine = 0; refine < 4; ++refine) {
                 float middle = (nearStep + farStep) * 0.5;
                 float4 midpoint = origin + slope * middle;
                 float deviceDepth = depth.Load(int3(reflectionTexel(projectReflection(midpoint)), 0));
                 float middleDepth = deviceDepth > 0.0 ? reflectionDepthMetres(deviceDepth) : 0.0;
-                if (middleDepth > 0.0 && midpoint.w > middleDepth) farStep = middle;
+                if (middleDepth > 0.0 && midpoint.w > middleDepth) {
+                    farStep = middle;
+                    hitMetres = middleDepth;
+                }
                 else {
                     nearStep = middle;
                     frontDepth = middleDepth;
@@ -128,11 +136,10 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
             float4 candidate = origin + slope * farStep;
             float2 hitUv = projectReflection(candidate);
             int2 hitTexel = reflectionTexel(hitUv);
-            float hitDepth = depth.Load(int3(hitTexel, 0));
             uint packedNormal = material.Load(int3(hitTexel, 0)).x;
-            if (hitDepth > 0.0 && packedNormal != 0u) {
-                float hitMetres = reflectionDepthMetres(hitDepth);
-                float hitError = abs(candidate.w - hitMetres);
+            if (packedNormal != 0u) {
+                float gapBehind = candidate.w - hitMetres;
+                float hitError = abs(gapBehind);
                 // A depth jump can appear to cross the ray even though the geometry never did.
                 // Let the baked city and sky retain most of the reflection at these silhouettes.
                 float continuity = frontDepth > 0.0 ?
@@ -143,7 +150,12 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
                     smoothstep(0.035, 0.31, dot(hitNormal, -ray)) *
                     lerp(smoothstep(0.18, 0.52, farStep), smoothstep(0.016, 0.095, farStep), closeFilm) *
                     (1.0 - smoothstep(maxTravel * 0.75, maxTravel, farStep)) * lerp(0.20, 1.0, continuity);
-                if (confidence > bestHit.w) bestHit = float4(hitUv, farStep, confidence);
+                if (confidence > bestHit.w) {
+                    float gapAhead = frontDepth - (origin.w + slope.w * nearStep);
+                    float t = reflectionRootFraction(gapBehind, gapAhead, continuity);
+                    float root = lerp(farStep, nearStep, t);
+                    bestHit = float4(projectReflection(origin + slope * root), root, confidence);
+                }
                 if (confidence >= 0.55) return bestHit;
             }
             if (++brackets >= 3) break;
@@ -161,37 +173,54 @@ float3 boundedReflection(float3 color, float luminanceLimit) {
 }
 
 float3 sampleReflectedRadiance(Texture2D<float4> scene, Texture2D<float> depth, float2 uv,
-                               float travel, float roughness) {
+                               float travel, float roughness, float film) {
     int2 hit = reflectionTexel(uv);
     float3 color = boundedReflection(scene.Load(int3(hit, 0)).rgb, 32.0);
     float centerLuminance = reflectionLuminance(color);
     float hitDepth = reflectionDepthMetres(depth.Load(int3(hit, 0)));
     float pixelRadius = clamp(travel * roughness * roughness * (sourceSize.y * 0.077) / max(1.0, hitDepth), 0.0, 8.0);
-    bool glossy = pixelRadius < 1.0;
     float2 pixel = uv * sourceSize.xy - 0.5;
     int2 base = int2(floor(pixel));
     float2 fraction = frac(pixel);
-    float3 sum = glossy ? 0.0 : color;
-    float divisor = glossy ? 0.0 : 1.0;
+    float3 sum = 0.0;
+    float divisor = 0.0;
+    float reach = max(0.13, hitDepth * lerp(0.014, 0.035, roughness));
+    // Keep a bilinear core at every radius. Selecting just the centre
+    // texel at one pixel used to make moving point lights scintillate.
     [unroll] for (uint i = 0; i < 4; ++i) {
         int2 corner = int2(i & 1u, i >> 1u);
         float2 bilinear = lerp(1.0 - fraction, fraction, float2(corner));
-        int2 texel = glossy ? clamp(base + corner, 0, int2(sourceSize.xy) - 1) :
-            reflectionTexel(uv + (float2(corner) * 2.0 - 1.0) * pixelRadius * sourceSize.zw);
+        int2 texel = clamp(base + corner, 0, int2(sourceSize.xy) - 1);
         float neighbor = depth.Load(int3(texel, 0));
         float distanceGap = abs(reflectionDepthMetres(neighbor) - hitDepth);
-        float reach = max(0.13, hitDepth * lerp(0.014, 0.035, roughness));
         float weight = neighbor > 0.0 ? 1.0 - smoothstep(reach * 0.31, reach, distanceGap) : 0.0;
-        weight *= glossy ? bilinear.x * bilinear.y : 1.0;
-        float limit = glossy ? 32.0 : lerp(18.0, 5.0, roughness);
-        float3 radiance = boundedReflection(scene.Load(int3(texel, 0)).rgb,
-            min(32.0, limit + 2.2 * centerLuminance));
+        weight *= bilinear.x * bilinear.y;
+        float3 radiance = boundedReflection(scene.Load(int3(texel, 0)).rgb, 32.0);
         sum += radiance * weight;
         divisor += weight;
     }
-    // Both footprints agree at one pixel so a change in radius cannot flash the hit.
-    float filter = glossy ? 1.0 - smoothstep(0.65, 1.0, pixelRadius) : smoothstep(1.0, 2.0, pixelRadius);
-    return lerp(color, sum / max(0.25, divisor), filter);
+    // Integrate an elliptical footprint around this core. Water stretches
+    // reflections along projected world up, even as the driving camera rolls.
+    // Reject samples across a building or vehicle silhouette.
+    [branch] if (pixelRadius > 0.55) {
+        float2 axis = mul(viewProjection, float4(0,1,0,0)).xy * float2(1,-1) * sourceSize.xy;
+        axis *= rsqrt(max(1.0, dot(axis,axis)));
+        float2 along = axis * pixelRadius * (1.0 + film * 0.72);
+        float2 across = float2(axis.y,-axis.x) * pixelRadius * (1.0 - film * 0.40);
+        float support = 0.66 * smoothstep(0.55, 1.90, pixelRadius);
+        float limit = min(32.0, lerp(18.0,5.0,roughness) + 2.2 * centerLuminance);
+        [unroll] for (uint j=0; j<4; ++j) {
+            float2 offset = (j < 2 ? along : across) * ((j & 1u) == 0u ? -1.0 : 1.0);
+            float2 at = uv + offset * sourceSize.zw;
+            float neighbor = depth.Load(int3(reflectionTexel(at),0));
+            float gap = abs(reflectionDepthMetres(neighbor) - hitDepth);
+            float weight = neighbor > 0.0 ? support * (1.0 - smoothstep(reach*0.31,reach,gap)) : 0.0;
+            float3 radiance = boundedReflection(scene.SampleLevel(clampSampler,at,0.0).rgb,limit);
+            sum += weight * radiance;
+            divisor += weight;
+        }
+    }
+    return sum / max(0.25, divisor);
 }
 
 // Two prefiltered lobes and their window-emission channels are packed into a tile.
@@ -396,9 +425,12 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     if (dot(incoming, normal) > -0.025) return 0.0;
     float border = smoothstep(0.004, 0.047, reflectionBorder(input.uv));
     float4 hit = 0.0;
-    if (border > 0.0)
-        hit = traceScreenReflection(depth, material, world, normal, ray, receiverDepth, roughness);
-    float screenWeight = hit.w * border;
+    float reach = roadTraceReach(receiverDepth, normal.y, roughness);
+    float film = reflectionFilmWeight(daylightGrade.y, normal.y, eyeTime.y-world.y, roughness);
+    float tracedShare = smoothstep(0.0, 0.30, reach);
+    [branch] if (border > 0.0 && reach > 0.0)
+        hit = traceScreenReflection(depth, material, world, normal, ray, receiverDepth, roughness, reach, film);
+    float screenWeight = hit.w * border * tracedShare;
     float4 city = 0.0;
     [branch] if (screenWeight < 0.995) {
 #if defined(JSD_DXR)
@@ -411,6 +443,7 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
                 (1.0 - smoothstep(0.26, 0.39, roughness)) *
                 (1.0 - smoothstep(range * 0.65, range, receiverDepth));
         }
+        rayWeight *= tracedShare;
         [branch] if (rayWeight > 0.0)
             city = traceCityReflection(world, normal, ray, roughness, receiverDepth) * rayWeight;
 #endif
@@ -425,7 +458,7 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     float3 lowerLimit = -scene.Load(int3(receiver, 0)).rgb * 0.62;
     float3 delta = 0.0;
     [branch] if (screenWeight > 0.0) {
-        float3 reflected = sampleReflectedRadiance(scene, depth, hit.xy, hit.z, roughness);
+        float3 reflected = sampleReflectedRadiance(scene, depth, hit.xy, hit.z, roughness, film);
         // Narrow clearcoat and pooled water can resolve the actual sign
         // or skyline. Replace the matching probe energy only once.
         float fidelity = 1.0 - smoothstep(.10,.39,roughness);

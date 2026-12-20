@@ -162,18 +162,19 @@ float3 lightResponse(float3 base,float3 normal,float3 coatNormal,float3 towardEy
     float3 halfway=safeNormalize(towardEye+towardLight,normal);
     float gloss=pow(saturate(dot(normal,halfway)),lerp(104.0,3.0,rough));
     float3 f0=lerp(float3(.04,.04,.04),base,metal);
-    float fresnel=coat*(.04+.96*pow(1.0-saturate(dot(halfway,towardEye)),5.0));
     [branch] if (pavementPool>=0.0) {
-        fresnel=coat*pavementFresnel(dot(halfway,towardEye),pavementPool);
+        float fresnel=coat*pavementFresnel(dot(halfway,towardEye),pavementPool);
         float through=1.0-fresnel;
         float top=fresnel*pavementSpecular(coatNormal,towardEye,towardLight,halfway,coatRough*coatRough,pavementPool);
         return (base*(1.0-metal)*.76+f0*gloss*lerp(2.2,.3,rough)*through)*(through*diffuse)+top;
     }
+    float fresnel=coat*(.04+.96*pow(1.0-saturate(dot(halfway,towardEye)),5.0));
     float lobe=pow(saturate(dot(coatNormal,halfway)),lerp(340.0,7.0,coatRough));
     return diffuse*((base*(1.0-metal)*.76+f0*gloss*lerp(2.2,.3,rough))*(1.0-fresnel)+
         fresnel*lobe*lerp(9.0,1.3,coatRough));
 }
 float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
+    if (features.x==4.0) return float4(0,0,0,saturate(input.color.a));
     if (car.y>0.5) {
         float radius=length(input.uv*2.0-1.0);
         float coverage=1.0-smoothstep(car.y>1.5?.03:.24,.99,radius);
@@ -183,12 +184,13 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     if (!front) geometric=-geometric;
     float3 normal=geometric;
     float2 uv=coordinates(input,normal);
-    float retained=0.0;
+    float retained=0.0,depression=-1.0;
     [branch] if (options.w>1.5) {
         PavingField paving=pavingField(input.world,input.uv.x,input.uv.y,options.w<2.5);
         uv=options.w<2.5?float2(paving.u,paving.v)*options.x:input.uv;
         input.color.rgb*=paving.tone;
         retained=paving.retention;
+        depression=paving.depression;
     }
     float2 du=ddx(uv), dv=ddy(uv);
     float4 base=baseMap.SampleGrad(materialSampler,uv,du,dv)*input.color;
@@ -230,13 +232,13 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     bool detailedFilm=pavedFilm && weather.x>1.5;
     float wetFootprint=max(length(ddx(input.world)),length(ddy(input.world)))*viewport.w;
     [branch] if (detailedFilm)
-        film=detailedPavement(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y,wetFootprint,sun.y);
-    else if (pavedFilm) film=layeredWater(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y);
+        film=detailedPavement(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y,wetFootprint,sun.y,depression);
+    else if (pavedFilm) film=layeredWater(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y,depression);
     float pavementPool=detailedFilm?film.pooling:-1.0;
     float coat=film.coat;
     float coatRough=sqrt(saturate(film.roughness*film.roughness+variance*(.32-.22*film.pooling)));
     float leveling=pavedFilm?max(wet*.46,film.pooling*.91):max(optics.x*.60,wet*.66);
-    if (detailedFilm) leveling=max(wet*.31,film.pooling*.965);
+    if (detailedFilm) leveling=pavementLeveling(wet,film.pooling);
     float3 coatNormal=safeNormalize(lerp(normal,geometric,leveling),normal);
     if (pavedFilm) {
         float impact=film.pooling*horizonLight.w;
@@ -301,8 +303,9 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     float grazing=pow(1.0-saturate(dot(normal,view)),5.0);
     float3 f0=lerp(float3(.04,.04,.04),color,metal)+pane;
     float coatF=coat*(detailedFilm?pavementFresnel(dot(coatNormal,view),pavementPool):.04+.96*grazing);
-    lit+=skyRadiance(reflect(-view,normal))*(f0+(1.0-f0)*grazing)*(1.0-.70*rough)*(1.0-coatF);
-    lit+=skyRadiance(reflect(-view,coatNormal))*coatF*(1.0-.55*coatRough);
+    float environmentResponse=detailedFilm?pavementReflection(finish.z,film.pooling):1.0;
+    lit+=skyRadiance(reflect(-view,normal))*(f0+(1.0-f0)*grazing)*(1.0-.70*rough)*(1.0-coatF)*environmentResponse;
+    lit+=skyRadiance(reflect(-view,coatNormal))*coatF*(1.0-.55*coatRough)*environmentResponse;
     float3 emitted=emission.rgb*(1.0-pane);
     if (any(emitted>0)) {
         float footprint=emission.w>0.5?distantEmissionScale(dot(fromEye,fromEye),
@@ -404,10 +407,14 @@ float4 skyPs(Screen input) : SV_Target {
     return float4(max(color,0.0),1);
 }
 float3 toneMap(float3 value) {
-    return sceneToDisplay(value,(int)tone.y,tone.x,style.y,style.x,speedOptions.z,daylightGrade.xyz);
+    return sceneToDisplay(value,(int)tone.y,tone.x,style.y,style.x,speedOptions.z,daylightGrade.xyz,daylightGrade.w);
 }
 float luma(float3 c) { return dot(c,float3(.299,.587,.114)); }
 float3 radiance(float2 uv) { return hdrImage.SampleLevel(linearClamp,uv,0).rgb; }
+float edgeLuma(float3 radianceValue) {
+    float linearValue=max(0.0, dot(radianceValue,float3(.2126,.7152,.0722))*tone.x);
+    return sqrt(displayContrast(displayTone(linearValue,(int)tone.y),style.y));
+}
 float3 lensGlare(float2 uv,float3 lens) {
     float2 scale=float2(sourceSize.z/sourceSize.w,1.0);
     float2 axis=(lens.xy-.5)*scale;
@@ -458,12 +465,13 @@ float4 resolvePs(Screen input) : SV_Target {
     [branch] if (input.solarLens.z>0.0) lens=lensGlare(uv,input.solarLens);
     float3 result=toneMap(center+lens);
     if (style.z>.5) {
-        float nw=luma(toneMap(radiance(uv+sourceSize.xy*float2(-1,-1))+lens));
-        float ne=luma(toneMap(radiance(uv+sourceSize.xy*float2(1,-1))+lens));
-        float sw=luma(toneMap(radiance(uv+sourceSize.xy*float2(-1,1))+lens));
-        float se=luma(toneMap(radiance(uv+sourceSize.xy*float2(1,1))+lens));
-        float low=min(luma(result),min(min(nw,ne),min(sw,se)));
-        float high=max(luma(result),max(max(nw,ne),max(sw,se)));
+        float nw=edgeLuma(radiance(uv+sourceSize.xy*float2(-1,-1))+lens);
+        float ne=edgeLuma(radiance(uv+sourceSize.xy*float2(1,-1))+lens);
+        float sw=edgeLuma(radiance(uv+sourceSize.xy*float2(-1,1))+lens);
+        float se=edgeLuma(radiance(uv+sourceSize.xy*float2(1,1))+lens);
+        float centerEdge=edgeLuma(center+lens);
+        float low=min(centerEdge,min(min(nw,ne),min(sw,se)));
+        float high=max(centerEdge,max(max(nw,ne),max(sw,se)));
         float threshold=max(.024,high*.105);
         float edgeWeight=smoothstep(.70*threshold,1.35*threshold,high-low);
         if (edgeWeight>0.0) {

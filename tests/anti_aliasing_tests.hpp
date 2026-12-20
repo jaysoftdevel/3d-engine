@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <string>
 #include <frontier/renderer.hpp>
 #include <jsd/assets.hpp>
@@ -91,6 +92,35 @@ void antiAliasingGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     check(changed<=2,"reducing indirect specular preserves Max temporal history on opaque surfaces");
     drawBar(1.1f);
     check(middle(capture())<8,"Max temporal reconstruction releases moving emissive silhouettes immediately");
+
+    // Measure coverage from the display pass alone. After the camera parks,
+    // history converges to unjittered samples even with a nonzero weight.
+    settings.temporalWeight=0.f;
+    settings.sharpening=.16f;
+    renderer.setSettings(settings);
+    renderer.resetHistory();
+    for (int i=0;i<18;++i) {
+        renderer.begin(camera,env);
+        for (const int side:{-1,1}) {
+            Transform stripe{{side*1.35f,1.f,0.f},{.11f,2.2f,.02f},0.f};
+            stripe.roll=side*.78539816f;
+            renderer.submit({thin,stripe,white,unsigned(25+side)});
+        }
+        renderer.end();
+    }
+    const auto stripes=capture();
+    std::array<unsigned,2> edgePixels{},corePixels{};
+    for (int y=0;y<stripes.height;++y) for (int x=0;x<stripes.width;++x) {
+        const auto value=stripes.rgba[(std::size_t(y)*stripes.width+x)*4];
+        const auto half=unsigned(x>=stripes.width/2);
+        edgePixels[half]+=unsigned(value>28 && value<215);
+        corePixels[half]+=unsigned(value>=215);
+    }
+    check(std::min(edgePixels[0],edgePixels[1])>unsigned(stripes.height/2) &&
+          std::min(corePixels[0],corePixels[1])>unsigned(stripes.height),
+        "Max retains bright cores and resolves rising and falling 45 degree steps after jitter settles");
+    settings.temporalWeight=.88f;
+    settings.sharpening=0.f;
     settings.textureQuality=GraphicsSettings::legacy().textureQuality;
     renderer.destroyMesh(thin);
 

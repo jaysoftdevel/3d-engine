@@ -87,12 +87,31 @@ vec3 probeSpecular(vec3 fallback,vec3 p,vec3 r,float roughness,vec2 w){
 )PROBE";
 // Shared by forward shading and the AO composite: occlusion attenuates only
 // indirect illumination, leaving direct lights and emissive surfaces intact.
-inline const char* ambient=R"AMBIENT(
+#define JSD_RESPONSE_VECTOR vec3
+#define JSD_RESPONSE_PAIR vec2
+#define JSD_RESPONSE_MIX mix
+#define JSD_RESPONSE_LITERAL(...) #__VA_ARGS__
+#define JSD_RESPONSE_TEXT(...) JSD_RESPONSE_LITERAL(__VA_ARGS__)
+inline const char* ambient=
+#include "dx12/shaders/material_response.inc"
+#undef JSD_RESPONSE_TEXT
+#undef JSD_RESPONSE_LITERAL
+#undef JSD_RESPONSE_MIX
+#undef JSD_RESPONSE_PAIR
+#undef JSD_RESPONSE_VECTOR
+R"AMBIENT(
 uniform float iblWeight;
+vec2 materialDfg(float nv,float rough){
+ vec2 fitted=integratedGGX(nv,rough);
+ if(iblEnabled!=0)fitted=mix(fitted,textureLod(brdfMap,vec2(nv,rough),0.).rg,iblWeight);
+ return fitted;
+}
 vec3 skyRadiance(vec3 ray,float roughness){
- // The horizon contributes even before the first local cubemap has been captured.
- float sky=smoothstep(-.19,.31,ray.y+roughness*.10);
- return mix(groundColor*.23,skyColor*mix(.40,.67,clamp(ray.y,0.,1.)),sky)*ambientIntensity;
+#ifdef BLEND_LOCAL_PROBES
+ return reflectedHemisphere(ray,roughness,worldSun,worldSunColor,worldSunIntensity,groundColor,skyColor)*ambientIntensity;
+#else
+ return reflectedHemisphere(ray,roughness,sun,sunColor,sunIntensity,groundColor,skyColor)*ambientIntensity;
+#endif
 }
 vec3 backgroundSpecular(vec3 ray,float rough){
  vec3 color=skyRadiance(ray,rough);
@@ -103,28 +122,32 @@ vec3 indirectLighting(vec3 base,vec3 n,vec3 v,float r,float metal,vec3 p,float o
                       float coat,float coatRoughness,float indirectSpecular,bool blend,bool probeSpecularOnly){
  if(giMode==0&&!probeSpecularOnly)return base*(physicalLighting!=0?0.:.055*clamp(ambientIntensity,0.,1.));
 #ifdef BLEND_LOCAL_PROBES
- float skySide=dot(n.xz,worldSun.xz)*clamp(worldSunIntensity,0.,1.);
+ vec3 hemisphere=hemisphereLight(n,worldSun,worldSunColor,worldSunIntensity,groundColor,skyColor)*ambientIntensity;
+ float directional=clamp(worldSunIntensity*worldSun.y,0.,1.);
 #else
- float skySide=dot(n.xz,sun.xz)*clamp(sunIntensity,0.,1.);
+ vec3 hemisphere=hemisphereLight(n,sun,sunColor,sunIntensity,groundColor,skyColor)*ambientIntensity;
+ float directional=clamp(sunIntensity*sun.y,0.,1.);
 #endif
- float skyMix=clamp(.5+.5*n.y+.135*skySide,0.,1.);
- vec3 hemisphere=mix(groundColor,skyColor,skyMix)*ambientIntensity;
  vec2 pw=probeWeights(p,blend);
  float nv=clamp(dot(n,v),.001,1.);vec3 f0=mix(vec3(.04),base,metal);
  float coatF=.04+.96*pow(1.-nv,5.);
  vec3 fresnel=f0+(max(vec3(1.-r),f0)-f0)*pow(1.-nv,5.);
  vec3 diffuse=hemisphere;
  if(iblEnabled!=0)diffuse=mix(hemisphere,texture(irradianceMap,environmentDirection(n)).rgb*ambientIntensity,iblWeight);
+ // Preserve a small share of the lower hemisphere in a local probe so
+ // a dark road capture cannot remove all reflected sunlight from a door.
+ float fill=.28*directional*clamp(.65-.65*n.y,0.,1.);
+ vec3 irradiance=mix(probeDiffuse(diffuse,n,pw),hemisphere,fill);
  vec3 value=giMode==0?base*(physicalLighting!=0?0.:.055*clamp(ambientIntensity,0.,1.)):
-  probeDiffuse(diffuse,n,pw)*base*(1.-metal)*(1.-fresnel)*(1.-coat*coatF);
+  irradiance*base*(1.-metal)*(1.-fresnel)*(1.-coat*coatF);
  if((hybridReflection==0||probeSpecularOnly)&&indirectSpecular>0.){
   vec3 ray=reflect(-v,n);
   // Reflective bodywork uses continuous angular radiance with partial box correction.
   float parallax=probeSpecularOnly?.62:1.;
   vec3 radiance=probeSpecular(backgroundSpecular(ray,r),p,ray,r,pw,parallax);
-  vec2 lut=iblEnabled!=0?mix(vec2(1,0),texture(brdfMap,vec2(nv,r)).rg,iblWeight):vec2(1,0);
+  vec3 response=reflectedEnergy(f0,materialDfg(nv,r));
   float transmission=1.-coat*coatF;
-  value+=radiance*(f0*lut.x+lut.y)*transmission*transmission*indirectSpecular;
+  value+=radiance*response*transmission*transmission*indirectSpecular;
   if(coat>0.){
    vec3 top=backgroundSpecular(ray,coatRoughness);
    float reflectance=coatF;
@@ -169,7 +192,10 @@ SunSample sunSample(vec3 n,int cascade,vec2 atlasSize){
  vec3 y=vec3(m[0].y,m[1].y,m[2].y);
  vec3 z=vec3(m[0].z,m[1].z,m[2].z);
  float nl=clamp(dot(n,normalize(sun)),0.,1.);
- vec3 uv=(m*vec4(P+n*(.015+.012*(1.-nl)),1)).xyz*.5+.5;
+ // The high tiers compare against a sloping receiver at each tap.
+ // Keep the offset tight at a tyre contact and larger at silhouettes.
+ float normalBias=shadowQuality>=3?.0075+.0195*(1.-nl):.015+.012*(1.-nl);
+ vec3 uv=(m*vec4(P+n*normalBias,1)).xyz*.5+.5;
  vec2 tile=shadowTileOrigin(cascade);
  float depthScale=.5*length(z);
  vec2 grid=.5*vec2(length(x),length(y))*atlasSize*shadowTileExtent;
@@ -203,9 +229,14 @@ float blockerDepth(SunSample s,float footprint){
   vec2 uv=shadowTap(s,offset);
   float depth=texture(shadowMap,uv).r;
   float separation=(s.reference+dot(s.depthGradient,uv-s.coordinate)-depth)/s.depthScale;
-  if(separation>max(.025,s.texel*.21)){metres+=separation;hits+=1.;}
+  // A far roof behind a nearby blocker must not widen the whole
+  // tyre contact. Limit the influence of distant, isolated samples.
+  float support=smoothstep(max(.017,s.texel*.18),max(.043,s.texel*.46),separation);
+  float weight=support/(1.+.18*max(separation,0.));
+  metres+=max(separation,0.)*weight;
+  hits+=weight;
  }
- return metres/max(hits,1.);
+ return metres/max(hits,.18);
 }
 // A hardware comparison shares one reference across four different
 // depths. On curved panels that can leave stripes. For tight penumbrae
@@ -236,15 +267,17 @@ float filterSun(SunSample s,float radius,int count){
   blend=smoothstep(1.75,2.,radius/s.texel);
   if(blend==0.)return contact;
  }
- float value=0.;
+ float value=0.,total=0.;
  float spread=radius*kernelScale(count);
  for(int i=0;i<16;i++){
   if(i>=count)break;
   vec2 offset=sunKernel[i]*spread;
   vec2 uv=shadowTap(s,offset);
-  value+=texture(shadowPcf,vec3(uv,s.reference+dot(s.depthGradient,uv-s.coordinate)));
+  float weight=count==16?1.-.55*dot(sunKernel[i],sunKernel[i]):1.;
+  value+=weight*texture(shadowPcf,vec3(uv,s.reference+dot(s.depthGradient,uv-s.coordinate)));
+  total+=weight;
  }
- return mix(contact,value/float(count),blend);
+ return mix(contact,value/total,blend);
 }
 float shadow(vec3 n,out float nearWeight){
  nearWeight=0.;
@@ -274,7 +307,10 @@ float shadow(vec3 n,out float nearWeight){
  if(shadowQuality>=3){
   float metres=blockerDepth(nearSample,footprint);
   if(overlap)metres=mix(metres,blockerDepth(farSample,footprint),blend);
-  radius=min(1.32,radius+metres*tan(sunAngularRadius));
+  // Combine texel and finite-source widths in variance space. The
+  // contact kernel stays sharp as the blocker touches the receiver.
+  float penumbra=metres*tan(sunAngularRadius);
+  radius=min(1.32,sqrt(radius*radius+penumbra*penumbra));
  }
  int taps=shadowQuality<=1?4:shadowQuality==2?8:16;
  float value=filterSun(nearSample,radius,taps);
@@ -419,7 +455,7 @@ vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
   visibility=mix(contact,mapped,coverage);
  }
  localVisibility=visibility;
- return layeredBrdf(base,n,v,delta/dist,r,metal,0.)*b.rgb*b.w*attenuation*visibility;
+ return layeredBrdf(base,n,v,delta/dist,r,metal,0.,0.)*b.rgb*b.w*attenuation*visibility;
 }
 // Importance of one light for this receiver: its unshadowed luminance, used by both stochastic selection and ReSTIR.
 float lightWeight(int record,vec3 n,vec3 v,float r,float metal){
@@ -539,9 +575,10 @@ void layerFrame(vec3 n){
  vec3 dp1=dFdx(P),dp2=dFdy(P);vec2 uv1=dFdx(texcoord),uv2=dFdy(texcoord);vec3 flow=dp2*uv1.x-dp1*uv2.x;
  layerTangent=safeNormal(flow-n*dot(n,flow),fallback);
 }
-vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal,float wrap){
+vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal,float wrap,float solarWidth){
  vec3 specularL=emitterRadius>0.?emitterSpecular:l,h=safeNormal(v+specularL,n);float cosine=dot(n,l),nl=max(cosine,0.),specularNl=max(dot(n,specularL),0.),nv=clamp(dot(n,v),.001,1.),nh=clamp(dot(n,h),0.,1.),vh=clamp(dot(v,h),0.,1.);
- float a=min(1.,max(r*r,.0036)+emitterRadius/max(2.*emitterDistance,.001)),a2=a*a,denom=nh*nh*(a2-1.)+1.;
+ float sourceWidth=emitterRadius/max(2.*emitterDistance,.001)+solarWidth;
+ float a=min(1.,max(r*r,.0036)+sourceWidth),a2=a*a,denom=nh*nh*(a2-1.)+1.;
  float D=a2/max(3.14159265*denom*denom,1.e-10);
  if(abs(anisotropy)>.001){vec3 t=layerTangent,b=cross(n,t);
   float aspect=sqrt(1.-.9*abs(anisotropy)),ax=a/aspect,ay=a*aspect;
@@ -549,30 +586,36 @@ vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal,float wrap){
   float tx=dot(h,t)/ax,by=dot(h,b)/ay;
   float d=tx*tx+by*by+nh*nh;D=1./max(3.14159265*ax*ay*d*d,1.e-10);}
  D/=1.+.008*D;
- float k=pow(r+1.,2.)/8.,G=nv/(nv*(1.-k)+k)*specularNl/max(specularNl*(1.-k)+k,.001);
- vec3 f0=mix(vec3(.04),base,metal),F=f0+(1.-f0)*pow(1.-vh,5.);
+ vec3 f0=mix(vec3(.04),base,metal),F=f0+(1.-f0)*pow5Unit(1.-vh);
  vec3 diffuse=(1.-F)*(1.-metal)*base/3.14159265*wrappedDiffuse(cosine,wrap);
- vec3 substrate=D*G*F/max(4.*nv,.001);
- float transmission=1.,coated=0.;
+ diffuse*=roughDiffuse(nv,min(nl,1.),vh,r);
+ vec3 substrate=D*F*smithProjected(nv,specularNl,a2);
+ float diffuseTransmission=1.,specularTransmission=1.,coated=0.;
  if(coatAmount>0.){
   // Bevy's clear coat evaluates its own GGX lobe and Kelemen visibility.
   vec3 coatLight=emitterRadius>0.?coatEmitterSpecular:l;
   vec3 coatHalf=safeNormal(v+coatLight,coatNormal);
   float lightHalf=clamp(dot(coatLight,coatHalf),0.,1.);
-  float normalHalf=max(0.,dot(coatNormal,coatHalf));
-  float coatAlpha=min(1.,coatRoughness*coatRoughness+emitterRadius/max(2.*emitterDistance,.001));
-  float aSquared=coatAlpha*coatAlpha,shape=normalHalf*normalHalf*(aSquared-1.)+1.;
-  float distribution=aSquared/max(3.14159265*shape*shape,1.e-10);
-  float fresnel=coatAmount*(.04+.96*pow(1.-lightHalf,5.));
-  float visibility=.25/max(lightHalf*lightHalf,.0144);
-  coated=distribution*visibility*fresnel*max(0.,dot(coatNormal,coatLight));
+  float coatAlpha=min(1.,coatRoughness*coatRoughness+sourceWidth);
+  float fresnel;
   if(pavementPool>=0.){
    fresnel=coatAmount*pavementFresnel(lightHalf,pavementPool);
    coated=fresnel*pavementSpecular(coatNormal,v,coatLight,coatHalf,coatAlpha,pavementPool);
+   diffuseTransmission=1.-fresnel;
+   specularTransmission=diffuseTransmission*diffuseTransmission;
+  }else{
+   float normalHalf=clamp(dot(coatNormal,coatHalf),0.,1.);
+   float aSquared=coatAlpha*coatAlpha,shape=normalHalf*normalHalf*(aSquared-1.)+1.;
+   float distribution=aSquared/max(3.14159265*shape*shape+.0036*aSquared,1.e-10);
+   fresnel=coatAmount*(.04+.96*pow5Unit(1.-lightHalf));
+   float visibility=.25/max(lightHalf*lightHalf,.0144);
+   float coatNl=clamp(dot(coatNormal,coatLight),0.,1.);
+   coated=distribution*visibility*fresnel*coatNl;
+   diffuseTransmission=coatTransmission(coatAmount,clamp(dot(coatNormal,v),0.,1.),coatNl);
+   specularTransmission=(1.-fresnel)*(1.-fresnel);
   }
-  transmission=1.-fresnel;
  }
- vec3 value=(diffuse+substrate*transmission)*transmission+vec3(coated);
+ vec3 value=diffuse*diffuseTransmission+substrate*specularTransmission+vec3(coated);
  value+=sheen*base*pow(1.-vh,5.)*nl*(1.-metal)*.5;
  if(thinTransmission>0.){
   float scatter=smoothstep(-.50,.24,cosine)*(1.-smoothstep(.08,.70,cosine));
@@ -582,7 +625,7 @@ vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal,float wrap){
  }
  return value;
 }
-void materialLayers(inout vec3 base,inout float r,inout float metal,vec3 n,float retention,float variance){
+void materialLayers(inout vec3 base,inout float r,inout float metal,vec3 n,float retention,float variance,float depression){
  float cover=dust*smoothstep(-.15,.85,n.y);base=mix(base,vec3(.25,.18,.105),cover);
  float drainage=mix(.74,1.,smoothstep(.45,.96,abs(geometricNormal.y)));
  float film=clamp(wetness*mix(1.,retention*drainage,wetnessVariation),0.,1.);
@@ -590,16 +633,16 @@ void materialLayers(inout vec3 base,inout float r,inout float metal,vec3 n,float
   float pixelSize=max(length(dFdx(P)),length(dFdy(P)))*shadingFootprint;
   WaterFilm water;
   if(surfaceWaterFilm==2){
-   water=detailedPavement(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness,pixelSize,sun.y);
+   water=detailedPavement(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness,pixelSize,sun.y,depression);
    pavementPool=water.pooling;
-  }else water=layeredWater(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness);
+  }else water=layeredWater(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness,depression);
   base*=1.-water.darkening;
   r=mix(mix(r,.9,cover),max(.085,r*.45),film);
   metal*=1.-cover;
   float leveling=max(film*.46,water.pooling*.91);
   vec3 tilt=rainFilmSlope(P,rainFilmTime,pixelSize,water.pooling*rainIntensity);
   if(pavementPool>=0.){
-   leveling=max(film*.31,water.pooling*.965);
+   leveling=pavementLeveling(film,water.pooling);
    tilt=.53*tilt+pavementSlope(P,rainFilmTime,pixelSize,water.pooling*rainIntensity);
   }
   coatNormal=safeNormal(mix(n,geometricNormal,leveling)-tilt,n);

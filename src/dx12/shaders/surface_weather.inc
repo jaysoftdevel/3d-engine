@@ -17,7 +17,7 @@ JSD_WEATHER_VECTOR pavementNoise(float x, float z) {
         JSD_WEATHER_MIX(pavementKnot(a,b+1.0), pavementKnot(a+1.0,b+1.0), u), v);
 }
 struct PavingField {
-    float u, v, tone, retention;
+    float u, v, tone, retention, depression;
 };
 
 // Only the small mineral grains reuse a source map. The larger patches and
@@ -38,11 +38,47 @@ PavingField pavingField(JSD_WEATHER_VECTOR p, float u, float v, bool asphalt) {
     // Keep fitted concrete joints and paint coordinates on their authored paths.
     field.u = asphalt ? x + 0.24*fine.x : u;
     field.v = asphalt ? z + 0.22*fine.y : v;
-    // Independent metre-scale repair and wear fields reuse the two hashes.
-    // Wear is strongest in older asphalt and muted across a fresh patch.
-    float wear = asphalt ? (1.0 - fresh) * (0.18*bed.y + 0.21*fine.z + 0.12*fine.x) : 0.0;
-    field.tone = 1.0 + 0.23*bed.y + 0.137*fine.z - 0.148*fresh + wear;
-    field.retention = 0.28*bed.x + 0.23*fine.y - 0.11*fresh;
+    // Narrow banks and intermittent repairs break up broad areas of
+    // standing water. Keep their height out of the texture coordinates
+    // so the aggregate has consistent size across a wet/dry boundary.
+    float rut = 0.0, polish = 0.0, shoulder = 0.0, breakUp = 0.0;
+    if (asphalt) {
+        JSD_WEATHER_VECTOR bank = pavementNoise(x*3.23 + z*1.72 + fine.y,
+                                                z*2.7 - x*1.44 + fine.z);
+        breakUp = 0.20*bank.x + 0.17*bank.y - 0.11*abs(bank.z);
+        // See deckLaneCoordinates. U remains linear through the centre
+        // of a divided deck and through clipping in merging sections.
+        float extent = abs(v) - 4096.0;
+        if (extent > 0.5 && extent < 12.0) {
+            float lanes = floor(extent + 0.01);
+            float lane = v > 0.0 ? abs(u) - (extent - lanes) : u;
+            float edge = min(lane, lanes - lane);
+            float activeLane = smoothstep(-0.02, 0.17, edge);
+            float path = lane + 0.048*bed.x + 0.009*fine.z;
+            float across = abs(path - floor(path) - 0.5);
+            float lateral = abs(across - 0.20 - 0.021*bed.z);
+            float used = activeLane * (1.0 - fresh*0.62);
+            float shoulderDust = 1.0 - smoothstep(-0.43, 0.06, edge);
+            shoulder = shoulderDust * (0.69 + 0.25*fine.z + 0.30*bed.y);
+            // A broad burnished band, two uneven rut bottoms and a
+            // raised, less polished crown between the paired tracks.
+            polish = used * (1.0 - smoothstep(0.034, 0.225, lateral)) *
+                (0.76 + 0.28*bed.x + 0.20*bank.x);
+            rut = used * ((1.0 - smoothstep(0.023, 0.145, lateral)) *
+                (0.75 + 0.31*bed.y) - 0.29*(1.0 - smoothstep(0.0,0.18,across)));
+        }
+    }
+    // Macro tone is deliberately quieter than the small chips. Darker
+    // binder, smoother tracks and local drainage describe the same road.
+    // Retain broad weathering even where the fine aggregate map is absent.
+    // Fresh binder masks most of the older surface, including its sun fade.
+    float weathering = (1.0 - fresh) * (0.16*bed.y + 0.20*fine.z + 0.08*fine.x);
+    field.tone = asphalt ? 1.0 + 0.115*bed.y + 0.068*fine.z - 0.135*fresh +
+        weathering - 0.217*polish + 0.075*shoulder : 1.0 + 0.156*bed.y + 0.095*fine.z - 0.098*fresh;
+    field.retention = 0.24*bed.x + 0.175*fine.y - 0.10*fresh +
+        0.147*polish + 0.21*breakUp - 0.07*shoulder;
+    field.depression = clamp(0.50 + 0.49*fine.x + 0.36*bed.y + 0.16*fine.z -
+        0.14*fresh + 0.19*rut + breakUp, 0.0, 1.0);
     return field;
 }
 
@@ -60,17 +96,24 @@ float pavementRetention(float material, float collection) {
     return JSD_WEATHER_MIX(material, field, influence);
 }
 
-WaterFilm layeredWater(JSD_WEATHER_VECTOR position, float damp, float retention, float up, float rain, float authoredCoat, float authoredRoughness) {
-    WaterFilm film;
-    float level = smoothstep(0.58, 0.97, up);
+// Plain UV meshes, including dedicated puddles, do not have a paving field.
+// The common asphalt path avoids computing a second independent noise field.
+float pavementBasin(JSD_WEATHER_VECTOR position, float depression) {
+    if (depression >= 0.0) return depression;
     float a = dot(position, JSD_WEATHER_VECTOR(0.72, 0.0, -0.37));
     float b = dot(position, JSD_WEATHER_VECTOR(0.44, 0.0, 1.26));
-    float basin = 0.5 + 0.23 * sin(a + 0.77 * sin(b)) + 0.17 * sin(b + 0.64 * a)
+    return 0.5 + 0.23 * sin(a + 0.77 * sin(b)) + 0.17 * sin(b + 0.64 * a)
         + 0.10 * sin(2.84 * a - 1.79 * b);
-    float wash = 0.5 + 0.25 * sin(0.29*a + 0.11*b) + 0.25 * sin(0.43*b - 0.24*a);
-    float retained = clamp(0.57 * retention + 0.31 * basin + 0.12 * wash, 0.0, 1.0);
-    float depth = damp * (0.26 + 0.79 * retained) + 0.31 * (basin - 0.5) + 0.15 * (wash - 0.5);
-    film.pooling = level * smoothstep(0.39, 0.73, depth);
+}
+
+WaterFilm layeredWater(JSD_WEATHER_VECTOR position, float damp, float retention, float up, float rain,
+                       float authoredCoat, float authoredRoughness, float depression) {
+    WaterFilm film;
+    float level = smoothstep(0.58, 0.97, up);
+    float basin = pavementBasin(position, depression);
+    float retained = clamp(0.78 * retention + 0.22 * basin, 0.0, 1.0);
+    float depth = damp * (0.26 + 0.79 * retained) + 0.47 * (basin - 0.5);
+    film.pooling = level * smoothstep(0.47, 0.81, depth);
     film.darkening = (0.24 + 0.10 * retained) * damp + 0.19 * film.pooling;
     film.coat = max(authoredCoat * (0.34 + 0.66 * retained), 0.26 * damp + 0.72 * film.pooling);
     float brokenSurface = min(1.0, authoredRoughness + 0.13 * damp * (1.0 - retained));
@@ -92,36 +135,44 @@ JSD_WEATHER_VECTOR rainFilmSlope(JSD_WEATHER_VECTOR position, float time, float 
 // height field remains in world metres across independent street meshes.
 // Remove finer banks before they become narrower than a presentation pixel.
 WaterFilm detailedPavement(JSD_WEATHER_VECTOR p, float damp, float retention, float up, float rain,
-                           float coat, float roughness, float footprint, float solarHeight) {
-    float a = dot(p, JSD_WEATHER_VECTOR(0.69, 0.0, -0.44));
-    float b = dot(p, JSD_WEATHER_VECTOR(0.57, 0.0, 1.17));
-    float wash = 0.5 + 0.24 * sin(0.29*a + 0.17*b) + 0.26 * sin(0.46*b - 0.17*a);
+                           float coat, float roughness, float footprint, float solarHeight, float depression) {
+    float basin = pavementBasin(p, depression);
     float broad = 1.0 - smoothstep(0.28, 1.45, footprint);
     float close = 1.0 - smoothstep(0.052, 0.24, footprint);
-    float basin = 0.23 * sin(a + 0.79 * sin(b)) + 0.17 * sin(b + 0.64*a) +
-        0.10 * sin(2.84*a - 1.79*b);
-    float edge = 0.034 * sin(8.7*a + 4.3*b) + 0.022 * sin(13.9*b - 3.2*a);
-    float retained = clamp(0.72 * retention + 0.28 * wash, 0.0, 1.0);
-    float depth = damp * (0.32 + 0.65 * retained) + 0.46 * broad * basin +
-                  0.16 * (wash - 0.5) + close * edge;
-    float filterWidth = 0.085 + 0.155 * (1.0 - broad) + 0.048 * (1.0 - close);
-    // Bright diffuse sky makes a thin coat look like one broad mirror.
-    // Expose the high points between basins. Keep deep water reflective
-    // and integrate the banks into the existing footprint at distance.
+    float retained = clamp(0.84 * retention + 0.16 * basin, 0.0, 1.0);
+    // At low water levels only the lowest pockets hold a mirror. A thin
+    // specular skin forms first on saturated gravel, without filling all
+    // of the voids or wiping out individual dry islands.
+    float depth = damp * (0.30 + 0.66 * retained) + 0.62 * broad * (basin - 0.5);
+    float filterWidth = 0.046 + 0.123 * (1.0 - broad) + 0.052 * (1.0 - close);
+    float saturated = smoothstep(0.17,0.73,damp) * smoothstep(0.28,0.64,depth);
+    // Pool depth depends on the ground, not the clock. Vary only the
+    // response of the thin, rough film in bright diffuse sky.
     float day = smoothstep(0.00, 0.32, solarHeight);
-    float bank = 0.623 + day * (0.069 + 0.052 * (0.74 - retention));
     WaterFilm film;
     film.pooling = smoothstep(0.68, 0.975, up) * smoothstep(0.14, 0.55, damp) *
-        smoothstep(bank - filterWidth, bank + filterWidth, depth);
+        smoothstep(0.642 - filterWidth, 0.642 + filterWidth, depth);
     // Absorb diffuse light in saturated aggregate. Keep the dielectric
     // reflection above it separate so a wet street still mirrors signs.
-    film.darkening = (0.31 + 0.13 * retained) * damp + 0.20 * film.pooling;
-    float thin = max(coat * (0.22 + 0.62 * retained), damp * (0.12 + 0.17 * retained));
-    film.coat = JSD_WEATHER_MIX(thin * (1.0 - 0.31 * day), 0.975, film.pooling);
-    float crust = min(1.0, roughness + (0.24 + 0.34 * day) * (1.0 - retained) * damp);
-    float water = 0.079 + 0.078 * rain + 0.036 * (1.0 - close) + 0.037 * (1.0 - broad);
+    film.darkening = (0.30 + 0.17 * retained) * damp + 0.090 * saturated + 0.10 * film.pooling;
+    float thin = max(coat * (0.17 + 0.47 * retained), damp * (0.10 + 0.17 * retained));
+    thin += 0.28 * saturated;
+    film.coat = JSD_WEATHER_MIX(thin * (1.0 - 0.19 * day), 0.975, film.pooling);
+    float porous = min(1.0, roughness + (0.12 + (0.32 + 0.11 * day) * (1.0 - retained)) * damp);
+    float crust = JSD_WEATHER_MIX(porous,max(0.26,roughness)+0.04*rain,0.80*saturated);
+    float water = 0.072 + 0.062 * rain + 0.074 * (1.0 - retained) * close +
+        0.039 * (1.0 - close) + 0.036 * (1.0 - broad);
     film.roughness = JSD_WEATHER_MIX(crust, water, film.pooling);
     return film;
+}
+
+// Retain the stone slopes at the banks while the deeper film levels out.
+// Limit wide indirect glare on exposed aggregate, preserving direct lamps.
+float pavementLeveling(float wet, float pooling) {
+    return max(wet * 0.27, pooling * (0.78 + 0.19 * pooling));
+}
+float pavementReflection(float wet, float pooling) {
+    return 1.0 - 0.63 * wet * (1.0 - pooling);
 }
 
 // A deterministic impact in each 31 cm cell. The two moving rings vanish
@@ -132,20 +183,22 @@ JSD_WEATHER_VECTOR pavementSlope(JSD_WEATHER_VECTOR p, float time, float footpri
     float u = p.x * 2.58 + p.z * 1.93;
     float v = p.z * 2.58 - p.x * 1.93;
     float x = floor(u), z = floor(v);
-    float seed = x * 0.75487766 + z * 0.56984029;
-    seed = seed - floor(seed);
-    float randX = seed * 31.7, randY = seed * 97.1;
-    float dx = u - x - 0.39 - 0.22 * (randX - floor(randX));
-    float dz = v - z - 0.39 - 0.22 * (randY - floor(randY));
+    // Independent hash channels prevent the phase from advancing as a
+    // visible line of impacts. Both rings end before touching a cell edge.
+    JSD_WEATHER_VECTOR scatter = pavementKnot(x,z);
+    float dx = u - x - 0.5 - 0.23 * scatter.x;
+    float dz = v - z - 0.5 - 0.23 * scatter.y;
     float radius = sqrt(dx*dx + dz*dz + 0.0001);
-    float age = seed + time * 2.06;
+    float age = scatter.z + time * (1.87 + scatter.y*0.68);
     age = age - floor(age);
-    float phase = radius - 0.325 * age;
-    float wave = sin(phase * 52.0) * (1.0 - smoothstep(0.055, 0.175, abs(phase)));
+    float phase = radius - 0.35 * age;
+    float wave = sin(phase * 58.0) * (1.0 - smoothstep(0.024, 0.125, abs(phase)));
+    float wake = phase + 0.085;
+    wave += 0.39 * sin(wake * 79.0) * (1.0 - smoothstep(0.023, 0.088, abs(wake)));
     float envelope = (1.0 - smoothstep(0.27, 0.38, radius)) * smoothstep(0.0, 0.085, age) *
         (1.0 - smoothstep(0.45, 1.0, age));
     return JSD_WEATHER_VECTOR(0.8*dx - 0.6*dz, 0.0, 0.6*dx + 0.8*dz) *
-        (0.057 * wave * envelope * coverage / radius);
+        (0.044 * wave * envelope * coverage / radius);
 }
 
 // An elliptical GGX lobe for broken pavement. The two slope axes scale by

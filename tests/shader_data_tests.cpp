@@ -1,3 +1,4 @@
+#include "material_response_tests.hpp"
 #include "../src/smaa_shader.hpp"
 #include "../src/gl/shader_policy.hpp"
 #include <fstream>
@@ -11,6 +12,7 @@ static_assert(maySpecialize("4.6.0 NVIDIA",true));
 
 int main(int argc,char**argv){
  if(argc!=2)return 2;
+ if(!material_test::run())return 1;
  std::ifstream f(argv[1],std::ios::binary);
  if(!f){std::cerr<<"Cannot read bundled SMAA source\n";return 2;}
  std::string original((std::istreambuf_iterator<char>(f)),{}),normalized;

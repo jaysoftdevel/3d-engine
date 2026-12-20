@@ -19,7 +19,7 @@ uniform vec3 skyColor,groundColor;uniform float environmentRotation,ambientInten
 uniform samplerBuffer rayGeometry;
 uniform int rayGeometryWords,worldRayVisits;
 uniform vec3 worldSun,worldSunColor;
-uniform float worldSunIntensity,wetDay;
+uniform float worldSunIntensity,wetGround;
 #ifdef JSD_IRRADIANCE_ATLAS
 uniform sampler2D bakedIrradiance;
 uniform vec3 irradianceOrigin,irradianceInvSpacing,irradianceCells;
@@ -58,10 +58,16 @@ float viewZ(float d){return -depthTerms.y/(d*2.-1.+depthTerms.x);}
 vec3 position(vec2 uv,float d){float z=viewZ(d);vec2 n=uv*2.-1.;return vec3(-z*(n.x+projectionXY.z)/projectionXY.x,-z*(n.y+projectionXY.w)/projectionXY.y,z);}
 vec2 screenUV(vec3 q){return vec2(q.x*projectionXY.x+q.z*projectionXY.z,q.y*projectionXY.y+q.z*projectionXY.w)/-q.z*.5+.5;}
 vec3 environmentDirection(vec3 d){float c=cos(-environmentRotation),s=sin(-environmentRotation);return vec3(c*d.x+s*d.z,d.y,-s*d.x+c*d.z);}
-)GLSL")+lighting::probes+lighting::ambient+lighting::surfaceFlags+R"GLSL(
+)GLSL")+lighting::probes+lighting::ambient+lighting::surfaceFlags+
+#define JSD_REACH_TEXT(...) #__VA_ARGS__
+#include "dx12/shaders/reflection_reach.inc"
+#undef JSD_REACH_TEXT
+R"GLSL(
 vec3 radianceAt(vec2 uv,float lod){vec3 value=textureLod(source,uv,lod).rgb;if(denoiseDirect!=0)value+=textureLod(directFiltered,uv,lod).rgb-textureLod(directRaw,uv,lod).rgb;return max(value,vec3(0));}
-vec4 traceReflection(vec3 origin,vec3 ray,float closeFilm){
+vec4 traceReflection(vec3 origin,vec3 ray,float closeFilm,float reach){
  vec3 q=origin;float previous=1.,travel=0.;
+ vec4 best=vec4(0);int brackets=0;
+ float limit=92.*reach;
  float stride=max(.052,-origin.z*.0025);
  for(int i=0;i<96;i++){if(i>=reflectionSteps)break;
   // Move the first depth sample closer to a puddle, then restore the
@@ -70,18 +76,18 @@ vec4 traceReflection(vec3 origin,vec3 ray,float closeFilm){
   if(i==0)stepLength-=stride*.69*closeFilm;
   if(i==2)stepLength+=stride*.69*closeFilm;
   q+=ray*stepLength;travel+=stepLength;
-  if(q.z>=-.08||travel>92.)break;vec2 uv=screenUV(q);
+  if(q.z>=-.08||travel>limit)break;vec2 uv=screenUV(q);
   if(any(lessThan(uv,vec2(.002)))||any(greaterThan(uv,vec2(.998))))break;
-  float d=texture(depthMap,uv).r;if(d>=.999999){previous=1.;continue;}
-  float delta=viewZ(d)-q.z,thickness=.037+travel*.009-q.z*.002;
+  float d=textureLod(depthMap,uv,0.).r;if(d>=.999999){previous=1.;continue;}
+  float hitZ=viewZ(d),delta=hitZ-q.z,thickness=.037+travel*.009-q.z*.002;
   if(delta>0.&&delta<thickness+stepLength&&previous<=0.&&(i>1||closeFilm>.001)){
    vec3 lo=q-ray*stepLength,hi=q;
    float frontZ=lo.z+previous;
    for(int k=0;k<5;k++){vec3 mid=(lo+hi)*.5;vec2 m=screenUV(mid);
-    float z=viewZ(texture(depthMap,m).r);
-    if(z>mid.z)hi=mid;else{lo=mid;frontZ=z;}}
-   uv=screenUV(hi);float gap=viewZ(texture(depthMap,uv).r)-hi.z;
-   vec3 hn=normalize(mat3(view)*(texture(normalMap,uv).xyz*2.-1.));
+    float z=viewZ(textureLod(depthMap,m,0.).r);
+    if(z>mid.z){hi=mid;hitZ=z;}else{lo=mid;frontZ=z;}}
+   uv=screenUV(hi);float gap=hitZ-hi.z;
+   vec3 hn=normalize(mat3(view)*(textureLod(normalMap,uv,0.).xyz*2.-1.));
    float edge=smoothstep(.008,.123,min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y)));
    // Crossing a projected edge is not evidence that the ray reached
    // the surface. Keep the environment at unresolved depth jumps.
@@ -92,11 +98,17 @@ vec4 traceReflection(vec3 origin,vec3 ray,float closeFilm){
    float confidence=edge*(1.-smoothstep(.5*thickness,1.45*thickness,abs(gap)))*
                     smoothstep(.035,.31,dot(hn,-ray))*separate*mix(.12,1.,continuity);
    if(confidence>.01){
-    float footprint=travel*float(textureSize(source,0).y)*.16/max(-hi.z,.8);
-    return vec4(uv,footprint,confidence);
+    float t=reflectionRootFraction(gap,lo.z-frontZ,continuity);
+    vec3 contact=mix(hi,lo,t);
+    float distanceAlongRay=dot(contact-origin,ray);
+    float footprint=distanceAlongRay*float(textureSize(source,0).y)*.136/max(-contact.z,.8);
+    confidence*=1.-smoothstep(.75*limit,limit,distanceAlongRay);
+    if(confidence>best.a)best=vec4(screenUV(contact),footprint,confidence);
+    if(best.a>=.55)return best;
    }
+   if(++brackets>=3)break;
   }previous=delta;
- }return vec4(0);
+ }return best;
 }
 vec3 reflectionFallback(vec3 world,vec3 ray,float rough,vec2 weights){
  vec3 radiance=backgroundSpecular(ray,rough);
@@ -147,15 +159,38 @@ vec4 traceWorld(vec3 origin,vec3 ray){
  vec3 radiance=color*irradiance+windows*dusk*vec3(.39,.29,.20);
  return vec4(radiance,.70*(1.-smoothstep(50.,96.,closest)));
 }
-vec3 resolveLobe(vec3 world,vec3 ray,float rough,vec2 weights,vec4 hit,vec4 worldHit,float start,float end,float ao){
+vec3 resolveLobe(vec3 world,vec3 ray,float rough,vec2 weights,vec4 hit,vec4 worldHit,float start,float end,float ao,float film){
  vec3 fallback=reflectionFallback(world,ray,rough,weights);
  // A resolved ray already contains visibility in its direction.
  // Reserve hemisphere occlusion for the untraced part of the lobe.
  fallback=mix(fallback*ao,worldHit.rgb,worldHit.a*(1.-smoothstep(.16,.39,rough)));
  float confidence=hit.a*(1.-smoothstep(start,end,rough));
  if(confidence<=0.)return fallback;
- float lod=clamp(log2(1.+rough*rough*hit.z),0.,7.);
- return mix(fallback,radianceAt(hit.xy,lod),confidence);
+ // A wet road stretches the reflected source along the projected up axis.
+ // Use a narrower mip across the reflection and two extra depth-aware taps
+ // along it. Smoothly approach the native bilinear footprint near contact.
+ float radius=rough*rough*hit.z;
+ float stretch=film*smoothstep(.55,2.,radius);
+ float width=radius*(1.-.39*stretch);
+ float lod=min(.5*log2(1.+width*width),7.);
+ vec3 color=radianceAt(hit.xy,lod);
+ if(stretch>.001){
+  vec2 size=vec2(textureSize(source,0));
+  vec2 axis=view[1].xy*projectionXY.xy*size;
+  vec2 delta=axis/max(1.,length(axis))*min(11.,radius*1.14)/size;
+  float z=viewZ(textureLod(depthMap,hit.xy,0.).r);
+  float tolerance=max(.12,-z*(.018+.032*rough));
+  float sum=1.;
+  for(int i=-1;i<=1;i+=2){
+   vec2 at=hit.xy+float(i)*delta;
+   float d=textureLod(depthMap,at,0.).r;
+   float weight=.55*stretch*(1.-smoothstep(.3*tolerance,tolerance,abs(viewZ(d)-z)));
+   color+=radianceAt(at,lod)*weight;
+   sum+=weight;
+  }
+  color/=sum;
+ }
+ return mix(fallback,color,confidence);
 }
 #ifdef JSD_EXTRA_UNITS
 // Diffuse light gathered by marching cosine-distributed rays through the world radiance volume. A voxel holds
@@ -225,13 +260,19 @@ void main(){
  float depth=texelFetch(depthMap,pixel,0).r;
  if(depth>=.999999){outputColor=lightingPass==0?vec4(texture(source,texcoord).rgb,1):vec4(0);return;}
  vec4 normalSample=texelFetch(normalMap,pixel,0);
- vec3 p=position(texcoord,depth),nw=normalize(normalSample.xyz*2.-1.),n=normalize(mat3(view)*nw),v=normalize(-p);
+ bool probeSpecularOnly=unpackProbeReflections(normalSample.a);
+ // Resolve probe-only paint at scene resolution. Exit before gathering the
+ // four neighbouring AO, normal and depth triplets in the reflection pass.
+ if(lightingPass==2&&probeSpecularOnly){outputColor=vec4(0.,0.,0.,-1.);return;}
+ // Trace from the very same full-resolution pixel that supplied the
+ // normal and depth. Half a texel shifts a grazing ray off its surface.
+ vec2 receiverUv=lightingPass==2?(vec2(pixel)+.5)/vec2(textureSize(depthMap,0)):texcoord;
+ vec3 p=position(receiverUv,depth),nw=normalize(normalSample.xyz*2.-1.),n=normalize(mat3(view)*nw),v=normalize(-p);
  vec3 world=(invView*vec4(p,1)).xyz;vec4 surface=texelFetch(surfaceMap,pixel,0),albedo=texelFetch(albedoMap,pixel,0);
  float rough=surface.x,metal=surface.y;
  float ao=occlusionMode==1&&lightingPass!=1?filteredOcclusion(p.z,nw):
      occlusionMode==2&&lightingPass==0?contactOcclusion(p,n):1.;
  float coat=albedo.a,coatRough=clamp(unpackCoatRoughness(normalSample.a),.06,1.);
- bool probeSpecularOnly=unpackProbeReflections(normalSample.a);
  float indirectSpecular=unpackIndirectSpecular(surface.a);
  if(lightingPass==0){
   vec3 base=radianceAt(texcoord,0.);
@@ -267,9 +308,6 @@ void main(){
   }
   outputColor=vec4(bounce/max(total,1.)*albedo.rgb*(1.-metal)*.32,0);return;
  }
- // These glossy surfaces are fully lit at scene resolution above. A sentinel
- // keeps adjacent traced surfaces from pulling a black sample into their history.
- if(probeSpecularOnly){outputColor=vec4(0.,0.,0.,-1.);return;}
  vec3 result=vec3(0);
  float response=mix(rough,min(rough,coatRough),coat);
  if(reflectionSteps>0&&indirectSpecular>0.){
@@ -277,25 +315,30 @@ void main(){
   float specAO=specularOcclusion(nv,ao,rough),coatAO=coat>.012?specularOcclusion(nv,ao,coatRough):0.;
   vec3 reflected=normalize(reflect(-v,n)),worldRay=normalize(mat3(invView)*reflected);
   vec2 pw=probeWeights(world,true);
-  float closeFilm=wetDay*smoothstep(.74,.97,nw.y)*smoothstep(.38,.95,invView[3].y-world.y)*
-                  (1.-smoothstep(8.,18.,-p.z))*(1.-smoothstep(.29,.50,response));
+  float film=reflectionFilmWeight(wetGround,nw.y,invView[3].y-world.y,response);
+  float closeFilm=film*(1.-smoothstep(8.,18.,-p.z));
   float bias=mix(clamp(-p.z*.0025,.028,.095),max(.005,-p.z*.0011),closeFilm);
   vec3 origin=p+n*bias;
   // One intersection serves both GGX lobes. Roughness changes only the radiance mip.
-  vec4 hit=rough<.80||(coatAO>0.&&coatRough<.76)?traceReflection(origin,reflected,closeFilm):vec4(0);
-  vec4 worldHit=vec4(0);
-  if(rayGeometryWords>0&&hit.a<.68&&coat>.36&&coatRough<.32&&nw.y>.60&&-p.z<68.&&worldRay.y<.64){
-   worldHit=traceWorld(world+nw*.052,worldRay);
-   worldHit.a*=(1.-smoothstep(42.,68.,-p.z))*(1.-smoothstep(.40,.68,hit.a));
+  float reach=roadTraceReach(-p.z,nw.y,response);
+  float tracedShare=smoothstep(0.,.30,reach);
+  vec4 hit=vec4(0);
+  if(reach>0.&&(rough<.80||(coatAO>0.&&coatRough<.76))){
+   hit=traceReflection(origin,reflected,closeFilm,reach);
+   hit.a*=tracedShare;
   }
-  vec3 radiance=resolveLobe(world,worldRay,rough,pw,hit,worldHit,.49,.80,specAO);
-  vec3 f0=mix(vec3(.04),albedo.rgb,metal);vec2 lut=iblEnabled!=0?mix(vec2(1,0),texture(brdfMap,vec2(nv,rough)).rg,iblWeight):vec2(1,0);
-  float coatF=.04+.96*pow(1.-nv,5.);
-  f0=mix(f0,max(vec3(1.-rough),f0),pow(1.-nv,5.)*(1.-iblWeight));
+  vec4 worldHit=vec4(0);
+  if(rayGeometryWords>0&&tracedShare>0.&&hit.a<.68&&coat>.36&&coatRough<.32&&nw.y>.60&&-p.z<68.&&worldRay.y<.64){
+   worldHit=traceWorld(world+nw*.052,worldRay);
+   worldHit.a*=tracedShare*(1.-smoothstep(42.,68.,-p.z))*(1.-smoothstep(.40,.68,hit.a));
+  }
+  vec3 radiance=resolveLobe(world,worldRay,rough,pw,hit,worldHit,.49,.80,specAO,film);
+  vec3 f0=mix(vec3(.04),albedo.rgb,metal);
+  float coatF=.04+.96*pow5Unit(1.-nv);
   float transmission=1.-coat*coatF;
-  result+=radiance*(f0*lut.x+lut.y)*transmission*transmission;
+  result+=radiance*reflectedEnergy(f0,materialDfg(nv,rough))*transmission*transmission;
   if(coat>.012){
-   vec3 coatRadiance=resolveLobe(world,worldRay,coatRough,pw,hit,worldHit,.42,.76,coatAO);
+   vec3 coatRadiance=resolveLobe(world,worldRay,coatRough,pw,hit,worldHit,.42,.76,coatAO,film);
    result+=coatRadiance*coatF*coat;
   }
  }

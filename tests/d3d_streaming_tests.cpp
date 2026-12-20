@@ -81,12 +81,19 @@ void localResidency() {
         copyAllowance(roomy.copyMipUpload,0,0,true).upload==8u*mib &&
         !copyAllowance(smaller.copyMipUpload,1,70u*mib,false).destinations,
         "backpressure or a smaller budget must stop additional copy submissions");
+    constexpr auto driving=evictionAllowance(true,false,false);
+    constexpr auto urgent=evictionAllowance(true,false,true);
+    constexpr auto loading=evictionAllowance(false,false,false);
+    constexpr auto pressure=evictionAllowance(true,true,false);
+    static_assert(driving.meshes==128u && driving.mips==12u);
+    static_assert(urgent.meshes==loading.meshes && urgent.mips==driving.mips && loading.mips==~0u);
+    static_assert(pressure.meshes==48u && pressure.mips==4u);
     const auto preferred=[](unsigned a,unsigned b) { return a%9u==b%9u?a<b:a%9u>b%9u; };
     std::vector<unsigned> candidates;
     for (unsigned i=0;i<1024;++i) candidates.push_back((i*37u)%1024u);
     auto expected=candidates;
     std::ranges::sort(expected,preferred);
-    for (unsigned count:{0u,4u,48u,1024u,~0u}) {
+    for (unsigned count:{0u,4u,48u,driving.meshes,driving.mips,1024u,~0u}) {
         auto ordered=candidates;
         orderForEviction(ordered,count,preferred);
         const auto n=std::min<std::size_t>(ordered.size(),count);

@@ -64,6 +64,13 @@ void Renderer::Impl::vector(unsigned p, const char *name, V3 value) {
 void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     gl.UseProgram(p);
     matrix(p, "vp", m);
+    // A combined world-to-clip multiply rounds z and w independently.
+    // Kilometres from the origin that is enough to invert millimetre gaps.
+    // The main camera and its prepass can instead project view depth once.
+    // Leave shadow frusta and oblique planar captures in their own space.
+    const bool projectDepth=!probeCapture && m.m==vp.m && projection.m[11]==-1.f &&
+                            projection.m[2]==0.f && projection.m[6]==0.f;
+    vector(p,"cameraDepthPlane",projectDepth?V3{-projection.m[10],projection.m[14],1.f}:V3{});
     scalar(p, "overlayNear", camera.nearPlane);
     scalar(p, "overlayBias", 0.f);
     scalar(p, "emissionPresentationScale", std::max(1.f,float(height)/float(std::max(1,outputHeight))));
@@ -93,6 +100,8 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     scalar(p, "windTime", environment.atmosphere.time);
     scalar(p, "rainIntensity", std::clamp(environment.rainIntensity,0.f,1.f));
     scalar(p, "rainFilmTime", environment.atmosphere.time);
+    scalar(p,"travelBlur",!probeCapture && historyValid && settings().motionBlur!=Quality::Off &&
+        environment.motionBlurScale>0.f?environment.speedEffects.travel:0.f);
     vector(p, "windVector", environment.atmosphere.wind);
     scalar(p, "waveStep", environment.deltaSeconds);
     integer(p, "giMode", int(settings().globalIllumination));

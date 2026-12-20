@@ -49,8 +49,10 @@ unsigned Renderer::Impl::drawTransparency(unsigned source) {
     const std::span<const std::size_t> meshes=transparentOrder;
     const auto meshDepth=[&](std::size_t i) { return prepared[meshes[i]].sortDepth; };
     const auto weightedAt=[&](std::size_t i) {
-        const auto& material=prepared[meshes[i]].source->material;
-        return weighted && material.alphaMode==AlphaMode::Blend && !(refracting && refractsGlass(material));
+        const auto& draw=*prepared[meshes[i]].source;
+        const auto& material=draw.material;
+        return weighted && !draw.contactOcclusion && material.alphaMode==AlphaMode::Blend &&
+            !(refracting && refractsGlass(material));
     };
     const auto drawWeighted=[&](std::span<const std::size_t> group) {
         float left=1.f,right=-1.f,bottom=1.f,top=-1.f;
@@ -358,7 +360,7 @@ unsigned Renderer::Impl::lightOpaqueScene() {
     vector(lightingProgram,"worldSun",normalized(environment.sunDirection));
     vector(lightingProgram,"worldSunColor",{environment.sunColor.r,environment.sunColor.g,environment.sunColor.b});
     scalar(lightingProgram,"worldSunIntensity",environment.sunIntensity);
-    scalar(lightingProgram,"wetDay",environment.daylightGrade.wetness*environment.daylightGrade.strength);
+    scalar(lightingProgram,"wetGround",environment.daylightGrade.wetness);
     vector(lightingProgram, "skyColor",
            {environment.skyColor.r, environment.skyColor.g, environment.skyColor.b});
     integer(lightingProgram,"lightingPass",0);

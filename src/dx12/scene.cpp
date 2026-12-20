@@ -4,6 +4,7 @@
 #include <frontier/detail/reflection_extent.hpp>
 #include <frontier/detail/camera_depth.hpp>
 #include "../tire_decals.hpp"
+#include "../shadow_work.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -71,7 +72,8 @@ Instance packInstance(const auto& impl,const Candidate& candidate,std::span<cons
     unsigned flags=(m.doubleSided?1u:0u)|(m.receiveShadow?2u:0u)|(m.surfaceWorld?4u:0u)|
         (m.surfaceUV?8u:0u)|(m.interiorDepthMetres>0.f && !lowest?16u:0u)|(std::min(anisotropy,4u)<<5u)|
         (m.windWeightFromAlpha?1024u:0u)|(m.surfaceWaterFilm?2048u:0u)|
-        (m.surfaceWaterFilm && settings.reflections==Quality::Ultra?4096u:0u)|(m.celShaded?8192u:0u);
+        (m.surfaceWaterFilm && settings.reflections==Quality::Ultra?4096u:0u)|(m.celShaded?8192u:0u)|
+        (m.probeReflectionsOnly?16384u:0u);
     Uint4 damage{};
     if (draw.surfaceDamage.marks.value && draw.surfaceDamage.marks.value<=marks.size())
         damage=marks[draw.surfaceDamage.marks.value-1];
@@ -114,7 +116,7 @@ Instance packInstance(const auto& impl,const Candidate& candidate,std::span<cons
         color4(m.subsurfaceColor,decals && m.receivesTireDecals && m.alphaMode==AlphaMode::Opaque?1.f:0.f),
         {textureIndex(sceneTexture(impl,m.albedoTexture)),textureIndex(normal),
             lowest?noIndex:textureIndex(sceneTexture(impl,m.ormTexture)),textureIndex(sceneTexture(impl,m.emissiveTexture))},
-        {static_cast<unsigned>(m.alphaMode),static_cast<unsigned>(m.projection),
+        {draw.fragmentMode(),static_cast<unsigned>(m.projection),
             lowest?0u:static_cast<unsigned>(m.surface),flags},
         damage,previous};
 }
@@ -161,7 +163,8 @@ void prefetchInstance(const FrameScratch& scratch,std::size_t slot) {
 void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const Draw> draws,const Camera& camera,
     const GraphicsSettings& settings,const CullingFrustum* cameraFrustum,
     const CullingFrustum* shadowFrustum,unsigned renderWidth,unsigned renderHeight,Statistics* stats,const TemporalState* temporalState=nullptr,
-    const CullingFrustum* farShadowFrustum=nullptr,float minFarCaster=0.f) {
+    const CullingFrustum* farShadowFrustum=nullptr,float minFarCaster=0.f,
+    const detail::SunReceiverHull* receivers=nullptr) {
     auto& queue=scratch.queue;
     queue.reset();
     bool decals=false;
@@ -213,10 +216,13 @@ void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const D
             distanceSquared<=drawRange*drawRange && cameraFrustum->intersects(bounds));
         // screenContactVisibility has fully faded by 28 m on every tier.
         decision.nearby=inCamera && material.receiveShadow && distanceSquared<=29.f*29.f;
-        const bool casts=shadowPass && shadowFrustum && shadowFrustum->intersects(bounds);
+        // Do this before LOD, packing and command generation. A hidden caster
+        // may still shadow visible geometry, so camera culling alone is insufficient.
+        const bool eligible=shadowPass && (inCamera || !receivers || receivers->contributes(bounds));
+        const bool casts=eligible && shadowFrustum && shadowFrustum->intersects(bounds);
         // Keep tall, thin casters, but skip tiny trim that cannot cover a texel in the distant map.
         const auto half=bounds.halfExtent;
-        const bool castsFar=shadowPass && farShadowFrustum &&
+        const bool castsFar=eligible && farShadowFrustum &&
             std::max({half.x,half.y,half.z})>=minFarCaster && farShadowFrustum->intersects(bounds);
         decision.culled=!inCamera;
         if (!inCamera && !casts && !castsFar) return;
@@ -233,7 +239,8 @@ void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const D
             }
         }
         decision.halfExtent=half;
-        output={&draw,selected,model,viewDepth,nearDepth,style(material,settings.wireframe),inCamera,casts,castsFar,blended};
+        const float sortDepth=draw.fragmentMode()==4u?std::numeric_limits<float>::max():viewDepth;
+        output={&draw,selected,model,sortDepth,nearDepth,style(material,settings.wireframe),inCamera,casts,castsFar,blended};
     };
     unsigned lanes=1;
     // Keep small passes local. At roughly two thousand draws the cost of
@@ -339,7 +346,7 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
         env.atmosphere.cloudCoverage:0.f,env.stars.enabled?std::clamp(env.stars.intensity,0.f,20.f)*starVisibility:0.f};
     frame.horizonLight=color4(env.horizonGlow,std::clamp(env.rainIntensity,0.f,1.f));
     const auto& grade=env.daylightGrade;
-    frame.daylightGrade={grade.strength,grade.wetness,grade.lowSun,0.f};
+    frame.daylightGrade={grade.strength,grade.wetness,grade.lowSun,grade.finish};
     frame.horizonDirection=vector4(env.horizonGlowDirection,std::clamp(env.exposureKey,.06f,.35f));
     frame.cloudLayer={env.atmosphere.cloudBase,env.atmosphere.cloudThickness,env.atmosphere.wind.x,env.atmosphere.wind.z};
     const V3 moon=normalized(env.moon.direction);
@@ -385,7 +392,7 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
         frame.exposureResources[2]=(settings.autoExposure?1u:0u)|(settings.localExposure>0.f?2u:0u);
         frame.occlusionResources[0]=static_cast<unsigned>(settings.ambientOcclusion);
     }
-    if (!preview && !settings.wireframe && settings.depthOfField!=Quality::Off && settings.maximumBlur>0.f &&
+    if (!preview && !settings.wireframe && settings.depthOfField!=Quality::Off && settings.maximumBlur>.58f &&
         (camera.optics || settings.aperture>0.f)) {
         const float farPlane=camera.farPlane>0.f?camera.farPlane:settings.viewDistance;
         const float nearPlane=camera.nearPlane;
@@ -521,6 +528,7 @@ void Renderer::Impl::drawScene() {
     stats.dxrInstances=state.dxrCity.instances();
     if (gpu.hdr10()) frame.displayModes[0]|=0x100u;
     frame.displayModes[2]=belowNative && settings.upscaler==Upscaler::Spatial?1u:0u;
+    bool stationaryShutter=false;
     if (motionActive) {
         temporal.motion.ensure(gpu,width,height);
         const auto unjittered=frame.viewProjection;
@@ -563,9 +571,15 @@ void Renderer::Impl::drawScene() {
             frame.temporalResources[3]=settings.textureQuality==TextureQuality::Ultra?2u:1u;
         }
         if (blurActive && temporal.valid) {
+            // The native motion buffer subtracts jitter. Camera and model
+            // transforms are the only sources of reusable opaque velocity.
+            // Keep the sharp-subject restore path intact during nitrous.
+            stationaryShutter=frame.speedOptions[0]<=.0001f &&
+                unjittered.m==temporal.previousViewProjection.m;
             const auto quality=static_cast<unsigned>(settings.motionBlur);
             frame.postMotion={shutterFraction,std::array{0.f,18.f,32.f,48.f,65.f}[quality],
-                std::min(budget.blurTaps,std::array{0.f,7.f,11.f,19.f,25.f}[quality]),0.f};
+                std::min(budget.blurTaps,std::array{0.f,7.f,11.f,19.f,25.f}[quality]),
+                environment.speedEffects.travel};
         }
         frame.previousViewProjection=temporal.valid?temporal.previousViewProjection:unjittered;
         temporal.previousViewProjection=unjittered;
@@ -607,11 +621,29 @@ void Renderer::Impl::drawScene() {
         frame.resources[1]=state.sun.srv.index;
         frame.shadowResources[1]=splitSun?quality:0u;
     }
-    const CullingFrustum cameraFrustum(cameraVisibilityMatrix(camera.position,camera.direction,camera.fovDegrees,
-        float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane),camera.position,camera.direction,farPlane);
+    const auto guardedView=cameraVisibilityMatrix(camera.position,camera.direction,camera.fovDegrees,
+        float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane);
+    const CullingFrustum cameraFrustum(guardedView,camera.position,camera.direction,farPlane);
+    // Reflection rays can light off-camera hits with either cascade. Keep
+    // both complete for DXR and use the extrusion for on-screen receivers.
+    std::optional<detail::SunReceiverHull> receivers;
+    if (sunFrustum && !(frame.rayResources[2]&1u) && width>=16u && height>=16u)
+        receivers.emplace(guardedView,normalized(environment.sunDirection),
+            std::max(frame.shadow[3],frame.sunFarShadow[3]));
     prepare(state.scratch,jobs,*this,draws,camera,settings,&cameraFrustum,sunFrustum?&*sunFrustum:nullptr,width,height,&stats,
-        motionActive?&temporal:nullptr,sunFarFrustum?&*sunFarFrustum:nullptr,frame.sunFarShadow[3]*.28f);
+        motionActive?&temporal:nullptr,sunFarFrustum?&*sunFarFrustum:nullptr,frame.sunFarShadow[3]*.28f,
+        receivers?&*receivers:nullptr);
     if (motionActive) {
+        if (stationaryShutter) {
+            const bool moving=std::any_of(state.scratch.movingCandidates.begin(),state.scratch.movingCandidates.end(),
+                [&](unsigned index) {
+                    const auto& c=state.scratch.candidates[index];
+                    const auto previous=temporal.models.find(c.draw->objectId);
+                    // A newly visible model emits invalid (zero) motion.
+                    return previous!=temporal.models.end() && previous->second.m!=c.model.m;
+                });
+            if (!moving) frame.postMotion={};
+        }
         temporal.models.clear();
         for (auto index:state.scratch.movingCandidates) {
             const auto& candidate=state.scratch.candidates[index];

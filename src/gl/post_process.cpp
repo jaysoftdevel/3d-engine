@@ -153,14 +153,39 @@ void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
     const float shutter=camera.optics?camera.optics->shutterSeconds:settings().motionBlurStrength/60.f;
     const float fraction=std::clamp(shutter*environment.motionBlurScale /
         std::max(1.f/360.f,environment.deltaSeconds),0.f,1.35f);
+    bool shutterActive=settings().motionBlur!=Quality::Off && historyValid && fraction>0.f;
+    // A speed streak can recover the sharp pre-shutter subject even when
+    // motion vectors vanish. Keep the full lens chain during those shots.
+    const bool speedActive=effect.radialBlur>.001f || effect.peripheralStreaks>.001f || effect.vignette>.001f;
+    if (shutterActive && !speedActive && !customMaterialShader && !terrainRequested && scatterCommands.empty() &&
+        hairCommands.empty() && jitter==previousJitter && vp.m==previousVP.m) {
+        // Only opaque geometry writes motion. Do not elide the blur while
+        // a tire compresses, plants sway, water ripples or a model moves.
+        shutterActive=std::any_of(cameraOpaqueOrder.begin(),cameraOpaqueOrder.end(),[&](std::size_t i) {
+            const auto& draw=prepared[i];
+            const auto& m=draw.source->material;
+            const auto& instance=draw.instance;
+            return m.windStrength!=0.f || (m.waterMotion!=WaterMotion::Still && m.waveStrength>0.f) ||
+                (instance.normal[3]>0.f && instance.normal[7]!=instance.normal[11]) ||
+                instance.model.m!=instance.previous.m;
+        });
+    }
+    const float limit=settings().maximumBlur*float(postHeight)/float(outputHeight);
+    const bool lens=settings().depthOfField!=Quality::Off && limit>.52f &&
+        (camera.optics || settings().aperture>0.f);
+    // With a known focus and no intervening filter we can gather just
+    // out-of-focus pixels in the final resolve. The original source stays
+    // available for bloom. Keep the dedicated chain for animated GPU focus
+    // and boost effects. Fusion reads sharp neighbours before the lens.
+    const bool inlineLens=lens && !speedActive &&
+        camera.optics && camera.optics->focusDistanceMetres.has_value();
     const auto plan=graph::postPlan({
         .temporal=aa==AntiAliasing::TAA,
         .exposure=true, // Also invalidates adaptation on a change to manual exposure.
         .bloom=bloomHalo.fbo && settings().bloomStrength>0.f && environment.bloomScale>0.f,
-        .motion=settings().motionBlur!=Quality::Off && historyValid && fraction>0.f,
-        .lens=settings().depthOfField!=Quality::Off && settings().maximumBlur>0.f &&
-            (camera.optics || settings().aperture>0.f),
-        .speed=effect.radialBlur>.001f || effect.peripheralStreaks>.001f || effect.vignette>.001f,
+        .motion=shutterActive,
+        .lens=lens && !inlineLens,
+        .speed=speedActive,
         .present=!direct,.postWidth=unsigned(postWidth),.postHeight=unsigned(postHeight)});
     // At most two full-sized scratch targets: each filter reads the
     // previous filter, and the sharp input and temporal histories stay pinned.
@@ -189,7 +214,7 @@ void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
         case I::Lens: current=lensBlur(current,farDistance,buffer(stage)); break;
         case I::Speed: current=applySpeedEffects(current,sharp,buffer(stage)); break;
         case I::Bloom: bloom=drawBloom(sharp); break;
-        case I::Display: mapDisplay(current,bloom,direct); break;
+        case I::Display: mapDisplay(current,bloom,direct,inlineLens); break;
         case I::Present: antialias(display.texture); break;
         default: throw std::logic_error("Invalid OpenGL post pass");
         }
@@ -242,9 +267,20 @@ unsigned Renderer::Impl::lensBlur(unsigned current,float farDistance,const Targe
     fullscreen(dofProgram,output.fbo,postWidth,postHeight);
     return output.texture;
 }
-void Renderer::Impl::mapDisplay(unsigned current,unsigned bloom,bool direct) {
+void Renderer::Impl::mapDisplay(unsigned current,unsigned bloom,bool direct,bool inlineLens) {
     const auto [postWidth,postHeight]=postDimensions();
     gl.UseProgram(tonemapProgram);
+    if (inlineLens) {
+        const auto& optics=*camera.optics;
+        const float subject=std::max(.08f,*optics.focusDistanceMetres);
+        const float f=optics.focalLengthMetres;
+        const float scale=.5f*f*f*float(postHeight)/std::max(1.e-7f,
+            optics.fNumber*(subject-f)*optics.sensorHeightMetres);
+        gl.Uniform2f(uniform(tonemapProgram,"fixedLens"),subject,scale);
+        projectionTerms(tonemapProgram,false);
+        scalar(tonemapProgram,"maxBlur",settings().maximumBlur*float(postHeight)/float(outputHeight));
+        integer(tonemapProgram,"samples",effectSamples(std::array{0,8,16,24,32}[int(settings().depthOfField)],8));
+    } else gl.Uniform2f(uniform(tonemapProgram,"fixedLens"),0.f,0.f);
     const auto& rain=camera.windshield;
     gl.Uniform4f(uniform(tonemapProgram,"windshieldOptions"),rain.coverage,rain.flowPhase,rain.crosswind,rain.airSpeed);
     scalar(tonemapProgram,"windshieldWiper",rain.wiperPhase);
@@ -258,6 +294,7 @@ void Renderer::Impl::mapDisplay(unsigned current,unsigned bloom,bool direct) {
     sampler(tonemapProgram, "bloomMap", bloom, 3);
     sampler(tonemapProgram, "exposureMap", exposure[exposureIndex].texture, 4);
     sampler(tonemapProgram,"luminanceMap",luminance.texture,5);scalar(tonemapProgram,"localExposure",settings().localExposure);
+    scalar(tonemapProgram, "bloomTier", float(settings().bloom));
     scalar(tonemapProgram, "bloomStrength", bloom?settings().bloomStrength*environment.bloomScale:0.f);
     scalar(tonemapProgram, "exposureEV", settings().exposureCompensation+environment.exposureBiasEV +
         (camera.optics && camera.optics->physicalExposure ? float(std::log2(camera.optics->exposureMultiplier())) : 0));
@@ -268,7 +305,7 @@ void Renderer::Impl::mapDisplay(unsigned current,unsigned bloom,bool direct) {
     scalar(tonemapProgram, "saturation", settings().saturation);
     scalar(tonemapProgram, "temperature", settings().temperature);
     const auto& grade=environment.daylightGrade;
-    gl.Uniform3f(uniform(tonemapProgram,"daylightGrade"),grade.strength,grade.wetness,grade.lowSun);
+    gl.Uniform4f(uniform(tonemapProgram,"daylightGrade"),grade.strength,grade.wetness,grade.lowSun,grade.finish);
     scalar(tonemapProgram, "vignette", settings().vignette);
     scalar(tonemapProgram, "fusion", std::array{0.f, .15f, .3f, .5f, .7f}[int(settings().edgeFusion)]);
     gl.Uniform2f(uniform(tonemapProgram,"pixel"),1.f/postWidth,1.f/postHeight);
