@@ -2,6 +2,40 @@
 #include "scene_dxr.hlsli"
 #endif
 
+#include "shadow_bounds.inc"
+
+// Use four gathers for the near cascade. Follow the receiver plane at
+// each texel centre, including the two sides of a sloping body panel.
+float contactSun(Texture2D<float> depth, float2 texels, float z, float2 gradient, float4 filter) {
+    float2 start = floor(texels) - 1.0;
+    float2 slope = gradient * filter.x;
+    float band = 0.003 * filter.z / filter.w;
+    uint2 pixel = uint2(floor(texels));
+    [branch] if (asyncResources.w != noImage && shadowFootprintFits(pixel.x, pixel.y)) {
+        Texture2D<uint> tiles = ResourceDescriptorHeap[asyncResources.w];
+        uint bounds = tiles.Load(int3(pixel >> 4u, 0));
+        uint result = classifyShadowBounds(bounds, z, abs(slope.x) + abs(slope.y), band);
+        // The extra penumbra taps only run at fractional visibility.
+        // An exact 0 or 1 here therefore preserves both filtering stages.
+        [branch] if (result != 0u) return result == 1u ? 1.0 : 0.0;
+    }
+    float sum = 0.0, total = 0.0;
+    [unroll] for (int y = 0; y < 4; y += 2) {
+        [unroll] for (int x = 0; x < 4; x += 2) {
+            float2 origin = start + float2(x, y);
+            float4 depths = depth.GatherRed(clampSampler, (origin + 1.0) * filter.x);
+            float4 dx = origin.x - texels.x + float4(0, 1, 1, 0);
+            float4 dy = origin.y - texels.y + float4(1, 1, 0, 0);
+            float4 weights = saturate(1.0 - (dx * dx + dy * dy) / (1.85 * 1.85));
+            weights *= weights;
+            float4 reference = z + dx * slope.x + dy * slope.y;
+            sum += dot(weights, smoothstep(-band, band, depths - reference));
+            total += dot(weights, float4(1, 1, 1, 1));
+        }
+    }
+    return sum / total;
+}
+
 float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 projection,
                        float4 filter, uint descriptor, uint penumbraQuality, out float weight) {
     weight = 0.0;
@@ -16,26 +50,30 @@ float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 proje
         smoothstep(0.0, 0.045, min(clipSpace.z, 1.0 - clipSpace.z));
     Texture2D<float> depth = ResourceDescriptorHeap[descriptor];
     float z = clipSpace.z - max(0.00004, filter.z * (0.65 + grazing * 1.35));
-    // The old nine overlapping bilinear samples cover four texels on each axis.
-    // Pair their exact weights into four hardware comparison taps.
     float2 texels = uv / filter.x - 0.5;
-    float2 part = frac(texels);
-    float2 weight0 = 2.0 - part, weight1 = 1.0 + part;
-    float2 base = floor(texels) + 0.5;
-    float2 uv0 = (base - 1.0 + rcp(weight0)) * filter.x;
-    float2 uv1 = (base + 1.0 + part / weight1) * filter.x;
     // At low sun angles the road itself can cross a constant comparison depth
     // within the kernel. Follow its geometric plane, including the flipped V
     // coordinate, without taking any extra depth samples.
     float2 plane = mul((float3x3)projection, normal).xy * float2(0.5, -0.5);
     float2 slope = plane * (filter.w / (filter.x * max(0.08, 1.0 - grazing)));
     float2 gradient = clamp(slope, -10.0, 10.0) * (filter.z / filter.x);
-    float2 dz0 = (uv0 - uv) * gradient, dz1 = (uv1 - uv) * gradient;
-    float lit = depth.SampleCmpLevelZero(shadowSampler, uv0, z + dz0.x + dz0.y) * (weight0.x * weight0.y) +
-        depth.SampleCmpLevelZero(shadowSampler, float2(uv1.x, uv0.y), z + dz1.x + dz0.y) * (weight1.x * weight0.y) +
-        depth.SampleCmpLevelZero(shadowSampler, float2(uv0.x, uv1.y), z + dz0.x + dz1.y) * (weight0.x * weight1.y) +
-        depth.SampleCmpLevelZero(shadowSampler, uv1, z + dz1.x + dz1.y) * (weight1.x * weight1.y);
-    lit *= 1.0 / 9.0;
+    float lit;
+    [branch] if (penumbraQuality >= 3u) {
+        lit = contactSun(depth, texels, z, gradient, filter);
+    } else {
+        // Pair the weights of the 3x3 filter into four bilinear comparisons.
+        float2 part = frac(texels);
+        float2 weight0 = 2.0 - part, weight1 = 1.0 + part;
+        float2 base = floor(texels) + 0.5;
+        float2 uv0 = (base - 1.0 + rcp(weight0)) * filter.x;
+        float2 uv1 = (base + 1.0 + part / weight1) * filter.x;
+        float2 dz0 = (uv0 - uv) * gradient, dz1 = (uv1 - uv) * gradient;
+        lit = depth.SampleCmpLevelZero(shadowSampler, uv0, z + dz0.x + dz0.y) * (weight0.x * weight0.y) +
+            depth.SampleCmpLevelZero(shadowSampler, float2(uv1.x, uv0.y), z + dz1.x + dz0.y) * (weight1.x * weight0.y) +
+            depth.SampleCmpLevelZero(shadowSampler, float2(uv0.x, uv1.y), z + dz0.x + dz1.y) * (weight0.x * weight1.y) +
+            depth.SampleCmpLevelZero(shadowSampler, uv1, z + dz1.x + dz1.y) * (weight1.x * weight1.y);
+        lit *= 1.0 / 9.0;
+    }
     // Extend only the penumbra of the near cascade. The kernel is locked to the
     // shadow projection, so slow camera turns cannot rotate the shadow edge.
     [branch] if (penumbraQuality >= 3 && lit > 0.015 && lit < 0.985 && edge > 4.0 * filter.x) {
@@ -88,10 +126,14 @@ float screenContactVisibility(float3 world, float3 normal, float3 ray, float rea
     float4 slope = mul(viewProjection, float4(ray, 0));
     uint steps = sceneFeatures.y >= 4 ? 8u : 6u;
     if (shadowResources.z != 0u) steps = shadowResources.z == 1u ? 6u : 4u;
-    float visibility = 1.0;
+    // Stop at the first depth crossing. A later exit from the object's
+    // silhouette is not another surface facing the same light. Interpolate
+    // travel inside the crossing interval instead of stamping a dark copy
+    // of the silhouette at each sample distance.
+    float lastT = 0.0, lastGap = 0.0;
     [loop] for (uint i = 1; i <= steps; ++i) {
-        float fraction = i / float(steps + 1);
-        float t = reach * fraction * (0.50 + 0.50 * fraction);
+        float fraction = i / float(steps);
+        float t = reach * fraction * (0.65 + 0.35 * fraction);
         float4 clip = origin + slope * t;
         if (clip.w <= 0.002) break;
         float3 ndc = clip.xyz / clip.w;
@@ -99,16 +141,22 @@ float screenContactVisibility(float3 world, float3 normal, float3 ray, float rea
         float border = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
         if (border <= 0.0) break;
         float blockerDepth = depth.Load(int3(int2(uv * sourceSize.xy), 0));
-        if (blockerDepth <= ndc.z || blockerDepth == 0.0) continue;
+        if (blockerDepth <= 0.0) break;
         float4 blocker = mul(inverseViewProjection, float4(ndc.xy, blockerDepth, 1));
         float gap = clip.w - rcp(max(0.00001, blocker.w));
-        float thickness = 0.065 + t * 0.11;
-        float hit = smoothstep(0.012, 0.035, gap) * (1.0 - smoothstep(thickness, thickness * 1.75, gap));
-        visibility = min(visibility, 1.0 - hit * (1.0 - 0.56 * fraction) * smoothstep(0.002, 0.027, border));
-        // Later taps can only cast a weaker shadow than the current hit.
-        if (visibility <= 0.56 * float(i + 1u) / float(steps + 1u)) break;
+        if (gap <= 0.021) { lastT = t; lastGap = gap; continue; }
+        float thickness = 0.080 + 0.08 * t + min(0.060, 0.80 * (t - lastT));
+        // A foreground depth discontinuity hides the rest of the ray.
+        // Leave such occlusion to the light's shadow map.
+        if (gap >= 1.75 * thickness) break;
+        float crossing = lerp(lastT, t, saturate((0.021 - lastGap) / max(0.0001, gap - lastGap)));
+        // The bias is already included in crossing. Ramping opacity
+        // from that bias at each tap would leave bright lines between taps.
+        float hit = 1.0 - smoothstep(thickness, 1.75 * thickness, gap);
+        float support = 1.0 - smoothstep(0.04, 1.0, crossing / reach);
+        return 1.0 - 0.84 * hit * support * smoothstep(0.002, 0.027, border) * close;
     }
-    return lerp(1.0, visibility, close);
+    return 1.0;
 }
 
 float sunContactVisibility(float3 world, float3 normal) {

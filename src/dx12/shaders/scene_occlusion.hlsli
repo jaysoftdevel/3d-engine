@@ -3,9 +3,8 @@ float3 aoPosition(float2 uv, float depth) {
     return p.xyz / max(0.00001, p.w);
 }
 
-float4 ambientOcclusionPs(ScreenVertex input) : SV_Target {
+float4 occlusionSample(float2 uv, float2 position) {
     Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
-    float2 uv = input.uv;
     int2 pixel = reflectionTexel(uv);
     float deviceDepth = depth.Load(int3(pixel, 0));
     if (deviceDepth <= 0.0) return float4(1, 0, 0, 1);
@@ -31,7 +30,12 @@ float4 ambientOcclusionPs(ScreenVertex input) : SV_Target {
     // slice and integrate cosine-weighted visibility between its horizons.
     uint slices = occlusionResources.x >= 3u ? 3u : 2u;
     uint steps = occlusionResources.x >= 4u ? 3u : 2u;
-    float rotation = frac(dot(floor(input.position.xy), float2(.5,.75)));
+    // Each 2x2 quad covers all four angle and distance strata. A 4x4
+    // neighbourhood covers all sixteen pairs without a moving pattern.
+    float2 cell = fmod(floor(position), 4.0);
+    float2 bins = fmod(cell + 2.0 * cell.yx, 4.0);
+    float rotation = (4.0 * bins.x + bins.y + 0.5) / 16.0;
+    float radial = (4.0 * bins.y + 3.5 - bins.x) / 16.0;
     float visibility = 0.0;
     [loop] for (uint i=0; i<slices; ++i) {
         float angle = pi * (float(i)+rotation) / float(slices);
@@ -41,11 +45,14 @@ float4 ambientOcclusionPs(ScreenVertex input) : SV_Target {
         float ca = max(.00001,dot(normal,view)), sa = dot(normal,tangent);
         float tilt = atan2(sa,ca);
         float2 horizon = float2(-1,-1);
+        float phase = frac(radial + float(i) * .618034);
+        float2 stratum = .08 + .84 * float2(phase,1.0-phase);
+        float2 stride = axis * pixels * sourceSize.zw;
         [loop] for (uint j=0; j<steps; ++j) {
-            float t = (float(j)+.8)/float(steps);
-            float2 offset = axis * pixels * sourceSize.zw * (.056+.944*t*t);
+            float2 t = (float(j)+stratum)/float(steps);
+            float2 distanceUv = .026+.974*t*t;
             [unroll] for (int k=0; k<2; ++k) {
-                float2 q = uv + (k==0?offset:-offset);
+                float2 q = uv + stride * (k==0?distanceUv.x:-distanceUv.y);
                 if (reflectionBorder(q)<=0.0) continue;
                 float z = depth.Load(int3(reflectionTexel(q),0));
                 if (z<=0.0) continue;
@@ -53,7 +60,7 @@ float4 ambientOcclusionPs(ScreenVertex input) : SV_Target {
                 float dist = length(dp);
                 float h = dot(dp,view)/max(.001,dist);
                 float baseHorizon = (k==0?-sa:sa)/length(float2(ca,sa));
-                horizon[k] = max(horizon[k],lerp(h,baseHorizon,smoothstep(.45*radius,1.3*radius,dist)));
+                horizon[k] = max(horizon[k],lerp(h,baseHorizon,smoothstep(.23*radius,radius,dist)));
             }
         }
         float2 h = min(acos(clamp(horizon,-1.0,1.0)),1.57079633+float2(tilt,-tilt));
@@ -79,6 +86,20 @@ float4 ambientOcclusionPs(ScreenVertex input) : SV_Target {
     return float4(ao, metres, 0, 1);
 }
 
+float4 ambientOcclusionPs(ScreenVertex input) : SV_Target {
+    return occlusionSample(input.uv, input.position.xy);
+}
+
+[numthreads(8, 8, 1)]
+void ambientOcclusionCs(uint3 id : SV_DispatchThreadID) {
+    RWTexture2D<float4> output = ResourceDescriptorHeap[firstInstance];
+    uint w, h;
+    output.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h) return;
+    float2 position = float2(id.xy) + 0.5;
+    output[id.xy] = occlusionSample(position / float2(w, h), position);
+}
+
 float reconstructOcclusion(float2 screenUv, float metres) {
     Texture2D<float4> samples = ResourceDescriptorHeap[occlusionResources.y];
     uint w, h;
@@ -86,33 +107,30 @@ float reconstructOcclusion(float2 screenUv, float metres) {
     [branch] if (shadowResources.z != 0u && metres >= 75.0) return 1.0;
     float2 pixel = screenUv * float2(w, h) - 0.5;
     float2 offset = frac(pixel);
-    // Bilateral reconstruction reuses the same 2x2 neighborhood. Gather
-    // order is lower left, lower right, upper right, upper left.
-    if (shadowResources.z != 0u) {
-        // Center the gathers on the chosen quad so subtexel rounding in the
-        // sampler cannot pull in a different neighbor at odd render scales.
-        float2 center = (floor(pixel) + 1.0) / float2(w, h);
+    // Keep the single 2x2 gather pair outside the near field. On nearby
+    // surfaces reconstruct a full phase cycle. Smoothly taper its boundary
+    // as it moves so a half-resolution cell never steps across the paint.
+    float nearWeight = occlusionResources.x >= 2u ? 1.0 - smoothstep(9.0, 15.0, metres) : 0.0;
+    float2 size = float2(w, h);
+    float tolerance = max(0.035, metres * 0.012);
+    float sum = 0.0, total = 0.0;
+    uint groups = nearWeight > 0.0 ? 4u : 1u;
+    [loop] for (uint group = 0; group < groups; ++group) {
+        float2 shift = groups == 1u ? float2(0, 0) : float2(group & 1u, group >> 1u) * 2.0 - 1.0;
+        float2 center = (floor(pixel) + 1.0 + shift) / size;
+        // Gather order is lower left, lower right, upper right, upper left.
         float4 visibility = samples.GatherRed(clampSampler, center);
         float4 depths = samples.GatherGreen(clampSampler, center);
-        float4 spatial = float4(1.0 - offset.x, offset.x, offset.x, 1.0 - offset.x) *
-            float4(offset.y, offset.y, 1.0 - offset.y, 1.0 - offset.y);
-        float4 weights = spatial * exp(-abs(metres - depths) / (0.07 + 0.017 * metres));
-        float value = (0.02 + dot(visibility, weights)) / (0.02 + dot(weights, float4(1,1,1,1)));
-        return value;
+        float4 dx = abs(shift.x + float4(0, 1, 1, 0) - offset.x);
+        float4 dy = abs(shift.y + float4(1, 1, 0, 0) - offset.y);
+        float4 spatial = saturate(1.0 - dx) * saturate(1.0 - dy);
+        float4 support = 1.0 - smoothstep(1.5, 2.0, max(dx, dy));
+        float4 weights = lerp(spatial, support / 16.0, nearWeight);
+        weights *= 1.0 - smoothstep(tolerance, 3.0 * tolerance, abs(depths - metres));
+        sum += dot(visibility, weights);
+        total += dot(weights, float4(1, 1, 1, 1));
     }
-    int2 first = int2(floor(pixel));
-    float sum = 0.02, total = 0.02;
-    [unroll] for (int y = 0; y < 2; ++y) {
-        [unroll] for (int x = 0; x < 2; ++x) {
-            int2 cell = clamp(first + int2(x, y), 0, int2(w, h) - 1);
-            float2 tap = samples.Load(int3(cell, 0)).rg;
-            float spatial = (1.0 - abs(float(x) - offset.x)) * (1.0 - abs(float(y) - offset.y));
-            float weight = spatial * exp(-abs(metres - tap.y) / (0.07 + 0.017 * metres));
-            total += weight;
-            sum += tap.x * weight;
-        }
-    }
-    return sum / total;
+    return (0.01 + sum) / (0.01 + total);
 }
 
 float4 compositeOcclusionPs(ScreenVertex input) : SV_Target {

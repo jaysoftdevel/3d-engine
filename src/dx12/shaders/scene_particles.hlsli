@@ -8,42 +8,69 @@ struct ParticleVertex {
     nointerpolation float softness : TEXCOORD4;
     nointerpolation float phase : TEXCOORD5;
 };
+// The same transform is evaluated once per sprite on compute or inline
+// in the vertex shader on small batches and single-queue devices.
+struct ParticleAxes { float4 x, y; };
+ParticleAxes particleAxes(Sprite sprite) {
+    float s, c;
+    sincos(sprite.velocityRotation.w, s, c);
+    float3 axis1 = rightVector.xyz, axis2 = upVector.xyz;
+    float size = sprite.positionSize.w;
+    float guard = 1.0;
+    if (uint(sprite.shape.z) == 4u) {
+        float pixel = max(0.0, mul(viewProjection, float4(sprite.positionSize.xyz, 1)).w) * rightVector.w;
+        size = max(size, 2.45 * pixel);
+        guard += 1.5 * pixel / size;
+    } else if (sprite.shape.x > 0) {
+        float3 motion = sprite.velocityRotation.xyz;
+        float2 velocity = float2(dot(motion, axis1), dot(motion, axis2));
+        float planarSpeed = length(velocity);
+        if (planarSpeed > 0.01) {
+            velocity /= planarSpeed;
+            float3 vertical = axis1 * velocity.x + axis2 * velocity.y;
+            axis1 = axis1 * velocity.y - axis2 * velocity.x;
+            axis2 = vertical * (1.0 + min(32.0, planarSpeed * sprite.shape.x));
+        }
+    }
+    ParticleAxes basis;
+    basis.x = float4((axis1 * c + axis2 * s) * (size * guard), guard);
+    basis.y = float4((axis2 * c - axis1 * s) * (size * guard), 0.0);
+    return basis;
+}
+
+// Two adjacent RGBA32F texels per sprite, 256 sprites per row.
+// Preserve CPU sorting and the sprite index used by both blend groups.
+[numthreads(64, 1, 1)]
+void particleSetupCs(uint3 id : SV_DispatchThreadID) {
+    uint index = id.y * 256u + id.x;
+    if (index >= asyncResources.y) return;
+    RWTexture2D<float4> output = ResourceDescriptorHeap[asyncResources.z];
+    ParticleAxes basis = particleAxes(spriteInstances[index]);
+    output[uint2(id.x * 2u, id.y)] = basis.x;
+    output[uint2(id.x * 2u + 1u, id.y)] = basis.y;
+}
+
 ParticleVertex particleVs(uint vertex : SV_VertexID, uint instanceID : SV_InstanceID) {
     const float2 corners[6] = {float2(-1,-1), float2(1,-1), float2(1,1),
         float2(-1,-1), float2(1,1), float2(-1,1)};
-    Sprite sprite = spriteInstances[firstInstance + instanceID];
+    uint index = firstInstance + instanceID;
+    Sprite sprite = spriteInstances[index];
+    ParticleAxes basis;
+    [branch] if (asyncResources.x != noImage) {
+        Texture2D<float4> prepared = ResourceDescriptorHeap[asyncResources.x];
+        int3 offset = int3(2u * (index & 255u), index >> 8u, 0);
+        basis.x = prepared.Load(offset);
+        basis.y = prepared.Load(offset + int3(1, 0, 0));
+    } else {
+        basis = particleAxes(sprite);
+    }
     ParticleVertex output;
     output.style = uint(sprite.shape.z);
-    output.texturePosition = corners[vertex];
-    float2 offset = output.texturePosition;
-    float s, c;
-    sincos(sprite.velocityRotation.w, s, c);
-    offset = float2(c * offset.x - s * offset.y, s * offset.x + c * offset.y);
-    float3 axis1 = rightVector.xyz, axis2 = upVector.xyz;
-    float3 center = sprite.positionSize.xyz;
-    float3 motion = sprite.velocityRotation.xyz;
-    float size = sprite.positionSize.w;
+    output.texturePosition = corners[vertex] * basis.x.w;
     output.age = sprite.shape.w;
     output.softness = sprite.shape.y;
     output.phase = sprite.velocityRotation.w;
-    if (output.style == 4) {
-        // Expand distant emitters just enough to integrate their energy across pixel boundaries.
-        float pixel = max(0.0, mul(viewProjection, float4(center, 1)).w) * rightVector.w;
-        size = max(size, 2.45 * pixel);
-        float guard = 1.0 + 1.5 * pixel / size;
-        output.texturePosition *= guard;
-        offset *= guard;
-    }
-    float2 velocity = float2(dot(motion, axis1), dot(motion, axis2));
-    float planarSpeed = length(velocity);
-    if (output.style != 4 && sprite.shape.x > 0 && planarSpeed > 0.01) {
-        velocity /= planarSpeed;
-        float3 vertical = axis1 * velocity.x + axis2 * velocity.y;
-        axis1 = axis1 * velocity.y - axis2 * velocity.x;
-        axis2 = vertical;
-        offset.y *= 1.0 + min(32.0, planarSpeed * sprite.shape.x);
-    }
-    output.world = center + (axis1 * offset.x + axis2 * offset.y) * size;
+    output.world = sprite.positionSize.xyz + basis.x.xyz * corners[vertex].x + basis.y.xyz * corners[vertex].y;
     output.position = mul(viewProjection, float4(output.world, 1));
     output.color = sprite.color;
     return output;

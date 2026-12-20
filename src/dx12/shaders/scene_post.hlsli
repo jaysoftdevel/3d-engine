@@ -399,7 +399,7 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
     [branch] if ((displayModes.x & 256u) != 0u) {
         // Retain linear highlight energy beyond paper white, with a 1000 nit shoulder.
         float3 balance = float3(1.0 + .11 * outputOptions.w, 1.0, 1.0 - .11 * outputOptions.w);
-        float3 exposed = max(0.0, color * balance * ev);
+        float3 exposed = daylightResponse(max(0.0, color * balance * ev), daylightGrade.xyz);
         float light = dot(exposed, float3(.2126,.7152,.0722));
         float3 graded = max(0.0, lerp(light.xxx, exposed, outputOptions.z));
         graded *= pow(max(.001, light / .18), clamp(outputOptions.y - 1.0, -.35, .35));
@@ -408,6 +408,6 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
         return float4(jsdPQ(nits / (1.0 + peak * .001)), 1.0);
     }
     return float4(sceneToDisplay(color, int(displayModes.x), ev,
-        outputOptions.y, outputOptions.z, outputOptions.w), 1.0);
+        outputOptions.y, outputOptions.z, outputOptions.w, daylightGrade.xyz), 1.0);
 }
 

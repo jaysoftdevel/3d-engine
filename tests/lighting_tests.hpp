@@ -244,6 +244,28 @@ template<class Check>void lightingGraphicsTests(rf::gfx::Renderer&r,Check check)
  auto emitClear=occlusion(false,true),emitAO=occlusion(true,true),diffuseClear=occlusion(false,false),diffuseAO=occlusion(true,false);
  std::cout<<"AO emission="<<center(emitClear,0)<<'/'<<center(emitAO,0)<<" diffuse="<<center(diffuseClear,0)<<'/'<<center(diffuseAO,0)<<'\n';
  check(std::abs(center(emitClear,0)-center(emitAO,0))<1&&center(diffuseClear,0)>center(diffuseAO,0)+2,"ambient occlusion darkens indirect illumination while preserving emissive energy");
+ // The two long occluders are uniform in Y. Keep the real horizontal
+ // contact gradient, and measure only the repeatable vertical ripple.
+ // Four cycles reject isolated rounding noise in the 8-bit readback.
+ {
+  double variance=0.;
+  for(int x=diffuseAO.width/2-18;x<diffuseAO.width/2+18;++x){
+   double mean=0.,squared=0.;
+   for(int phase=0;phase<32;++phase){
+    double level=0.;
+    for(int repeat=0;repeat<4;++repeat){
+     const int y=diffuseAO.height/2-64+32*repeat+phase;
+     level+=.25*diffuseAO.rgba[(size_t(y)*diffuseAO.width+x)*4];
+    }
+    mean+=level/32.;
+    squared+=level*level/32.;
+   }
+   variance+=squared-mean*mean;
+  }
+  const double ripple=std::sqrt(std::max(0.,variance/36.));
+  std::cout<<"AO vertical ripple="<<ripple<<'\n';
+  check(ripple<.35,"smooth panels have no visible repeating occlusion grid");
+ }
  env.ambientIntensity=0;env.skyColor={0,0,0,1};env.groundColor={0,0,0,1};settings.ambientOcclusion=Quality::Off;settings.globalIllumination=GlobalIllumination::Off;
  settings.stochasticLighting=false;settings.volumetricFog=Quality::Low;settings.fogDensity=0;r.setSettings(settings);
  auto volume=[&](int mode){r.begin(camera,env);Material m;m.emissive={.05f,.05f,.05f,1};r.primitive(Primitive::Box,{{0,1,3},{4,4,1},0},m);

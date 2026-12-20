@@ -58,6 +58,7 @@ Renderer::Impl::Impl(Platform& p,GraphicsSettings s,RendererStartup options):pla
     caps.variableRefreshPresentation=gpu.variableRefresh();
     report=resolveSettings(s,caps);
     sceneState=std::make_shared<dx12::SceneState>(gpu,report.effective,options,shader);
+    caps.indirectDraw=sceneState->submission.initialize(gpu,sceneState->root.Get(),jobs);
     caps.fsr2Available=sceneState->fsr2.available();
     wchar_t preference[2]{};
     sceneState->preferFsr=caps.fsr2Available &&
@@ -87,6 +88,7 @@ Renderer::Renderer(Context,GraphicsSettings,RendererStartup) {
     throw std::invalid_argument("Direct3D 12 rendering requires a native Platform window or offscreen target");
 }
 Renderer::~Renderer() = default;
+Jobs& Renderer::preparationJobs() { return impl->jobs; }
 const Capabilities& Renderer::capabilities() const { return impl->caps; }
 const ShaderCacheStatistics& Renderer::shaderCacheStatistics() const { return impl->shader; }
 void Renderer::warmupDeferredShaders(const std::function<void(const ShaderBuildProgress&)>& progress) {

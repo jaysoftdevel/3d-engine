@@ -31,6 +31,7 @@ enum class TimingPoint : unsigned {
 };
 
 void require(HRESULT result,const char* operation);
+struct DrawBundles;
 
 class Device {
 public:
@@ -40,6 +41,14 @@ public:
     Device& operator=(const Device&)=delete;
     ID3D12Device* device() const noexcept;
     ID3D12GraphicsCommandList* commands();
+    DrawBundles& drawBundles();
+    // Two optional overlaps per fenced frame. Dispatch submits the preceding
+    // graphics work, then restores an empty direct list on the same allocator.
+    bool supportsAsyncCompute() const noexcept;
+    bool canOverlapScene() const noexcept;
+    ID3D12GraphicsCommandList* beginCompute();
+    void dispatchAsync();
+    void joinCompute();
     ID3D12DescriptorHeap* srvHeap() const noexcept;
     GraphicsAdapter adapterInfo() const;
     bool hdr10() const noexcept;

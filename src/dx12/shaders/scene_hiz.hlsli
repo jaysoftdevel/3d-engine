@@ -1,3 +1,21 @@
+// Two gathers per lane cover the entire 16x16 near-cascade tile. Both
+// bounds use regular shadow-map depth, independent of reversed camera Z.
+[WaveSize(32)]
+[numthreads(32, 1, 1)]
+void shadowBoundsCs(uint3 groupId : SV_GroupID) {
+    Texture2D<float> depth = ResourceDescriptorHeap[resources.y];
+    RWTexture2D<uint> tiles = ResourceDescriptorHeap[firstInstance];
+    uint lane = WaveGetLaneIndex();
+    uint2 first = groupId.xy * 16u + uint2((lane & 7u) * 2u, (lane >> 3u) * 4u);
+    float2 uv = (float2(first) + 1.0) * shadow.x;
+    float4 a = depth.GatherRed(clampSampler, uv);
+    float4 b = depth.GatherRed(clampSampler, uv, int2(0, 2));
+    float4 lo = min(a, b), hi = max(a, b);
+    float low = WaveActiveMin(min(min(lo.x,lo.y),min(lo.z,lo.w)));
+    float high = WaveActiveMax(max(max(hi.x,hi.y),max(hi.z,hi.w)));
+    if (lane == 0u) tiles[groupId.xy] = packShadowBounds(low,high);
+}
+
 // One complete wave covers a 16x16 source tile. Adjacent lanes own the
 // upper and lower halves of a 4x4 cell, independent of thread ID ordering.
 [WaveSize(32)]

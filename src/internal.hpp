@@ -214,7 +214,7 @@ struct Renderer::Impl {
     std::array<unsigned, 7> msaaBuffers{};
     unsigned shadowFbo = 0, shadowDepth = 0;
     int shadowSize = 0;
-    TargetBuffer aoRaw, aoA, aoB, lit, dof, display, edges, weights;
+    TargetBuffer aoRaw, aoA, lit, display, edges, weights;
     unsigned transparentColor{};
     int width = 0, height = 0, allocatedSamples = 0;
     int outputWidth = 0, outputHeight = 0;
@@ -434,7 +434,8 @@ struct Renderer::Impl {
     unsigned focusIndex = 0;
     bool focusValid = false;
     TargetBuffer luminance;
-    TargetBuffer fogTarget, fogScattering, aerialTarget, motionTarget, speedEffectsTarget;
+    TargetBuffer fogTarget, fogScattering, aerialTarget;
+    std::array<TargetBuffer,2> postScratch{};
     ShaderProgram speedEffectsProgram;
     TargetBuffer bloomPrefilter, bloomHalo;
     unsigned temporalIndex = 0, frameIndex = 0, exposureIndex = 0;
@@ -516,6 +517,7 @@ struct Renderer::Impl {
         bool cameraVisible;
     };
     std::vector<PreparedDraw> prepared;
+    std::vector<std::size_t> instanceOrder;
     std::vector<GpuInstance> preparedInstances;
     std::vector<unsigned> preparedInstanceSlots;
     std::array<std::vector<GpuInstance>, 4> lodInstanceScratch;
@@ -717,7 +719,9 @@ struct Renderer::Impl {
     void uploadLights();
     void bindAdvanced(unsigned program);
     void bindSky(unsigned program);
-    unsigned postAdvanced(unsigned source,unsigned& sharpScene);
+    unsigned shutterBlur(unsigned source,float exposureFraction,const TargetBuffer& output);
+    unsigned lensBlur(unsigned current,float farDistance,const TargetBuffer& output);
+    void mapDisplay(unsigned current,unsigned bloom,bool direct);
     void drawOpaqueScene(float farDistance);
     unsigned lightOpaqueScene();
     void postProcessScene(unsigned source,float farDistance);
@@ -726,7 +730,7 @@ struct Renderer::Impl {
     void bindLayerFog(unsigned program);
     void measureExposure(unsigned source);
     unsigned drawBloom(unsigned source);
-    unsigned applySpeedEffects(unsigned source,unsigned sharpScene);
+    unsigned applySpeedEffects(unsigned source,unsigned sharpScene,const TargetBuffer& output);
     struct ProbeCache {
         ReflectionProbe spec;
         unsigned raw=0, specular=0, irradiance=0, pendingSpecular=0,pendingIrradiance=0,fbo=0, depth=0;
@@ -786,7 +790,7 @@ struct Renderer::Impl {
     void drawTerrain(bool shadow, bool depthOnly = false);
     void projectionTerms(unsigned program, bool xy = true);
     void uploadLensFlares(unsigned program);
-    bool depthPrepassed = false, countDraws = true, customMaterialShader = false;
+    bool adaptiveCameraDepth = false, depthPrepassed = false, countDraws = true, customMaterialShader = false;
     void pipeline();
     void drawUi(bool repaint=false);
     void initializeSmaa();

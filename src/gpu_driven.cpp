@@ -1,5 +1,6 @@
 #include "gpu_driven_shader.hpp"
 #include "internal.hpp"
+#include "instance_packing.hpp"
 #include <cstring>
 
 namespace rf::gfx {
@@ -38,7 +39,8 @@ void Renderer::Impl::prepareGpuDriven() {
     gpuBatches.clear();
     meshletBatches.clear();
     gpuItems.clear();
-    gpuSource.clear();
+    instanceOrder.clear();
+    instanceOrder.reserve(opaqueOrder.size());
     cpuOpaqueOrder.clear();
     cameraCpuOpaqueOrder.clear();
     const bool clusters = settings().meshletCulling && meshletBuffers[0] && gpuItemBuffer;
@@ -58,7 +60,7 @@ void Renderer::Impl::prepareGpuDriven() {
             gpuItems.push_back({{draw.bounds.center.x, draw.bounds.center.y, draw.bounds.center.z, cameraRangeSquared},
                                 {draw.bounds.halfExtent.x, draw.bounds.halfExtent.y, draw.bounds.halfExtent.z, 0.f},
                                 {batch, flags, unsigned(light & 0xffffffffu), unsigned(light >> 32)}});
-            gpuSource.push_back(draw.instance);
+            instanceOrder.push_back(index);
         };
         const unsigned flags = (material.castShadow ? 1u : 0u) | (material.castLocalShadow ? 2u : 0u) |
                                (draw.source->captureInReflections && !material.planarReflection ? 4u : 0u) |
@@ -74,8 +76,8 @@ void Renderer::Impl::prepareGpuDriven() {
                 meshletBatches.back().key != draw.key || meshletBatches.back().flags != flags ||
                 meshletBatches.back().shadowLight != light ||
                 meshletBatches.back().sample->source->viewDistanceOverride != cameraRange ||
-                meshletBatches.back().first + meshletBatches.back().count != gpuSource.size())
-                meshletBatches.push_back({&draw, draw.mesh, draw.key, unsigned(gpuSource.size()), 0, flags, light, draw.bounds});
+                meshletBatches.back().first + meshletBatches.back().count != instanceOrder.size())
+                meshletBatches.push_back({&draw, draw.mesh, draw.key, unsigned(instanceOrder.size()), 0, flags, light, draw.bounds});
             else
                 meshletBatches.back().bounds=enclosingBounds(meshletBatches.back().bounds,draw.bounds);
             ++meshletBatches.back().count;
@@ -84,8 +86,8 @@ void Renderer::Impl::prepareGpuDriven() {
             continue;
         }
         if (gpuBatches.empty() || gpuBatches.back().mesh != draw.mesh || gpuBatches.back().key != draw.key ||
-            gpuBatches.back().first + gpuBatches.back().count != gpuSource.size())
-            gpuBatches.push_back({&draw, draw.mesh, draw.key, unsigned(gpuSource.size()), 0, draw.bounds});
+            gpuBatches.back().first + gpuBatches.back().count != instanceOrder.size())
+            gpuBatches.push_back({&draw, draw.mesh, draw.key, unsigned(instanceOrder.size()), 0, draw.bounds});
         else
             gpuBatches.back().bounds=enclosingBounds(gpuBatches.back().bounds,draw.bounds);
         ++gpuBatches.back().count;
@@ -93,6 +95,7 @@ void Renderer::Impl::prepareGpuDriven() {
         gpuBatches.back().cameraVisible|=draw.cameraVisible;
         item(unsigned(gpuBatches.size() - 1), flags);
     }
+    detail::packInstances(jobs,prepared,instanceOrder,gpuSource);
     stats.gpuDrivenBatches = unsigned(gpuBatches.size());
     stats.gpuDrivenInstances = unsigned(gpuSource.size());
     stats.meshletBatches = unsigned(meshletBatches.size());

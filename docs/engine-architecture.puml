@@ -1,0 +1,168 @@
+@startuml build
+!pragma layout smetana
+title 1. Build, package and integrate
+left to right direction
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam componentStyle rectangle
+skinparam ArrowColor #52677d
+skinparam packageBackgroundColor #f5f8fc
+skinparam packageBorderColor #aabbd0
+skinparam componentBackgroundColor #e7f1fc
+skinparam componentBorderColor #567a9f
+
+package "Source inputs" {
+  component "Public headers\njsd + frontier" as headers
+  component "Common engine sources\nruntime, assets, physics,\ngeometry and settings" as common
+  component "Renderer sources\nOpenGL | Direct3D 12 | Direct3D 11" as sources
+  component "Bundled dependencies\nSDL2 + Jolt; cgltf, stb, SMAA" as deps
+}
+component "CMake configure\nplatform + build options\nselect ONE renderer" as config
+component "C++20 compile\njsd-engine-objects\n(position-independent objects)" as objects
+component "DX12: DXC compiles HLSL\nDX11: generated shader source\nOpenGL: GLSL programs at runtime" as shaders
+component "Source-built dependencies\nSDL2 shared + Jolt static" as libraries
+component "Shared SDK\nJSD::GameEngine" as shared
+component "Static SDK\nJSD::GameEngineStatic" as static
+component "Install / package\nheaders, libraries, CMake exports,\npkg-config, starter and docs" as sdk
+component "Game build\nfind_package (installed SDK) or\nadd_subdirectory (engine source);\nlink shared OR static target" as gamebuild
+component "Game executable\n+ runtime libraries and assets" as executable
+component "Optional regression tests\nJSD_BUILD_TESTS" as tests
+
+headers --> objects
+common --> objects
+sources --> objects
+deps --> libraries
+config --> objects : selects backend
+config --> shaders
+shaders --> objects : backend-specific\nshader inputs
+libraries --> objects
+objects --> shared
+objects --> static
+shared --> sdk
+static --> sdk
+headers --> sdk
+sdk --> gamebuild
+objects ..> gamebuild : source integration
+gamebuild --> executable
+shared ..> tests
+static ..> tests
+note bottom of shaders
+DXC build-time compilation applies to DX12.
+DX11 HLSL is assembled into a generated header;
+OpenGL programs are compiled/loaded by the driver.
+end note
+@enduml
+
+@startuml runtime
+!pragma layout smetana
+title 2. Runtime components and graphics data
+left to right direction
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam componentStyle rectangle
+skinparam ArrowColor #52677d
+skinparam packageBackgroundColor #f5f8fc
+skinparam packageBorderColor #aabbd0
+skinparam componentBackgroundColor #e7f1fc
+skinparam componentBorderColor #567a9f
+
+component "Game application\nmain loop, gameplay and saves" as game
+component "Game assets\nmodels, textures, audio,\nproject documents" as files
+
+package "Public API and optional runtime services" {
+  component "Platform + input\nwindow/context, events,\ndimensions, present" as platform
+  component "Shell\nstartup UI + menus" as shell
+  component "Timing + jobs\nfixed steps, worker pool,\nCPU frame graph" as timing
+  component "ECS + scene graph\nentities, hierarchy, transforms" as scene
+  component "Physics + vehicles\nJolt bodies, contacts, queries" as physics
+  component "Asset and project systems\nload, decode, package, simulate,\nProjectRenderer, capture" as assets
+  component "Audio\nmixer + SDL audio device" as audio
+  component "Effects and helpers\nparticles, strands, cinematic,\ncamera collision" as effects
+}
+
+package "Graphics system" {
+  component "Renderer API\ncamera, environment, lights,\nmeshes, materials, UI" as renderer
+  component "Resources and preparation\ngeometry / texture streaming,\nLOD, culling, draw queues,\nshader cache, frame targets" as resources
+  component "Scene rendering\nshadows, sky, opaque PBR,\nlighting, effects, transparency" as scene_passes
+  component "Resolve + composition\ntemporal effects, post-processing,\ntone mapping, UI, capture" as post
+}
+
+package "Selected platform backend" {
+  component "Linux / non-Windows\nOpenGL 4.6 + GLSL\nEGL offscreen support" as gl
+  component "Windows default\nDirect3D 12 + HLSL\noptional DXR / upscalers" as dx12
+  component "Windows option\nDirect3D 11 + HLSL\ncompatibility renderer" as dx11
+}
+component "Graphics driver / GPU\nwindow or offscreen target" as gpu
+component "Audio output" as speakers
+
+game --> platform
+game --> shell
+game --> timing
+game --> scene
+game --> physics
+game --> assets
+game --> audio
+game --> effects
+files --> assets
+assets --> renderer : loaded scene / resources
+scene --> game : transforms
+physics --> game : body state + contacts
+effects --> renderer : particles / scene data
+game --> renderer : per-frame submissions
+renderer --> resources
+resources --> scene_passes
+scene_passes --> post
+platform --> gl
+platform --> dx12
+platform --> dx11
+post --> gl
+post --> dx12
+post --> dx11
+gl --> gpu
+dx12 --> gpu
+dx11 --> gpu
+audio --> speakers
+note bottom of renderer
+The host controls the loop and chooses services.
+Graphics operations run on the owning context thread.
+end note
+note bottom of dx12
+Backends are alternatives, not sequential stages.
+Feature availability varies by backend and device.
+end note
+@enduml
+
+@startuml frame
+title 3. Representative frame processing
+skinparam shadowing false
+skinparam defaultFontName SansSerif
+skinparam activityBackgroundColor #e7f1fc
+skinparam activityBorderColor #567a9f
+skinparam ArrowColor #52677d
+skinparam noteBackgroundColor #fff7dd
+
+start
+:Poll input / events and dimensions;
+:Game logic and fixed-step simulation;
+:Read/interpolate physics and scene state;
+:Renderer.begin(camera, environment);
+:Submit draws, lights, particles and UI;
+:Renderer.render() / end();
+:Prepare render targets, streamed resources,\nculling, instance data and draw queues;
+:Update shadows and reflection captures;
+:Depth / opaque geometry, materials and sky;
+:Direct and indirect lighting;\nAO and reflections where enabled;
+:Atmosphere, transparency and particles;
+:Temporal reconstruction and post effects;\nexposure, bloom and tone mapping;
+:Display resolve, guides and UI composition;
+:Present window or read back offscreen output;
+stop
+
+note right
+Conceptual ordering based on the OpenGL pipeline.
+Actual passes, ordering and availability differ across
+OpenGL, Direct3D 12 and Direct3D 11 and by settings.
+Some scene rendering can occur in an explicit render()
+call before end(); UI is composed by end().
+end note
+@enduml

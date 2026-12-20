@@ -8,6 +8,7 @@ cbuffer Frame : register(b0) {
     float4 horizonLight,horizonDirection;
     float4 atmosphere,cloudLayer,moonDirectionRadius,celestialOptions;
     float4 starBasisX,starBasisY,starBasisZ;
+    float4 daylightGrade;
 };
 cbuffer Instance : register(b1) {
     float4x4 model, normalModel;
@@ -229,7 +230,7 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     bool detailedFilm=pavedFilm && weather.x>1.5;
     float wetFootprint=max(length(ddx(input.world)),length(ddy(input.world)))*viewport.w;
     [branch] if (detailedFilm)
-        film=detailedPavement(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y,wetFootprint);
+        film=detailedPavement(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y,wetFootprint,sun.y);
     else if (pavedFilm) film=layeredWater(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y);
     float pavementPool=detailedFilm?film.pooling:-1.0;
     float coat=film.coat;
@@ -403,7 +404,7 @@ float4 skyPs(Screen input) : SV_Target {
     return float4(max(color,0.0),1);
 }
 float3 toneMap(float3 value) {
-    return sceneToDisplay(value,(int)tone.y,tone.x,style.y,style.x,speedOptions.z);
+    return sceneToDisplay(value,(int)tone.y,tone.x,style.y,style.x,speedOptions.z,daylightGrade.xyz);
 }
 float luma(float3 c) { return dot(c,float3(.299,.587,.114)); }
 float3 radiance(float2 uv) { return hdrImage.SampleLevel(linearClamp,uv,0).rgb; }

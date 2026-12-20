@@ -100,6 +100,8 @@ cbuffer Frame : register(b0) {
     float4 horizonLight, horizonDirection;
     float4 cloudLayer;
     uint4 rayResources; // city TLAS, instance materials, enabled ray masks, range in metres
+    float4 daylightGrade;
+    uint4 asyncResources; // particle axes SRV, sprite count, axes UAV, shadow bounds SRV
 };
 cbuffer DrawIndex : register(b1) { uint firstInstance; }; // Bloom blur uses this DWORD for its prefilter SRV.
 

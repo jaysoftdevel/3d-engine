@@ -1,4 +1,5 @@
 #pragma once
+#include "frontier/jobs.hpp"
 
 #include "device.hpp"
 #include "geometry_pages.hpp"
@@ -51,6 +52,7 @@ struct Renderer::Impl {
     ~Impl();
     Platform& platform;
     dx12::Device& gpu;
+    Jobs jobs;
     Capabilities caps;
     SettingsReport report;
     Statistics stats;

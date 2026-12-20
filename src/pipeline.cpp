@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "render_graph.hpp"
 #include <chrono>
 
 namespace rf::gfx {
@@ -123,27 +124,51 @@ void Renderer::Impl::pipeline() {
     if (terrainRequested)
         streamTerrain();
     gl.Disable(GL_BLEND);gl.Enable(0x0B71);gl.PolygonMode(0x0408,0x1B02);
-    const bool timeShadows=shadowFbo && beginProfile(ProfilePass::Shadow);
-    drawShadows();
-    updateLocalShadows();
-    finishProfile(ProfilePass::Shadow,timeShadows);
-    const bool timeProbes=(requestedProbes[0] || environment.reflectionPlaneHeight) && beginProfile(ProfilePass::Probe);
-    updateProbe();
-    updatePlanarReflection(mirror);
-    finishProfile(ProfilePass::Probe,timeProbes);
-    uploadLights();
-    drawOpaqueScene(farDistance);
-    const unsigned litScene=lightOpaqueScene();
-    const bool timeFog=beginProfile(ProfilePass::Fog);
-    const unsigned opaque=applyAtmosphere(litScene);
-    finishProfile(ProfilePass::Fog,timeFog);
-    const bool timeTransparency=beginProfile(ProfilePass::Transparency);
-    const unsigned composed=drawTransparency(opaque);
-    finishProfile(ProfilePass::Transparency,timeTransparency);
-    const bool timePost=beginProfile(ProfilePass::Post);
-    postProcessScene(composed,farDistance);
-    drawLines();
-    finishProfile(ProfilePass::Post,timePost);
+    using I=graph::Image;
+    const bool transparent=!transparentOrder.empty() || !particleCommands.empty();
+    const auto& plan=graph::scenePlans[(!compactScene?2u:0u)+unsigned(transparent)];
+    unsigned color=sceneColor;
+    plan.execute([&](I stage) {
+        switch (stage) {
+        case I::Shadow: {
+            const bool timed=shadowFbo && beginProfile(ProfilePass::Shadow);
+            drawShadows();
+            updateLocalShadows();
+            finishProfile(ProfilePass::Shadow,timed);
+            break;
+        }
+        case I::Probe: {
+            const bool timed=(requestedProbes[0] || environment.reflectionPlaneHeight) && beginProfile(ProfilePass::Probe);
+            updateProbe();
+            updatePlanarReflection(mirror);
+            finishProfile(ProfilePass::Probe,timed);
+            break;
+        }
+        case I::Opaque: uploadLights(); drawOpaqueScene(farDistance); break;
+        case I::Lit: color=lightOpaqueScene(); break;
+        case I::Atmosphere: {
+            const bool timed=beginProfile(ProfilePass::Fog);
+            color=applyAtmosphere(color);
+            finishProfile(ProfilePass::Fog,timed);
+            break;
+        }
+        case I::Transparent: {
+            const bool timed=beginProfile(ProfilePass::Transparency);
+            color=drawTransparency(color);
+            finishProfile(ProfilePass::Transparency,timed);
+            break;
+        }
+        case I::Scene: {
+            const bool timed=beginProfile(ProfilePass::Post);
+            postProcessScene(color,farDistance);
+            drawLines();
+            finishProfile(ProfilePass::Post,timed);
+            break;
+        }
+        default: throw std::logic_error("Invalid OpenGL scene pass");
+        }
+    });
+    stats.graphPasses+=plan.size();
     // The synthesised frame must exclude UI, which is drawn after the scene and warped by nothing.
     captureFrame();
     gl.BindSampler(13, 0);

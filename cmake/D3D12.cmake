@@ -67,6 +67,7 @@ set(_jsd_scene_includes
     "${_jsd_shader_sources}/dlss.hlsli"
     "${_jsd_shader_sources}/shaders/scene_dxr.hlsli"
     "${_jsd_shader_sources}/shaders/scene_hiz.hlsli"
+    "${_jsd_shader_sources}/shaders/shadow_bounds.inc"
     "${_jsd_shader_sources}/shaders/display_transfer.inc"
     "${_jsd_shader_sources}/shaders/bloom_optics.inc"
     "${_jsd_shader_sources}/shaders/bloom_threshold.inc"
@@ -127,6 +128,9 @@ foreach(_entry scenePs sceneMaskPs reflectionSurfacePs reflectionSurfaceMaskPs s
     jsd_dxil(scene.hlsl ${_entry} ps_6_6 "dxr_${_entry}" JSD_DXR=1)
 endforeach()
 jsd_dxil(scene.hlsl integrateFogCs cs_6_6)
+jsd_dxil(scene.hlsl ambientOcclusionCs cs_6_6)
+jsd_dxil(scene.hlsl particleSetupCs cs_6_6)
+jsd_dxil(scene.hlsl shadowBoundsCs cs_6_6 shadowBoundsCs JSD_HIZ=1)
 jsd_dxil(scene.hlsl reduceReflectionDepthCs cs_6_6 reduceReflectionDepthCs JSD_HIZ=1)
 jsd_dxil(ui.hlsl uiVs vs_6_6)
 jsd_dxil(ui.hlsl uiImageVs vs_6_6)

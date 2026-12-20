@@ -5,6 +5,7 @@
 #include "dlss.hpp"
 #include "fsr2.hpp"
 #include "scene_order.hpp"
+#include "draw_submission.hpp"
 #include "pipeline_cache.hpp"
 
 #include <frontier/culling.hpp>
@@ -60,6 +61,11 @@ struct Candidate {
     unsigned pipeline;
     bool inCamera,castsShadow,castsFarShadow,blended;
 };
+struct VisibilityDecision {
+    V3 halfExtent{};
+    unsigned trianglesSaved{};
+    bool culled{},nearby{},lod{};
+};
 struct Batch { const Mesh* mesh; unsigned first,count,pipeline; float nearDepth; };
 enum class ScenePass {
     Color, Shadow, Depth, MotionDepth, ColorWithDepth, ReflectiveOpaque, ReflectiveOpaqueWithDepth,
@@ -75,9 +81,10 @@ struct RenderQueue {
     std::vector<Sprite> sprites;
     std::vector<FogRegion> fogRegions;
     unsigned lightSpriteStart{};
-    bool nearbyReceiver{},contactLight{};
+    bool nearbyReceiver{},contactLight{},earlyDepth{};
     void reset() {
-        instances.clear();
+        // prepare() resizes and overwrites all instance slots after selection.
+        // Retaining the size avoids clearing the full stream on every frame.
         lights.clear();
         tileRanges.clear();
         tileLights.clear();
@@ -89,12 +96,13 @@ struct RenderQueue {
         sprites.clear();
         fogRegions.clear();
         lightSpriteStart=0;
-        nearbyReceiver=contactLight=false;
+        nearbyReceiver=contactLight=earlyDepth=false;
     }
 };
 struct FrameScratch {
     RenderQueue queue;
     std::vector<Candidate> candidates;
+    std::vector<VisibilityDecision> decisions;
     std::vector<unsigned> movingCandidates;
     SceneOrder order;
     OpaqueBatchOrder<Batch> opaqueOrder;
@@ -154,6 +162,8 @@ struct SceneState {
     unsigned exposureSlot{};
     bool exposureValid{};
     OcclusionHistory occlusion;
+    ColorTarget particleAxes,shadowBounds;
+    ComPtr<ID3D12PipelineState> computeOcclusion,computeParticles,computeShadowBounds;
     ColorTarget reflectionSurface,reflectionDepthFine,reflectionDepthCoarse;
     ReflectionHistory reflections;
     FroxelTarget froxels;
@@ -165,6 +175,7 @@ struct SceneState {
     std::array<ComPtr<ID3D12PipelineState>,2> particlePipelines;
     ComPtr<ID3D12PipelineState> sky,bloomPrefilter,bloom,resolve,resolveHdr10,integrateFog;
     FrameScratch scratch;
+    DrawSubmission submission;
     TemporalState temporal;
     ComPtr<ID3D12PipelineState> temporalResolve,motionResolve;
     ComPtr<ID3D12PipelineState> traceReflection,compositeReflection,reduceReflectionDepth;

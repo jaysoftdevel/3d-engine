@@ -5,6 +5,8 @@
 #include <atomic>
 #include <fstream>
 #include "process_id.hpp"
+#include "../src/instance_packing.hpp"
+#include "../src/queue_order.hpp"
 #include "../src/dx12/upload_page_cache.hpp"
 
 template <class Check> void processingTests(Check check) {
@@ -48,6 +50,33 @@ template <class Check> void processingTests(Check check) {
     bool complete = true;
     for (size_t i = 0; i < values.size(); ++i) complete &= values[i] == i * i;
     check(complete, "parallel work partitions every element exactly once");
+    {
+        struct TestDraw { unsigned instance; };
+        std::vector<TestDraw> draws(11001);
+        std::vector<std::size_t> order;
+        std::vector<unsigned> storage,slots(draws.size(),~0u);
+        for (std::size_t i=draws.size();i>0;--i) {
+            draws[i-1].instance=unsigned(i*5u);
+            if (i%4u!=0u) order.push_back(i-1);
+        }
+        rf::gfx::detail::packInstances(pool,draws,order,storage,slots);
+        bool packed=storage.size()==order.size();
+        for (unsigned i=0;packed && i<draws.size();++i)
+            packed=i%4u==3u?slots[i]==~0u:slots[i]<storage.size() && order[slots[i]]==i &&
+                storage[slots[i]]==draws[i].instance;
+        check(packed,"parallel instance packing preserves batch order, inverse slots and culled holes");
+        order.resize(3);
+        rf::gfx::detail::packInstances(pool,draws,order,storage);
+        check(storage.size()==3 && storage.back()==draws[order.back()].instance,
+              "compact GPU source gathering reuses large-frame storage without stale instances");
+        order.clear();
+        for (std::size_t i=0;i<16123;++i) order.push_back(16123-i);
+        std::vector<std::size_t> scratch,expected=order;
+        const auto depth=[](std::size_t a,std::size_t b) { return a%77u>b%77u; };
+        std::stable_sort(expected.begin(),expected.end(),depth);
+        rf::gfx::detail::orderQueue(pool,order,scratch,depth);
+        check(order==expected,"uneven parallel draw queue preserves equal-depth submission order");
+    }
     auto nested = pool.submit([&] {
         return pool.parallelFor(100, 1, [](size_t, size_t) {});
     });

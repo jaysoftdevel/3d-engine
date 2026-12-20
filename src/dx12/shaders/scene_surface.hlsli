@@ -295,7 +295,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float wetFootprint = max(length(surfaceX), length(surfaceY)) * upVector.w;
     [branch] if (detailedFilm)
         film = detailedPavement(input.world, d.coating.z, orm.a, geometricNormal.y, horizonLight.w,
-            d.coating.x, d.coating.y, wetFootprint);
+            d.coating.x, d.coating.y, wetFootprint, sunDirection.y);
     else if (pavedFilm)
         film = layeredWater(input.world, d.coating.z, orm.a, geometricNormal.y, horizonLight.w, d.coating.x, d.coating.y);
     float pavementPool = detailedFilm ? film.pooling : -1.0;

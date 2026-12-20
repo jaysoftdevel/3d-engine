@@ -1,3 +1,4 @@
+#include "overlay_shaders.hpp"
 #include "internal.hpp"
 #include <cstring>
 #include <stdexcept>
@@ -7,34 +8,7 @@ using namespace vl;
 void Renderer::Impl::initializeLines(){
     // Each segment is one instance. Expand in clip space on the GPU; no CPU
     // triangle extrusion, normals, shadow passes or PBR work for guide lines.
-    schedule(lineProgram,false,R"GLSL(#version 460 core
-layout(location=0) in vec3 startPoint;layout(location=1) in vec3 endPoint;
-layout(location=2) in vec4 segmentColor;layout(location=3) in float segmentWidth;
-uniform mat4 lineVP;uniform vec2 viewport;
-out vec4 tint;noperspective out float edge;flat out float extent;
-void main(){
- vec4 a=lineVP*vec4(startPoint,1),b=lineVP*vec4(endPoint,1);
- float da=a.z+a.w,db=b.z+b.w;
- if(da<=0.&&db<=0.){gl_Position=vec4(2,2,2,1);edge=0.;extent=1.;tint=vec4(0);return;}
- if(da<0.)a=mix(a,b,da/(da-db));else if(db<0.)b=mix(b,a,db/(db-da));
- a.w=max(a.w,.000001);b.w=max(b.w,.000001);
- vec2 direction=(b.xy/b.w-a.xy/a.w)*viewport;
- float len=length(direction);vec2 normal=len>.0001?vec2(-direction.y,direction.x)/len:vec2(0,1);
- // A fan emits the original two triangles from four shared corners.
- int corner=gl_VertexID;bool atEnd=corner==1||corner==2;
- float signSide=corner<2?1.:-1.;
- vec4 p=atEnd?b:a;float halfWidth=max(.5,segmentWidth*.5);
- p.xy+=normal*(halfWidth+.75)*2./viewport*p.w*signSide;
- gl_Position=p;tint=segmentColor;extent=halfWidth+.75;edge=signSide*extent;
-})GLSL",R"GLSL(#version 460 core
-in vec4 tint;noperspective in float edge;flat in float extent;out vec4 color;
-uniform sampler2D depthMap;uniform vec2 viewport,depthOffset;
-void main(){
- float scene=texture(depthMap,clamp(gl_FragCoord.xy/viewport+depthOffset,vec2(0),vec2(1))).r;
- if(gl_FragCoord.z>scene+.000002)discard;
- float coverage=clamp((extent-abs(edge))/max(fwidth(edge),.0001),0.,1.);
- color=vec4(tint.rgb,tint.a*coverage);
-})GLSL");
+    schedule(lineProgram,false,shader::lineVertex,shader::lineFragment);
     gl.GenVertexArrays(1,&lineVao);gl.GenBuffers(1,&lineVbo);
     gl.BindVertexArray(lineVao);gl.BindBuffer(GL_ARRAY_BUFFER,lineVbo);
     for(unsigned i=0;i<4;++i){gl.EnableVertexAttribArray(i);gl.VertexAttribDivisor(i,1);}

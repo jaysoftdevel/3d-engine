@@ -49,7 +49,13 @@ bool clearReflectionInterval(uint descriptor, int shift, int2 a, int2 b, float f
 // the receiver in world space so they remain stable when animation stops.
 float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, float3 world,
                              float3 normal, float3 ray, float receiverDepth, float roughness) {
-    float4 origin = mul(viewProjection, float4(world + normal * 0.039, 1.0));
+    // Sample the base of vertical objects meeting smooth, wet pavement.
+    // Only the near horizontal receiver gets the reduced self-hit bias.
+    float closeFilm = daylightGrade.x * daylightGrade.y * smoothstep(0.74, 0.97, normal.y) *
+        smoothstep(0.38, 0.95, eyeTime.y - world.y) * (1.0 - smoothstep(8.0, 18.0, receiverDepth)) *
+        (1.0 - smoothstep(0.29, 0.50, roughness));
+    float bias = lerp(0.039, max(0.005, receiverDepth * 0.0011), closeFilm);
+    float4 origin = mul(viewProjection, float4(world + normal * bias, 1.0));
     float4 slope = mul(viewProjection, float4(ray, 0.0));
     const uint fullSteps = reflectionOptions.x >= 4 ? 44u :
         reflectionOptions.x >= 3 ? 32u : reflectionOptions.x >= 2 ? 24u : 18u;
@@ -66,6 +72,9 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
     uint brackets = 0;
     [loop] for (uint i = 0; i < stepCount; ++i) {
         float stepLength = firstStep + min(3.2, float(i * i) * growth);
+        // The third sample returns to the original travel and ray budget.
+        if (i == 0u) stepLength -= firstStep * 0.69 * closeFilm;
+        if (i == 2u) stepLength += firstStep * 0.69 * closeFilm;
         float previousTravel = travel;
         travel += stepLength;
         float4 clip = origin + slope * travel;
@@ -132,7 +141,7 @@ float4 traceScreenReflection(Texture2D<float> depth, Texture2D<uint2> material, 
                 float confidence = smoothstep(0.008, 0.123, reflectionBorder(hitUv)) *
                     (1.0 - smoothstep(thickness * 0.5, thickness * 1.45, hitError)) *
                     smoothstep(0.035, 0.31, dot(hitNormal, -ray)) *
-                    smoothstep(0.18, 0.52, farStep) *
+                    lerp(smoothstep(0.18, 0.52, farStep), smoothstep(0.016, 0.095, farStep), closeFilm) *
                     (1.0 - smoothstep(maxTravel * 0.75, maxTravel, farStep)) * lerp(0.20, 1.0, continuity);
                 if (confidence > bestHit.w) bestHit = float4(hitUv, farStep, confidence);
                 if (confidence >= 0.55) return bestHit;

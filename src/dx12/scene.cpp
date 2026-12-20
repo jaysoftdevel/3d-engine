@@ -2,6 +2,7 @@
 #include "dxr_layout.hpp"
 #include "driving_budget.hpp"
 #include <frontier/detail/reflection_extent.hpp>
+#include <frontier/detail/camera_depth.hpp>
 #include "../tire_decals.hpp"
 
 #include <algorithm>
@@ -157,9 +158,9 @@ void prefetchInstance(const FrameScratch& scratch,std::size_t slot) {
 }
 #endif
 
-void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,const Camera& camera,
+void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const Draw> draws,const Camera& camera,
     const GraphicsSettings& settings,const CullingFrustum* cameraFrustum,
-    const CullingFrustum* shadowFrustum,unsigned renderHeight,Statistics* stats,const TemporalState* temporalState=nullptr,
+    const CullingFrustum* shadowFrustum,unsigned renderWidth,unsigned renderHeight,Statistics* stats,const TemporalState* temporalState=nullptr,
     const CullingFrustum* farShadowFrustum=nullptr,float minFarCaster=0.f) {
     auto& queue=scratch.queue;
     queue.reset();
@@ -174,14 +175,23 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
     auto& damage=scratch.damage;
     damage.assign(impl.damageMarks.size(),{});
     const float focal=float(renderHeight)/(2.f*std::tan(camera.fovDegrees*pi/360.f));
+    const bool considerDepth=cameraFrustum && !settings.wireframe &&
+        settings.textureQuality!=TextureQuality::Lowest && draws.size()>=16;
+    detail::CameraDepthCost depthCost{4.f*focal*focal/(float(renderWidth)*float(renderHeight))};
     const float cameraRange=camera.farPlane>0?camera.farPlane:settings.viewDistance;
     const auto cameraAxis=V3{std::abs(camera.direction.x),std::abs(camera.direction.y),std::abs(camera.direction.z)};
     auto& candidates=scratch.candidates;
-    candidates.clear();
+    candidates.resize(draws.size());
+    auto& decisions=scratch.decisions;
     scratch.movingCandidates.clear();
-    for (const auto& draw:draws) {
+    // Frozen mesh and damage maps permit concurrent reads. The owner
+    // compacts in source order so ties and temporal IDs never depend on lane.
+    const auto select=[&](std::size_t index,VisibilityDecision& decision,Candidate& output) {
+        decision={};
+        output.draw=nullptr;
+        const auto& draw=draws[index];
         const auto found=impl.meshes.find(draw.mesh.value);
-        if (found==impl.meshes.end() || !found->second.count) continue;
+        if (found==impl.meshes.end() || !found->second.count) return;
         const auto& mesh=found->second;
         const auto& material=draw.material;
         const bool cameraPass=!cameraFrustum || draw.drawInCamera;
@@ -189,8 +199,8 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
         const bool shadowPass=(shadowFrustum || farShadowFrustum) && material.castShadow &&
             draw.shadowLightId==0 && !blended;
         if (!cameraPass && !shadowPass) {
-            if (stats) ++stats->culledDraws;
-            continue;
+            decision.culled=true;
+            return;
         }
         const auto model=modelMatrix(draw);
         const auto mark=draw.surfaceDamage.marks.value;
@@ -202,14 +212,14 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
         const bool inCamera=!cameraFrustum || (cameraPass &&
             distanceSquared<=drawRange*drawRange && cameraFrustum->intersects(bounds));
         // screenContactVisibility has fully faded by 28 m on every tier.
-        if (inCamera && material.receiveShadow && distanceSquared<=29.f*29.f) queue.nearbyReceiver=true;
+        decision.nearby=inCamera && material.receiveShadow && distanceSquared<=29.f*29.f;
         const bool casts=shadowPass && shadowFrustum && shadowFrustum->intersects(bounds);
         // Keep tall, thin casters, but skip tiny trim that cannot cover a texel in the distant map.
         const auto half=bounds.halfExtent;
         const bool castsFar=shadowPass && farShadowFrustum &&
             std::max({half.x,half.y,half.z})>=minFarCaster && farShadowFrustum->intersects(bounds);
-        if (stats && !inCamera) ++stats->culledDraws;
-        if (!inCamera && !casts && !castsFar) continue;
+        decision.culled=!inCamera;
+        if (!inCamera && !casts && !castsFar) return;
         auto* selected=&mesh;
         const float viewDepth=dot(bounds.center-camera.position,camera.direction);
         const float nearDepth=std::max(camera.nearPlane,viewDepth-dot(bounds.halfExtent,cameraAxis));
@@ -217,25 +227,59 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
             const float scale=std::max({length(matrixColumn(model,0)),length(matrixColumn(model,1)),length(matrixColumn(model,2))});
             for (const auto& level:mesh.lods)
                 if (level.lodError*scale*focal<=mesh.lodPixelError*nearDepth) selected=&level;
-            if (stats && inCamera && selected!=&mesh) {
-                ++stats->lodInstances;
-                stats->lodTrianglesSaved+=(mesh.count-selected->count)/3u;
+            if (inCamera && selected!=&mesh) {
+                decision.lod=true;
+                decision.trianglesSaved=(mesh.count-selected->count)/3u;
             }
         }
-        if (temporalState && inCamera && !blended && !draw.staticTransform && draw.objectId)
-            scratch.movingCandidates.push_back(static_cast<unsigned>(candidates.size()));
-        candidates.push_back({&draw,selected,model,viewDepth,nearDepth,style(material,settings.wireframe),inCamera,casts,
-            castsFar,blended});
+        decision.halfExtent=half;
+        output={&draw,selected,model,viewDepth,nearDepth,style(material,settings.wireframe),inCamera,casts,castsFar,blended};
+    };
+    unsigned lanes=1;
+    // Keep small passes local. At roughly two thousand draws the cost of
+    // waking and joining two groups can exceed the remaining CPU work.
+    const bool split=draws.size()>=3072;
+    if (split) {
+        decisions.resize(draws.size());
+        lanes=jobs.parallelFor(draws.size(),1024,[&](std::size_t first,std::size_t end) {
+            for (auto i=first;i<end;++i) select(i,decisions[i],candidates[i]);
+        });
     }
+    std::size_t kept=0;
+    for (std::size_t i=0;i<draws.size();++i) {
+        VisibilityDecision local;
+        if (!split) select(i,local,candidates[kept]);
+        const auto& decision=split?decisions[i]:local;
+        if (stats) {
+            stats->culledDraws+=unsigned(decision.culled);
+            stats->lodInstances+=unsigned(decision.lod);
+            stats->lodTrianglesSaved+=decision.trianglesSaved;
+        }
+        const auto& candidate=candidates[split?i:kept];
+        if (!candidate.draw) continue;
+        queue.nearbyReceiver|=decision.nearby;
+        const auto& draw=*candidate.draw;
+        if (considerDepth && candidate.inCamera && draw.material.alphaMode==AlphaMode::Opaque)
+            depthCost.add(decision.halfExtent,candidate.viewDepth,candidate.mesh->count);
+        if (temporalState && candidate.inCamera && !candidate.blended && !draw.staticTransform && draw.objectId)
+            scratch.movingCandidates.push_back(static_cast<unsigned>(kept));
+        if (split && kept!=i) candidates[kept]=candidate;
+        ++kept;
+    }
+    candidates.resize(kept);
+    queue.earlyDepth=depthCost.worthwhile(renderWidth,renderHeight);
     scratch.order.build(std::span<const Candidate>(candidates));
     // Let capacity grow geometrically while driving into dense cells. Reserving
     // exactly the current count would reallocate on every new high-water mark.
     const auto capacity=queue.instances.capacity();
     if (candidates.size()>capacity)
         queue.instances.reserve(std::max(candidates.size(),capacity+capacity/2u));
+    queue.instances.resize(kept);
+    const bool splitPacking=kept>=2048;
+    unsigned slot=0;
     for (const auto index:scratch.order.indices) {
 #if defined(__SSE2__) || defined(_M_X64)
-        prefetchInstance(scratch,queue.instances.size());
+        if (!splitPacking) prefetchInstance(scratch,slot);
 #endif
         const auto& candidate=candidates[index];
         const auto& draw=*candidate.draw;
@@ -247,8 +291,7 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
                 queue.damage.push_back({vector4(mark.center,mark.radius),vector4(mark.offset,mark.abrasion),
                     vector4(normalized(mark.travel),mark.crumple)});
         }
-        const auto slot=static_cast<unsigned>(queue.instances.size());
-        queue.instances.push_back(packInstance(impl,candidate,damage,settings,temporalState,decals));
+        if (!splitPacking) queue.instances[slot]=packInstance(impl,candidate,damage,settings,temporalState,decals);
         const auto alpha=draw.material.alphaMode;
         if (candidate.castsShadow || candidate.castsFarShadow) {
             const unsigned pipeline=(draw.material.doubleSided?1u:0u)+(alpha==AlphaMode::Mask?2u:0u);
@@ -260,7 +303,21 @@ void prepare(FrameScratch& scratch,const auto& impl,std::span<const Draw> draws,
             accumulateBatch(target,candidate.mesh,slot,candidate.pipeline,candidate.nearDepth);
             if (stats) ++stats->sceneDraws;
         }
+        ++slot;
     }
+    // All mark indices and group offsets are final. Write only disjoint
+    // slots and join before the owner can advance temporal model history.
+    const auto pack=[&](std::size_t first,std::size_t end) {
+        for (auto i=first;i<end;++i) {
+#if defined(__SSE2__) || defined(_M_X64)
+            prefetchInstance(scratch,i);
+#endif
+            const auto& item=candidates[scratch.order.indices[i]];
+            queue.instances[i]=packInstance(impl,item,damage,settings,temporalState,decals);
+        }
+    };
+    if (splitPacking) lanes=std::max(lanes,jobs.parallelFor(kept,1024,pack));
+    if (stats) stats->preparationWorkers=lanes;
     // Keep each instanced batch intact. Nearer batches build up depth coverage for the far scene.
     if (cameraFrustum) scratch.opaqueOrder.sort(queue.opaque);
 }
@@ -281,6 +338,8 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
     frame.atmosphere={env.atmosphere.enabled?1.f:0.f,env.storm,env.atmosphere.clouds!=Quality::Off?
         env.atmosphere.cloudCoverage:0.f,env.stars.enabled?std::clamp(env.stars.intensity,0.f,20.f)*starVisibility:0.f};
     frame.horizonLight=color4(env.horizonGlow,std::clamp(env.rainIntensity,0.f,1.f));
+    const auto& grade=env.daylightGrade;
+    frame.daylightGrade={grade.strength,grade.wetness,grade.lowSun,0.f};
     frame.horizonDirection=vector4(env.horizonGlowDirection,std::clamp(env.exposureKey,.06f,.35f));
     frame.cloudLayer={env.atmosphere.cloudBase,env.atmosphere.cloudThickness,env.atmosphere.wind.x,env.atmosphere.wind.z};
     const V3 moon=normalized(env.moon.direction);
@@ -318,7 +377,7 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
     frame.upVector=vector4(matrixRow(view,1),std::max(1.f,presentationScale));
     const float opticalExposure=camera.optics && camera.optics->physicalExposure?
         float(camera.optics->exposureMultiplier()):1.f;
-    frame.outputOptions={std::exp2(settings.exposureCompensation)*opticalExposure,settings.contrast,
+    frame.outputOptions={std::exp2(settings.exposureCompensation+env.exposureBiasEV)*opticalExposure,settings.contrast,
         settings.saturation,settings.temperature};
     if (!preview && !settings.wireframe) {
         frame.exposureControls={std::clamp(env.deltaSeconds,0.f,.1f)*settings.exposureAdaptation,
@@ -550,7 +609,7 @@ void Renderer::Impl::drawScene() {
     }
     const CullingFrustum cameraFrustum(cameraVisibilityMatrix(camera.position,camera.direction,camera.fovDegrees,
         float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane),camera.position,camera.direction,farPlane);
-    prepare(state.scratch,*this,draws,camera,settings,&cameraFrustum,sunFrustum?&*sunFrustum:nullptr,height,&stats,
+    prepare(state.scratch,jobs,*this,draws,camera,settings,&cameraFrustum,sunFrustum?&*sunFrustum:nullptr,width,height,&stats,
         motionActive?&temporal:nullptr,sunFarFrustum?&*sunFarFrustum:nullptr,frame.sunFarShadow[3]*.28f);
     if (motionActive) {
         temporal.models.clear();
@@ -578,8 +637,8 @@ void Renderer::Impl::drawScene() {
         // of integration steps changes with the sustained GPU load.
         frame.froxelGrid[2]=std::min(frame.froxelGrid[2],budget.fogSlices);
     }
-    // With no visible receiver or light the contact shader cannot read
-    // depth. Write motion and color together on every adapter in that case.
+    // With no visible receiver or light, disable the contact shader.
+    // A dense scene can still benefit from early depth independently.
     if (!queue.nearbyReceiver || (frame.sunColorIntensity[3]==0.f && !queue.contactLight))
         frame.sceneFeatures[1]=0u;
     stats.localLights=static_cast<unsigned>(queue.lights.size());
@@ -648,8 +707,8 @@ TextureId Renderer::createMeshPreviews(int tileWidth,int tileHeight,V3 viewFrom,
     auto frame=makeFrame(i,camera,studio,settings,projection*view,view,state.preview,true);
     frame.inverseViewProjection=inverse(frame.viewProjection);
     for (unsigned n=0;n<previews.size();++n) {
-        prepare(state.scratch,i,previews[n].parts,camera,settings,nullptr,nullptr,
-            static_cast<unsigned>(tileHeight),nullptr);
+        prepare(state.scratch,i.jobs,i,previews[n].parts,camera,settings,nullptr,nullptr,
+            static_cast<unsigned>(tileWidth),static_cast<unsigned>(tileHeight),nullptr);
         auto& queue=state.scratch.queue;
         tileLights(state.scratch,frame,fill,view,projection,-hi.z-.10f,-lo.z+.10f,state.preview,nullptr);
         renderScene(state,state.preview,frame,queue,atlasView,int(n%columns)*tileWidth,int(n/columns)*tileHeight,

@@ -11,8 +11,10 @@
 #include <string_view>
 #include <vector>
 
+namespace rf { class Jobs; }
+
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.141";
+inline constexpr const char *Version = "0.5.146";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -315,6 +317,14 @@ struct Environment {
     Color horizonGlow{0,0,0,1};
     float rainIntensity{};
     float exposureKey=.17f;
+    // Scene compensation in stops, applied after metering. Zero leaves the
+    // player's calibration and the existing exposure controls unchanged.
+    float exposureBiasEV{};
+    // Scene look, evaluated on exposed linear light before display encoding.
+    // The zero default is neutral for tools, menus and other JSD clients.
+    struct DaylightGrade {
+        float strength{}, wetness{}, lowSun{};
+    } daylightGrade{};
 };
 // A static, yaw-oriented proxy for off-screen reflection rays. Colors are linear.
 struct ReflectionBox {
@@ -455,6 +465,9 @@ struct Statistics {
     unsigned lineSegments=0,linePreparationWorkers=1;
     std::size_t lineUploadBytes=0;
     unsigned drawCalls = 0, triangles = 0, visibleTerrainTiles = 0, residentTerrainTiles = 0;
+    // Compatible render-target storage reused within this frame, before driver padding.
+    unsigned graphPasses = 0, graphTransitions = 0, graphAliases = 0;
+    std::uint64_t graphReusedBytes = 0;
     unsigned instanceBufferAllocations = 0, instanceUploads = 0;
     std::size_t instanceUploadBytes = 0;
     unsigned pendingTerrainJobs = 0, terrainWorkers = 0, postPasses = 0, textureBytes = 0;
@@ -474,6 +487,8 @@ struct Statistics {
     bool temporalHistoryValid = false;
     bool speedEffectsApplied = false;
     bool opaqueDepthPrepass = false, autoExposureApplied = false, directLightFiltered = false;
+    unsigned asyncComputeDispatches = 0, asyncParticleSprites = 0, asyncShadowTiles = 0;
+    bool asyncOcclusion = false, asyncShadowedFog = false;
     unsigned opaqueDepthCopies = 0, bloomPasses = 0;
     unsigned particleSprites = 0, particleDrawCalls = 0;
     unsigned sceneDraws=0, culledDraws=0, culledSprites=0;
@@ -526,6 +541,9 @@ struct Statistics {
     unsigned hairGrooms = 0, hairSegments = 0;
     // Material batches drawn with 64-bit texture handles instead of bound texture units.
     unsigned bindlessBatches = 0;
+    // DX12 records physical ExecuteIndirect calls in indirectDraws and the
+    // logical draws they contain here. Lanes include the caller.
+    unsigned indirectCommands = 0, workerCommandLists = 0, commandRecordingLanes = 0;
     // The sun was traced against the reflection proxies this frame.
     bool rayTracedShadows = false;
     // True when the screen-space gather fed last frame's bounce back this frame.
@@ -568,6 +586,9 @@ class Renderer {
     ~Renderer();
     Renderer(const Renderer &) = delete;
     Renderer &operator=(const Renderer &) = delete;
+    // Shared CPU pool. Submit only context-independent work and join before
+    // mutating borrowed input or destroying the renderer.
+    Jobs &preparationJobs();
     const Capabilities &capabilities() const;
     const ShaderCacheStatistics& shaderCacheStatistics() const;
     void warmupDeferredShaders(const std::function<void(const ShaderBuildProgress&)>& progress={});

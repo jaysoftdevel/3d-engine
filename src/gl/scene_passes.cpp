@@ -1,4 +1,5 @@
 #include "../internal.hpp"
+#include "../render_graph.hpp"
 
 namespace rf::gfx {
 
@@ -34,7 +35,7 @@ unsigned Renderer::Impl::drawTransparency(unsigned source) {
     // Custom shader replacements may omit this output, so keep the
     // compatibility draw for them. Particles already write their own mask.
     const bool maskNeeded=!transparentOrder.empty() &&
-        (settings().antiAliasing==AntiAliasing::TAA || motionTarget.fbo);
+        (settings().antiAliasing==AntiAliasing::TAA || settings().motionBlur!=Quality::Off);
     const bool inlineMask=maskNeeded && !customMaterialShader && caps.perAttachmentBlend;
     const auto outputs=[&](bool oit) {
         const unsigned targets[]{GL_COLOR_ATTACHMENT0,oit?GL_COLOR_ATTACHMENT0+1u:0u,
@@ -164,7 +165,7 @@ void Renderer::Impl::drawOpaqueScene(float farDistance) {
         std::ranges::any_of(lights,[](const Light& light) { return light.intensity>0.f && light.contactShadowReach>=.08f; }));
     const bool sampleDepth=contactDepthFbo && (rays || visibilityFbo || contacts);
     depthPrepassed = !compactScene && !settings().wireframe && !customMaterialShader &&
-        (sampleDepth || cameraOpaqueOrder.size()>=96u || terrainRequested || !scatterCommands.empty());
+        (sampleDepth || adaptiveCameraDepth || terrainRequested || !scatterCommands.empty());
     if (depthPrepassed) {
         gl.DrawBuffer(0);
         countDraws = false;
@@ -271,25 +272,40 @@ unsigned Renderer::Impl::lightOpaqueScene() {
     const bool timeBase=beginProfile(ProfilePass::BaseLighting);
     if (aoRaw.fbo) {
         const int w=std::max(1,width/2),h=std::max(1,height/2);
-        gl.UseProgram(aoProgram);
-        sampler(aoProgram, "depthMap", sceneDepth, 0);
-        sampler(aoProgram, "normalMap", sceneNormal, 1);
-        projectionTerms(aoProgram);
-        matrix(aoProgram, "view", view);
-        integer(aoProgram, "directions",effectSamples(settings().ambientOcclusion>=Quality::High?8:6,4));
-        integer(aoProgram, "steps",settings().ambientOcclusion>=Quality::High?5:3);
-        scalar(aoProgram, "radius", 1.55f);
-        fullscreen(aoProgram,aoRaw.fbo,w,h);
-        gl.UseProgram(aoBlurProgram);
-        sampler(aoBlurProgram, "depthMap", sceneDepth, 1);
-        sampler(aoBlurProgram, "normalMap", sceneNormal, 2);
-        projectionTerms(aoBlurProgram, false);
-        sampler(aoBlurProgram, "source", aoRaw.texture, 0);
-        gl.Uniform2f(uniform(aoBlurProgram, "direction"), 1.f/w, 0);
-        fullscreen(aoBlurProgram,aoA.fbo,w,h);
-        sampler(aoBlurProgram, "source", aoA.texture, 0);
-        gl.Uniform2f(uniform(aoBlurProgram, "direction"), 0, 1.f/h);
-        fullscreen(aoBlurProgram,aoB.fbo,w,h);
+        using I=graph::Image;
+        constexpr auto& plan=graph::occlusion;
+        auto buffer=[&](I slot)->TargetBuffer& {
+            return slot==I::Horizontal?aoA:aoRaw;
+        };
+        plan.execute([&](I stage) {
+            const auto& out=buffer(plan.storage(stage));
+            if (stage==I::Ao) {
+                gl.UseProgram(aoProgram);
+                sampler(aoProgram, "depthMap", sceneDepth, 0);
+                sampler(aoProgram, "normalMap", sceneNormal, 1);
+                projectionTerms(aoProgram);
+                matrix(aoProgram, "view", view);
+                integer(aoProgram, "directions",effectSamples(settings().ambientOcclusion>=Quality::High?8:6,4));
+                integer(aoProgram, "steps",settings().ambientOcclusion>=Quality::High?5:3);
+                scalar(aoProgram, "radius", 1.55f);
+                fullscreen(aoProgram,out.fbo,w,h);
+                return;
+            }
+            const bool horizontal=stage==I::Horizontal;
+            if (horizontal) {
+                gl.UseProgram(aoBlurProgram);
+                sampler(aoBlurProgram, "depthMap", sceneDepth, 1);
+                sampler(aoBlurProgram, "normalMap", sceneNormal, 2);
+                projectionTerms(aoBlurProgram, false);
+            }
+            const auto input=plan.storage(horizontal?I::Ao:I::Horizontal);
+            sampler(aoBlurProgram,"source",buffer(input).texture,0);
+            gl.Uniform2f(uniform(aoBlurProgram,"direction"),horizontal?1.f/w:0.f,horizontal?0.f:1.f/h);
+            fullscreen(aoBlurProgram,out.fbo,w,h);
+        });
+        stats.graphPasses+=plan.size();
+        ++stats.graphAliases;
+        stats.graphReusedBytes+=std::uint64_t(w)*h*2u;
     }
     if (samplesDirectLights()) {
         denoiseDirectLight();
@@ -300,7 +316,7 @@ unsigned Renderer::Impl::lightOpaqueScene() {
     sampler(lightingProgram, "depthMap", sceneDepth, 1);
     sampler(lightingProgram, "normalMap", sceneNormal, 2);
     sampler(lightingProgram, "surfaceMap", sceneSurface, 3);
-    sampler(lightingProgram, "aoMap", aoB.texture, 4);
+    sampler(lightingProgram, "aoMap", aoRaw.texture, 4);
     sampler(lightingProgram,"directRaw",sceneDirect,7);
     sampler(lightingProgram,"directFiltered",directHistory[directIndex].texture,8);
     integer(lightingProgram,"denoiseDirect",stats.directLightFiltered);
@@ -328,7 +344,7 @@ unsigned Renderer::Impl::lightOpaqueScene() {
     integer(lightingProgram,"hybridReflection",settings().reflections!=Quality::Off);integer(lightingProgram,"physicalLighting",physicalLighting);integer(lightingProgram,"customLighting",customMaterialShader);
     vector(lightingProgram,"groundColor",{environment.groundColor.r,environment.groundColor.g,environment.groundColor.b});
     integer(lightingProgram,"giMode",int(settings().globalIllumination));
-    const int occlusionMode=aoB.fbo?1:settings().ambientOcclusion==Quality::Low?2:0;
+    const int occlusionMode=aoRaw.fbo?1:settings().ambientOcclusion==Quality::Low?2:0;
     integer(lightingProgram, "occlusionMode", occlusionMode);
     integer(lightingProgram, "giSamples",
             (settings().globalIllumination == GlobalIllumination::ScreenSpace||settings().globalIllumination==GlobalIllumination::Hybrid)
@@ -342,6 +358,7 @@ unsigned Renderer::Impl::lightOpaqueScene() {
     vector(lightingProgram,"worldSun",normalized(environment.sunDirection));
     vector(lightingProgram,"worldSunColor",{environment.sunColor.r,environment.sunColor.g,environment.sunColor.b});
     scalar(lightingProgram,"worldSunIntensity",environment.sunIntensity);
+    scalar(lightingProgram,"wetDay",environment.daylightGrade.wetness*environment.daylightGrade.strength);
     vector(lightingProgram, "skyColor",
            {environment.skyColor.r, environment.skyColor.g, environment.skyColor.b});
     integer(lightingProgram,"lightingPass",0);

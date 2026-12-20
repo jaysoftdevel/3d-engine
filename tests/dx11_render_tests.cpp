@@ -1,4 +1,5 @@
 #include <frontier/platform.hpp>
+#include "camera_depth_tests.hpp"
 #include <frontier/renderer.hpp>
 #include "../src/dx11/overlay.hpp"
 
@@ -17,10 +18,10 @@ int main(int argc,char** argv) try {
     using namespace gfx;
     if (argc==2 && std::string_view(argv[1])=="--shaders-only") {
         for (auto entry:{"overlayVs","sceneVs","shadowVs","screenVs","resolveVs"})
-            require(bool(dx11::compile(entry,"vs_5_0")),"Vertex shader bytecode is missing");
+            require(!dx11::shaderCode(entry,"vs_5_0").empty(),"Vertex shader bytecode is missing");
         for (auto entry:{"overlayPs","scenePs","shadowPs","skyPs","resolvePs"})
-            require(bool(dx11::compile(entry,"ps_5_0")),"Pixel shader bytecode is missing");
-        std::cout<<"All Direct3D 11 shaders compiled with the Windows system compiler\n";
+            require(!dx11::shaderCode(entry,"ps_5_0").empty(),"Pixel shader bytecode is missing");
+        std::cout<<"All Direct3D 11 shaders verified\n";
         return 0;
     }
     Platform platform(true,320,180);
@@ -72,6 +73,7 @@ int main(int argc,char** argv) try {
     const auto& stats=renderer.statistics();
     require(stats.gpuTimingFrameId && stats.gpuMilliseconds>0.0,"Direct3D 11 timestamps did not resolve");
     renderer.check();
+    cameraDepthGraphicsTests(renderer,require);
     std::cout<<"Native Direct3D 11 hardware, uploads, depth stability, lighting, HUD and timestamps passed\n";
     return 0;
 } catch (const std::exception& error) {

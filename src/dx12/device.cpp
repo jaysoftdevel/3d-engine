@@ -1,7 +1,9 @@
 #include "device.hpp"
 #include "adapter_enumeration.hpp"
+#include "async_schedule.hpp"
 #include "upload_page_cache.hpp"
 #include "geometry_writes.hpp"
+#include "draw_bundles.hpp"
 #include "windows_version.hpp"
 
 #include <algorithm>
@@ -219,10 +221,17 @@ struct Device::Impl {
         std::chrono::steady_clock::time_point lastUsed{};
     };
     struct Batch {
+        struct ComputeSlot {
+            ComPtr<ID3D12CommandAllocator> allocator;
+            ComPtr<ID3D12GraphicsCommandList> list;
+        };
+        std::array<ComputeSlot,2> compute;
+        unsigned computeCount{};
         ComPtr<ID3D12CommandAllocator> allocator;
         std::vector<UploadPage> uploadPages;
         std::vector<ComPtr<ID3D12Resource>> retired;
         std::vector<unsigned> retiredDescriptors;
+        DrawBundles drawBundles;
         std::uint64_t fence{};
         std::uint64_t timingFrame{};
         unsigned timingPoints{};
@@ -237,6 +246,9 @@ struct Device::Impl {
     void collectTiming();
     void sampleMemory();
     void beginCommands();
+    bool prepareCompute();
+    void splitGraphics();
+    void waitCompute(std::uint64_t value);
     GeometryWrites<ID3D12Resource*> geometryWrites;
     void publishGeometry(std::span<ID3D12Resource* const> pages);
     void finishGeometryWrites();
@@ -250,6 +262,9 @@ struct Device::Impl {
     ComPtr<IDXGIAdapter3> memoryAdapter;
     ComPtr<ID3D12Device> gpu;
     ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandQueue> computeQueue;
+    ComPtr<ID3D12Fence> graphicsReady,computeReady;
+    ComputeTimeline timeline;
     ComPtr<IDXGISwapChain3> swap;
     ComPtr<ID3D12DescriptorHeap> shaderHeap,renderTargets;
     ComPtr<ID3D12GraphicsCommandList> list;
@@ -345,6 +360,13 @@ Device::Impl::Impl(HWND window,int initialWidth,int initialHeight,bool offscreen
     require(gpu->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,batches.front().allocator.Get(),nullptr,
         IID_PPV_ARGS(list.GetAddressOf())),"Create Direct3D 12 command list");
     require(list->Close(),"Close initial Direct3D 12 command list");
+
+    if (!prepareCompute()) {
+        for (auto& batch:batches) batch.compute={};
+        computeQueue.Reset();
+        graphicsReady.Reset();
+        computeReady.Reset();
+    }
 
     info.d3d12EnhancedBarriers=info.d3d12EnhancedBarriers && SUCCEEDED(list.As(&enhanced));
     ComPtr<ID3D12GraphicsCommandList4> rayList;
@@ -533,10 +555,33 @@ void Device::Impl::sampleMemory() {
     else localMemory={};
 }
 
+bool Device::Impl::prepareCompute() {
+    char option[2]{};
+    const bool configured=GetEnvironmentVariableA("JSD_D3D12_ASYNC_COMPUTE",option,2)==1;
+    if (configured && option[0]=='0') return false;
+    D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
+    if ((!configured || option[0]!='1') &&
+        (FAILED(gpu->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,&architecture,sizeof(architecture))) ||
+         architecture.UMA)) return false;
+    D3D12_COMMAND_QUEUE_DESC desc{};
+    desc.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if (FAILED(gpu->CreateCommandQueue(&desc,IID_PPV_ARGS(computeQueue.GetAddressOf()))) ||
+        FAILED(gpu->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(graphicsReady.GetAddressOf()))) ||
+        FAILED(gpu->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(computeReady.GetAddressOf())))) return false;
+    for (auto& batch:batches) for (auto& slot:batch.compute) {
+        if (FAILED(gpu->CreateCommandAllocator(desc.Type,IID_PPV_ARGS(slot.allocator.GetAddressOf()))) ||
+            FAILED(gpu->CreateCommandList(0,desc.Type,slot.allocator.Get(),nullptr,
+                IID_PPV_ARGS(slot.list.GetAddressOf()))) || FAILED(slot.list->Close())) return false;
+    }
+    return true;
+}
+
 void Device::Impl::beginCommands() {
     if (recording) return;
     auto& batch=batches[batchIndex];
     wait(batch.fence);
+    batch.drawBundles.reclaim();
+    batch.computeCount=0;
     // Collect results before resetting a command slot that owns their query range.
     if (batch.timingPoints==timingPointCount) collectTiming();
     batch.timingFrame=0;
@@ -551,8 +596,61 @@ void Device::Impl::beginCommands() {
     recording=true;
 }
 
+// A cut between dependent phases keeps the direct allocator, uploads,
+// timestamp range, bundles and deferred releases in their original frame.
+void Device::Impl::splitGraphics() {
+    finishGeometryWrites();
+    require(list->Close(),"Close Direct3D 12 scene phase");
+    ID3D12CommandList* lists[]{list.Get()};
+    queue->ExecuteCommandLists(1,lists);
+    require(list->Reset(batches[batchIndex].allocator.Get(),nullptr),"Continue Direct3D 12 scene");
+}
+
+void Device::Impl::waitCompute(std::uint64_t value) {
+    require(queue->Wait(computeReady.Get(),value),"Order graphics after compute");
+}
+
+bool Device::supportsAsyncCompute() const noexcept { return impl->computeQueue.Get()!=nullptr; }
+bool Device::canOverlapScene() const noexcept {
+    return supportsAsyncCompute() && impl->recording && impl->outputActive &&
+        !impl->batches[impl->batchIndex].computeCount;
+}
+ID3D12GraphicsCommandList* Device::beginCompute() {
+    auto& batch=impl->batches[impl->batchIndex];
+    if (!supportsAsyncCompute() || !impl->recording || batch.computeCount>=batch.compute.size())
+        throw std::logic_error("No free Direct3D 12 compute slot in this frame");
+    auto& slot=batch.compute[batch.computeCount++];
+    // beginCommands retired this frame slot through the final direct fence.
+    require(slot.allocator->Reset(),"Reset Direct3D 12 compute allocator");
+    require(slot.list->Reset(slot.allocator.Get(),nullptr),"Reset Direct3D 12 compute list");
+    return slot.list.Get();
+}
+
+void Device::dispatchAsync() {
+    auto& state=*impl;
+    auto& batch=state.batches[state.batchIndex];
+    auto* list=batch.compute.at(batch.computeCount-1u).list.Get();
+    require(list->Close(),"Close Direct3D 12 compute phase");
+    state.splitGraphics();
+    state.timeline.launch([&](std::uint64_t serial) {
+        require(state.queue->Signal(state.graphicsReady.Get(),serial),"Publish compute inputs");
+        require(state.computeQueue->Wait(state.graphicsReady.Get(),serial),"Order compute after graphics");
+        ID3D12CommandList* lists[]{list};
+        state.computeQueue->ExecuteCommandLists(1,lists);
+        require(state.computeQueue->Signal(state.computeReady.Get(),serial),"Publish compute output");
+    },[&](std::uint64_t prior) { state.waitCompute(prior); });
+}
+
+void Device::joinCompute() {
+    if (!impl->timeline.pending()) return;
+    impl->splitGraphics();
+    impl->timeline.join([this](std::uint64_t value) { impl->waitCompute(value); });
+}
+
 void Device::Impl::submit(bool waitForGpu) {
     if (recording) {
+        // Also cover an interrupted render before recycling frame storage.
+        timeline.join([this](std::uint64_t value) { waitCompute(value); });
         finishGeometryWrites();
         require(list->Close(),"Close Direct3D 12 command list");
         ID3D12CommandList* lists[]{list.Get()};
@@ -852,6 +950,11 @@ void Device::retire(ComPtr<ID3D12Resource> resource,Descriptor descriptor) {
     auto& batch=state.batches[slot];
     if (resource) batch.retired.push_back(std::move(resource));
     if (descriptor) batch.retiredDescriptors.push_back(descriptor.index);
+}
+
+DrawBundles& Device::drawBundles() {
+    impl->beginCommands();
+    return impl->batches[impl->batchIndex].drawBundles;
 }
 
 Upload Device::allocateUpload(std::size_t bytes,std::size_t alignment) {

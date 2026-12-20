@@ -39,8 +39,8 @@ void Renderer::Impl::releaseTargets() {
     destroy(reservoirHistory);
     reservoirLights.clear();
     previousReservoirLightCount=0;
-    for (auto *t : {&aoRaw, &aoA, &aoB, &lit, &dof, &display, &edges, &weights, &fogTarget, &fogScattering, &aerialTarget,
-                    &motionTarget, &speedEffectsTarget})
+    for (auto *t : {&aoRaw, &aoA, &lit, &display, &edges, &weights, &fogTarget, &fogScattering, &aerialTarget,
+                    &postScratch[0], &postScratch[1]})
         destroy(*t);
     for (auto &t : directHistory)destroy(t);directHistoryValid=false;
     releaseLightingHistory();
@@ -174,13 +174,10 @@ void Renderer::Impl::allocate() {
         const int halfWidth=std::max(1,w/2),halfHeight=std::max(1,h/2);
         aoRaw = target(0x822D,0x1903,halfWidth,halfHeight);
         aoA = target(0x822D,0x1903,halfWidth,halfHeight);
-        aoB = target(0x822D,0x1903,halfWidth,halfHeight);
     }
     if (!compactScene) lit = target();
     const bool temporalAA=settings().antiAliasing==AntiAliasing::TAA;
     const auto [postWidth,postHeight]=postDimensions();
-    if (settings().depthOfField != Quality::Off)
-        dof = target(GL_RGBA16F,GL_RGBA,postWidth,postHeight);
     display = target(temporalAA?GL_RGBA16F:GL_RGBA8,GL_RGBA,postWidth,postHeight);
     gl.GenFramebuffers(1, &transparentFbo);
     gl.BindFramebuffer(GL_FRAMEBUFFER, transparentFbo);

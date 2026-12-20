@@ -151,7 +151,12 @@ SceneState::SceneState(Device& device,const GraphicsSettings& settings,const Ren
     const bool warmReflections=eager || settings.reflections!=Quality::Off;
     const bool warmOpaqueMotion=eager || needsMotionPipelines(settings);
     const unsigned meshCount=settings.wireframe?16u:8u;
-    const unsigned planned=14u+meshCount*5u/2u+static_cast<unsigned>(particlePipelines.size())+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
+    const bool shadowTiles=gpu.supportsAsyncCompute() &&
+        SUCCEEDED(gpu.device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&waves,sizeof(waves))) &&
+        waves.WaveOps && waves.WaveLaneCountMin<=32u && waves.WaveLaneCountMax>=32u;
+    const unsigned planned=14u+(gpu.supportsAsyncCompute()?2u:0u)+(shadowTiles?1u:0u)+
+        meshCount*5u/2u+static_cast<unsigned>(particlePipelines.size())+
         (warmShadows?static_cast<unsigned>(shadowPipelines.size()):0u)+
         (warmReflections?static_cast<unsigned>(reflectionSurfacePipelines.size()):0u)+
         (warmOpaqueMotion?meshCount/2u:0u)+
@@ -166,6 +171,24 @@ SceneState::SceneState(Device& device,const GraphicsSettings& settings,const Ren
     fog.CS=bytecode(integrateFogCs);
     integrateFog=cache.create("fog-integration",fog,rootKey);
     progress();
+    if (gpu.supportsAsyncCompute()) {
+        try {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC compute{};
+            compute.pRootSignature=root.Get();
+            compute.CS=bytecode(ambientOcclusionCs);
+            computeOcclusion=cache.create("ambient-occlusion-compute",compute,rootKey);
+            compute.CS=bytecode(particleSetupCs);
+            computeParticles=cache.create("particle-setup-compute",compute,rootKey);
+            if (shadowTiles) {
+                compute.CS=bytecode(shadowBoundsCs);
+                computeShadowBounds=cache.create("shadow-bounds-wave32",compute,rootKey);
+            }
+        } catch (const std::exception& e) {
+            if (FAILED(gpu.device()->GetDeviceRemovedReason())) throw;
+            std::fprintf(stderr,"Using serial shader fallback for unavailable compute pipelines. %s\n",e.what());
+        }
+        progress();
+    }
     sky=makePipeline(*this,"sky",bytecode(fullscreenVs),bytecode(skyPs),hdrFormat,Depth::Sky);
     progress();
     bloomPrefilter=makePipeline(*this,"bloom-prefilter",bytecode(fullscreenVs),bytecode(bloomPrefilterPs),hdrFormat,Depth::Off);
@@ -302,7 +325,8 @@ void SceneState::prepareConfiguredPipelines(const GraphicsSettings& settings) {
             dxrSurface=false;
         };
         warm(false);
-        if (settings.worldRayShadows && settings.shadows>=Quality::High) warm(true);
+        if (settings.worldRayShadows &&
+            (settings.shadows>=Quality::High || settings.textureQuality!=TextureQuality::Lowest)) warm(true);
         if (settings.worldRayReflections && !dxrBlocked && settings.reflections>=Quality::High)
             prepareWaveDepth();
     }
@@ -385,6 +409,8 @@ SceneState::~SceneState() {
         scene.release(gpu);
         preview.release(gpu);
         froxels.release(gpu);
+        particleAxes.release(gpu);
+        shadowBounds.release(gpu);
         if (temporal.motion.color) gpu.retire(std::move(temporal.motion.color),temporal.motion.srv);
         for (auto& history:temporal.history)
             if (history.color) gpu.retire(std::move(history.color),history.srv);

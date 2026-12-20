@@ -1,6 +1,7 @@
 #pragma once
 
 #include <frontier/renderer.hpp>
+#include "camera_depth_tests.hpp"
 #include <cmath>
 #include <utility>
 
@@ -57,6 +58,7 @@ void pavementFilmGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
 
 template<class Check>
 void sceneEffectsGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
+    rf::gfx::cameraDepthGraphicsTests(renderer,check);
     pavementFilmGraphicsTests(renderer,check);
     using namespace rf;
     using namespace rf::gfx;
@@ -252,6 +254,34 @@ void sceneEffectsGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     check(renderer.statistics().bloomPasses==2 && coloredHalo>=8 &&
         std::abs(int(exact.rgba[0])-int(scattered.rgba[0]))<=2,
         "HDR scatter preserves emitter color and confines the halo to two reduced-resolution passes");
+    // At 70% peak metering the blue emitter never crossed this knee.
+    // Check an unsaturated surface and the blue falloff outside the lens.
+    const auto previousThreshold=settings.bloomThreshold;
+    settings.bloom=Quality::Ultra;
+    settings.bloomThreshold=1.5f;
+    renderer.setSettings(settings);
+    const auto signal=[&](float gain) {
+        Environment dark;
+        dark.skyColor=dark.groundColor={0,0,0,1};
+        dark.sunIntensity=dark.ambientIntensity=dark.fogDensity=0.f;
+        dark.bloomScale=gain;
+        renderer.resetHistory(true);
+        renderer.begin({{0,0,-4},{0,0,1},58,.08f},dark);
+        Material lens;
+        lens.albedo={0,0,0,1};
+        lens.emissive={.008f,.076f,1.64f,1};
+        renderer.submit({mesh,{{0,0,1},{.8f,.8f,.08f}},lens});
+        renderer.end();
+        return renderer.captureRgba();
+    };
+    const auto unlitHalo=signal(0.f),blueHalo=signal(1.f);
+    unsigned bluePixels=0;
+    for (std::size_t i=0;i<blueHalo.rgba.size();i+=4)
+        bluePixels+=unlitHalo.rgba[i+2]<16 && blueHalo.rgba[i+2]>unlitHalo.rgba[i+2]+4 &&
+            blueHalo.rgba[i+2]>blueHalo.rgba[i]+3;
+    check(bluePixels>=8 && blueHalo.rgba[2]<=unlitHalo.rgba[2]+2 && renderer.statistics().bloomPasses==2,
+        "Max bloom admits saturated blue light without fogging a black background or adding a pass");
+    settings.bloomThreshold=previousThreshold;
     settings.stochasticLighting=false;
     settings.bloom=Quality::Off;
     renderer.setSettings(settings);

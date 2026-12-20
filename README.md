@@ -1,4 +1,4 @@
-# JSD Game Engine 0.5.141
+# JSD Game Engine 0.5.146
 
 The OpenGL frame coordinator lives in `src/pipeline.cpp`. Its render targets,
 draw preparation, scene passes, resolve and readback are in `src/gl`. The
@@ -6,12 +6,22 @@ Direct3D 12 implementation under `src/dx12` has separate modules for frame
 targets, scene passes, pipeline setup, lighting and resource streaming. Its
 HLSL entry point includes the shader stages from `src/dx12/shaders`.
 
-In 0.5.138 OpenGL shares instance data across compatible draws and writes
-the temporal mask while shading built-in transparent materials. Custom
-material shaders retain a separate mask pass. Direct3D 12 can blend screen
-reflections and ambient occlusion in one draw. The depth prepass for contact
-shadows runs only when a nearby receiver and a relevant light are present.
-Direct3D 11 draws the sky behind opaque geometry using the existing depth buffer.
+The image graph in `src/render_graph.hpp` compiles pass dependencies, rejects
+cycles and reuses equal-format, equal-size images after their last read. It
+orders the OpenGL scene, AO and post chains, the DX11 scene and the DX12
+post chain. Resource histories, vendor SDK boundaries and cross-queue state
+remain explicit. Ordered GL attachment writes have implicit visibility.
+DX11 unbinds attachments before sampling and DX12 emits transitions.
+
+The depth pass uses estimated solid coverage and vertex cost. Contact shadows
+and other required depth consumers still take priority. GL shares packed
+instances across passes and writes the temporal mask in built-in transparent
+materials. DX11 uses a bounded group of large occluders. DX12 can reuse one
+indirect argument stream for depth and color. The graphics queue still draws
+triangles while compute can prepare particles, evaluate AO, integrate shadowed
+fog and reduce near-cascade depth bounds. Set `JSD_D3D12_ASYNC_COMPUTE=0`,
+`JSD_D3D12_INDIRECT=0` or `JSD_D3D12_BUNDLES=0` before device creation to
+disable individual paths for profiling.
 
 Use `ParticleStyle::PrelitRain` for inexpensive streaks with caller-supplied
 linear color and opacity. The renderer still tests scene depth. Use
@@ -61,6 +71,32 @@ scene resolves temporal history before metering, bloom and tone mapping.
 `Platform::graphicsDriver()` reports the active renderer on either platform.
 `Platform::graphicsAdapters()` also reports Windows DXGI adapter capabilities.
 For the Godot and Bevy source references, see [renderer notices](licenses/Renderer-upstream-MIT.txt).
+
+### Built-in shader artifacts
+
+The Windows build embeds DXIL from DXC. The separate Direct3D 11 SDK build
+embeds ten Shader Model 5 DXBC stages. A host executable invokes the Windows
+SDK compiler. Cross builds without a Windows emulator use the system compiler
+at runtime. Select this compatibility path with
+`-DJSD_DX11_RUNTIME_COMPILER=ON`.
+
+On Linux, CMake looks for a native shaderc shared library. With
+`-DJSD_GL_SPIRV=AUTO` (the default), a host catalogue expands the same
+source strings and common lighting fragments used by the renderer.
+The build compiles them to OpenGL SPIR-V, matches interstage locations and
+embeds the modules and uniform table. The GL driver still specializes and
+links programs. Custom shaders, bindless vendor extensions and rejected
+specializations use GLSL. Shaderc is only needed during the build.
+
+* Use `-DJSD_GL_SPIRV=ON` to require offline compilation in CI.
+* Use `-DJSD_SHADERC=/path/to/libshaderc.so.1` to select the host library.
+* Use `-DJSD_GL_SPIRV=OFF` for a source-only build, or set the environment
+  variable `JSD_GL_SPIRV=0` to compare the GLSL path on an existing build.
+
+Mesa 25.0 can crash when exporting program binaries for SPIR-V shaders.
+The engine uses cached GLSL on Mesa when program serialization is active.
+For driver validation, set `JSD_SHADER_CACHE=0` to test direct SPIR-V
+specialization on Mesa without saving a program binary.
 
 The boost pass combines variable-length radial blur with a vignette and animated peripheral streaks.
 A screen-space subject ellipse keeps the vehicle or cockpit sharp by sampling the resolved HDR

@@ -1,7 +1,10 @@
 #include "../internal.hpp"
+#ifdef JSD_GL_SPIRV
+#include "spirv.hpp"
+#endif
 #include "../../third_party/smaa/Textures/SearchTex.h"
 #include "../smaa_area.hpp"
-#include "../smaa_shader.hpp"
+#include "../smaa_stages.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -21,6 +24,9 @@ void Renderer::Impl::schedule(ShaderProgram& pass,bool active,std::string vertex
 }
 void Renderer::Impl::scheduleCompute(ShaderProgram& pass,std::string source) {
     pass.prepare(gl,[this,source=std::move(source)] {
+#ifdef JSD_GL_SPIRV
+        if (const auto p=detail::spirv::load(*this,{},source)) return p;
+#endif
         const auto program=programCache->getCompute(source,[&]{return linkCompute(source);});
         uniforms.erase(program);
         return program;
@@ -57,6 +63,9 @@ unsigned Renderer::Impl::linkCompute(const std::string& source) {
 }
 unsigned Renderer::Impl::program(const std::string &vs, const std::string &fs, const char *tcs,
                                  const char *tes) {
+#ifdef JSD_GL_SPIRV
+    if (const auto p=detail::spirv::load(*this,vs,fs,tcs,tes)) return p;
+#endif
     const auto program=programCache->get(vs,fs,tcs,tes,[&]{return linkProgram(vs,fs,tcs,tes);});
     uniforms.erase(program);return program;
 }
@@ -132,32 +141,11 @@ unsigned Renderer::Impl::linkProgram(const std::string& vs,const std::string& fs
 
 void Renderer::Impl::initializeSmaa() {
     const bool smaa=settings().antiAliasing==AntiAliasing::SMAA;
-    std::string common = "#version 460 core\n#define SMAA_GLSL_3\n#define SMAA_PRESET_ULTRA\nuniform vec4 "
-                         "rtMetrics;\n#define SMAA_RT_METRICS rtMetrics\n";
-    auto vertex = [&](const std::string &outputs, const std::string &body) {
-        return common + "#define SMAA_INCLUDE_PS 0\n" + smaaReference + "\n" + outputs +
-               "\nvoid "
-               "main(){texcoord=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(texcoord*2.-1.,0,1)"
-               ";" +
-               body + "}\n";
-    };
-    auto fragment = [&](const std::string &inputs, const std::string &body) {
-        return common + "#define SMAA_INCLUDE_VS 0\n" + smaaReference + "\n" + inputs + "\nvoid main(){" +
-               body + "}\n";
-    };
-    schedule(smaaEdgeProgram,smaa,vertex("out vec2 texcoord;out vec4 offsets[3];", "SMAAEdgeDetectionVS(texcoord,offsets);"),
-                fragment("in vec2 texcoord;in vec4 offsets[3];uniform sampler2D source;out vec4 color;",
-                         "color=vec4(SMAAColorEdgeDetectionPS(texcoord,offsets,source),0,1);"));
-    schedule(smaaWeightProgram,smaa,vertex("out vec2 texcoord;out vec2 pixcoord;out vec4 offsets[3];",
-                                       "SMAABlendingWeightCalculationVS(texcoord,pixcoord,offsets);"),
-                                fragment("in vec2 texcoord;in vec2 pixcoord;in vec4 offsets[3];uniform "
-                                         "sampler2D edgesTex,areaTex,searchTex;out vec4 color;",
-                                         "color=SMAABlendingWeightCalculationPS(texcoord,pixcoord,offsets,"
-                                         "edgesTex,areaTex,searchTex,vec4(0));"));
-    schedule(smaaBlendProgram,smaa,
-        vertex("out vec2 texcoord;out vec4 offsets;", "SMAANeighborhoodBlendingVS(texcoord,offsets);"),
-        fragment("in vec2 texcoord;in vec4 offsets;uniform sampler2D source,blendTex;out vec4 color;",
-                 "color=SMAANeighborhoodBlendingPS(texcoord,offsets,source,blendTex);"));
+    ShaderProgram* stages[]{&smaaEdgeProgram,&smaaWeightProgram,&smaaBlendProgram};
+    unsigned stage=0;
+    shader::smaaStages([&](std::string vertex,std::string fragment) {
+        schedule(*stages[stage++],smaa,std::move(vertex),std::move(fragment));
+    });
     gl.PixelStorei(0x0CF5, 1);
     smaaArea = texture(160, 560, 0x822B, 0x8227, GL_UNSIGNED_BYTE, smaaAreaBytes);
     smaaSearch = texture(64, 16, 0x8229, 0x1903, GL_UNSIGNED_BYTE, searchTexBytes);

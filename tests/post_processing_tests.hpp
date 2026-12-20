@@ -175,6 +175,39 @@ void postProcessingGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
           "the display shoulder preserves distinct bright neutral values");
     check(orange[0]>orange[1] && orange[1]>orange[2],
           "a bright warm emitter retains color separation at the display gamut boundary");
+    // Measure the resolved image, including the actual user controls. Run
+    // without auto exposure so the chart cannot compensate for its own grade.
+    const Color shadow{.040f,.040f,.040f,1}, gray{.18f,.18f,.18f,1}, sky{.14f,.22f,.26f,1};
+    const auto ungraded=centerChip(shadow);
+    const auto passes=renderer.statistics().postPasses;
+    env.daylightGrade={1.f,0.f,0.f};
+    const auto black=centerChip({0,0,0,1});
+    const auto shade=centerChip(shadow),litGray=centerChip(gray),drySky=centerChip(sky);
+    check(black[0]==0 && black[1]==0 && black[2]==0 && shade[1]>8 && shade[1]+4<ungraded[1] &&
+          litGray[0]>litGray[1] && litGray[1]>litGray[2],"Daylight toe retains detail and separates sunlit midtones");
+    int last=-1;
+    for (const float v:{.005f,.017f,.04f,.09f,.18f,.30f,.57f,1.0f,1.6f,3.8f,9.f}) {
+        const auto level=centerChip({v,v,v,1});
+        check(level[1]>last,"Daylight grayscale ramp stays monotonic through the shoulder");
+        last=level[1];
+    }
+    env.daylightGrade.wetness=1.f;
+    const auto wetSky=centerChip(sky);
+    check(int(wetSky[1])-wetSky[2]>int(drySky[1])-drySky[2]+2,
+          "Wet daylight separates the aqua reflection from the dry sky");
+    env.daylightGrade={1.f,0.f,1.f};
+    const auto gold=centerChip(gray);
+    check(int(gold[0])-gold[2]>int(litGray[0])-litGray[2]+5 && renderer.statistics().postPasses==passes,
+          "Low sunlight warms neutral material within the existing resolve");
+    chart.saturation=0.f;
+    renderer.setSettings(chart);
+    const auto mono=centerChip(sky);
+    check(mono[0]==mono[1] && mono[1]==mono[2],"Monochrome calibration overrides scene tint");
+    chart.saturation=1.f;
+    renderer.setSettings(chart);
+    env.daylightGrade={0.f,1.f,1.f};
+    check(centerChip(shadow)==ungraded,"A disabled grade is an exact bypass even on a wet street");
+    env.daylightGrade={};
     chart.textureQuality=TextureQuality::Low;
     chart.bloomThreshold=1.f;
     chart.bloomStrength=.36f;
@@ -202,6 +235,21 @@ void postProcessingGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
           "Ultra uses the extended scatter footprint without adding a full-screen pass");
     check(bloomFrame(Quality::Ultra,0.f).rgba==bloomFrame(Quality::Off,0.f).rgba,
           "Ultra leaves sub-threshold scene colors unchanged");
+    const auto oldChart=chart;
+    chart.volumetricFog=Quality::Medium;
+    chart.fogDensity=.012f;
+    bloomFrame(Quality::High,4.f);
+    const auto nativeStats=renderer.statistics();
+    check(nativeStats.graphAliases==1 && nativeStats.bloomPasses==2 &&
+          nativeStats.graphReusedBytes==std::uint64_t(nativeStats.renderWidth)*nativeStats.renderHeight*2u,
+          "fog and bloom reuse a single half-resolution color attachment");
+    chart.renderScale=.65f;
+    chart.upscaler=Upscaler::Temporal;
+    bloomFrame(Quality::High,4.f);
+    check(renderer.statistics().graphAliases==0 && renderer.statistics().bloomPasses==2 &&
+          renderer.statistics().renderWidth<renderer.statistics().outputWidth,
+          "temporal reconstruction separates the lower-resolution fog buffer from bloom");
+    chart=oldChart;
     // The solar disc projects left of centre. Measure the opposite half, beyond
     // the local blur footprint. A bright obstruction keeps HDR radiance high so
     // the depth test alone must reject the displaced lens reflection.
@@ -334,6 +382,21 @@ void postProcessingGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
           "boost restores the resolved HDR subject ahead of lens blur");
     speedFrame({});
     check(!renderer.statistics().speedEffectsApplied,"speed effects stop after the input returns to zero");
+    // The lens consumes the shutter output before boost reuses it. The
+    // subject and the sharp input must survive the second write.
+    speedSettings.motionBlur=Quality::High;
+    speedSettings.motionBlurStrength=1.f;
+    speedSettings.renderScale=1.f;
+    env.motionBlurScale=1.f;
+    renderer.setSettings(speedSettings);
+    speedFrame(subjectBoost);
+    const auto reused=speedFrame(subjectBoost);
+    const auto& graphStats=renderer.statistics();
+    check(graphStats.graphAliases>=1 && graphStats.graphPasses>=5 &&
+          graphStats.graphReusedBytes>=std::uint64_t(reused.width)*reused.height*8u &&
+          changed(reused,restored)<8,"HDR scratch alias keeps the sharp subject and lens result intact");
+    speedFrame({});
+    check(renderer.statistics().graphAliases==0,"removing boost does not alias simultaneously live filters");
     renderer.destroyMesh(box);
 
     // A single UI region with an image, a shape over it, and a later image over the shape.

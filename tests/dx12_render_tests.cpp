@@ -1,4 +1,5 @@
 #include "surface_damage_tests.hpp"
+#include "camera_depth_tests.hpp"
 #include "mesh_streaming_tests.hpp"
 #include "texture_mip_tests.hpp"
 #include "low_beam_tests.hpp"
@@ -839,6 +840,7 @@ int main() {
         cityRayQueryTest(platform,renderer);
         rf::gfx::meshStreamingBudgetTests(renderer,require);
         rf::gfx::lowBeamGraphicsTests(renderer,require);
+        rf::gfx::cameraDepthGraphicsTests(renderer,require);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Direct3D 12 render test failed: " << error.what() << '\n';

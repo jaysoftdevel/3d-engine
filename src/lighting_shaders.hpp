@@ -207,7 +207,35 @@ float blockerDepth(SunSample s,float footprint){
  }
  return metres/max(hits,1.);
 }
+// A hardware comparison shares one reference across four different
+// depths. On curved panels that can leave stripes. For tight penumbrae
+// gather the same sixteen texels, following the receiver at each centre.
+float contactSun(SunSample s,float radius){
+ vec2 size=vec2(textureSize(shadowMap,0));
+ vec2 p=s.coordinate*size-.5;
+ vec2 start=floor(p)-1.;
+ float width=clamp(1.05+.56*radius/s.texel,1.56,2.);
+ float sum=0.,total=0.;
+ for(int y=0;y<4;y+=2)for(int x=0;x<4;x+=2){
+  vec2 origin=start+vec2(x,y);
+  vec4 depths=textureGather(shadowMap,(origin+1.)/size);
+  vec4 dx=origin.x-p.x+vec4(0,1,1,0),dy=origin.y-p.y+vec4(1,1,0,0);
+  vec4 weights=max(vec4(0),1.-(dx*dx+dy*dy)/(width*width));
+  weights*=weights;
+  vec4 reference=s.reference+dx*(s.depthGradient.x/size.x)+dy*(s.depthGradient.y/size.y);
+  float band=.003*s.depthScale;
+  sum+=dot(weights,smoothstep(-band,band,depths-reference));
+  total+=dot(weights,vec4(1.));
+ }
+ return sum/total;
+}
 float filterSun(SunSample s,float radius,int count){
+ float contact=0.,blend=1.;
+ if(count==16&&radius<2.*s.texel){
+  contact=contactSun(s,radius);
+  blend=smoothstep(1.75,2.,radius/s.texel);
+  if(blend==0.)return contact;
+ }
  float value=0.;
  float spread=radius*kernelScale(count);
  for(int i=0;i<16;i++){
@@ -216,7 +244,7 @@ float filterSun(SunSample s,float radius,int count){
   vec2 uv=shadowTap(s,offset);
   value+=texture(shadowPcf,vec3(uv,s.reference+dot(s.depthGradient,uv-s.coordinate)));
  }
- return value/float(count);
+ return mix(contact,value/float(count),blend);
 }
 float shadow(vec3 n,out float nearWeight){
  nearWeight=0.;
@@ -334,21 +362,28 @@ float mappedLocalVisibility(int index,vec3 p,vec3 n,vec3 lightOffset,out float m
 float directHash(uvec2 p){uint v=p.x*1664525u+p.y*1013904223u+uint(stochasticFrame)*747796405u;v^=v>>16u;v*=2246822519u;return float(v>>8u)/16777216.;}
 float contactVisibility(vec3 n,vec3 ray,float limit,int steps){
  if(contactShadows==0||limit<.08)return 1.;
- vec3 start=P+n*.026;float visibility=1.;
+ // One continuous first hit per light. Never march through a foreground
+ // depth discontinuity to find a second silhouette behind it.
+ vec4 origin=contactVP*vec4(P+n*.022,1),slope=contactVP*vec4(ray,0);
+ float lastT=0.,lastGap=0.;
  for(int i=1;i<=12;i++){if(i>steps)break;
-  float fraction=float(i)/float(steps+1),t=limit*fraction*(.48+.52*fraction);
-  vec4 clip=contactVP*vec4(start+ray*t,1);
-  if(clip.w<=0.)break;vec3 uv=clip.xyz/clip.w*.5+.5;
-  if(any(lessThan(uv.xy,vec2(.002)))||any(greaterThan(uv.xy,vec2(.998))))break;
-  float d=texture(contactDepth,uv.xy).r;if(d>=.999999)continue;
+  float fraction=float(i)/float(steps),t=limit*fraction*(.65+.35*fraction);
+  vec4 clip=origin+slope*t;
+  if(clip.w<=.002)break;
+  vec3 uv=clip.xyz/clip.w*.5+.5;
+  float border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
+  if(border<=0.)break;
+  float d=textureLod(contactDepth,uv.xy,0.).r;if(d>=.999999)break;
   vec4 actual=contactInvVP*vec4(uv.xy*2.-1.,d*2.-1.,1);
-  float gap=clip.w-1./actual.w;
-  float edge=smoothstep(.003,.035,min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y)));
-  float thickness=.11+t*.024;
-  float blocked=smoothstep(.021,.047,gap)*(1.-smoothstep(thickness,thickness*1.8,gap))*edge;
-  visibility=min(visibility,1.-blocked*(1.-.64*fraction));
-  if(visibility<.18)break;
- }return visibility;
+  float gap=clip.w-1./max(.00001,actual.w);
+  if(gap<=.021){lastT=t;lastGap=gap;continue;}
+  float thickness=.080+.08*t+min(.060,.80*(t-lastT));
+  if(gap>=1.75*thickness)break;
+  float crossing=mix(lastT,t,clamp((.021-lastGap)/max(.0001,gap-lastGap),0.,1.));
+  float hit=1.-smoothstep(thickness,1.75*thickness,gap);
+  float support=1.-smoothstep(.04,1.,crossing/limit);
+  return 1.-.84*hit*support*smoothstep(.002,.027,border);
+ }return 1.;
 }
 vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
  localVisibility=0.;
@@ -555,7 +590,7 @@ void materialLayers(inout vec3 base,inout float r,inout float metal,vec3 n,float
   float pixelSize=max(length(dFdx(P)),length(dFdy(P)))*shadingFootprint;
   WaterFilm water;
   if(surfaceWaterFilm==2){
-   water=detailedPavement(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness,pixelSize);
+   water=detailedPavement(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness,pixelSize,sun.y);
    pavementPool=water.pooling;
   }else water=layeredWater(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness);
   base*=1.-water.darkening;

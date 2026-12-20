@@ -1,3 +1,4 @@
+#include "focus_shaders.hpp"
 #include <string>
 #include "advanced_shaders.hpp"
 #include "internal.hpp"
@@ -14,30 +15,7 @@ void Renderer::Impl::initializeAdvanced() {
     const bool meter=settings().autoExposure || settings().localExposure>0.f;
     const bool driving=warmup==ShaderWarmup::Driving && !minimalFrame();
     schedule(focusProgram,(settings().depthOfField!=Quality::Off && settings().autoFocus) || driving,
-        shader::fullscreen, R"GLSL(#version 460 core
-in vec2 texcoord;out vec4 outputColor;
-uniform sampler2D depthMap,previous;
-uniform vec2 pixel,depthTerms;
-uniform float farDistance,dt,speed;
-uniform int valid;
-void main(){
-    float values[9];int count=0;
-    vec2 spacing=max(pixel*3.,vec2(.011,.016));
-    for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
-        float d=texture(depthMap,vec2(.5)+vec2(x,y)*spacing).r;
-        if(d<.999999)values[count++]=clamp(depthTerms.y/(d*2.-1.+depthTerms.x),.2,farDistance);
-    }
-    for(int i=1;i<count;i++)for(int j=i;j>0;j--)
-        if(values[j]<values[j-1]){float temp=values[j];values[j]=values[j-1];values[j-1]=temp;}
-    float target=count>=3?values[count/2]:farDistance;
-    float old=texture(previous,vec2(.5)).r;
-    float focus=target;
-    if(valid!=0){
-        float blend=1.-exp(-speed*dt*1.15);
-        focus=abs(target-old)<max(.012,old*.0025)?old:1./mix(1./max(.2,old),1./target,blend);
-    }
-    outputColor=vec4(focus,0,0,1);
-})GLSL");
+        shader::fullscreen, shader::focusFragment);
     schedule(fogProgram,fog,shader::fullscreen, lighting::volumeFog);
     schedule(fogCompositeProgram,fog,shader::fullscreen,lighting::fogComposite);
     schedule(aerialProgram,true,shader::fullscreen,lighting::aerialFragment);
@@ -56,24 +34,7 @@ void main(){
     schedule(brdfProgram,true,shader::fullscreen, advanced::brdf);
     // Built-in materials write coverage inline. Link the fallback only for
     // a custom material shader or an explicitly requested full warmup.
-    schedule(reactiveProgram,false,shader::meshVertex, std::string(R"GLSL(#version 460 core
-in vec2 texcoord;in vec4 tint;in vec3 N,P;
-uniform sampler2D albedoMap;uniform int textured,alphaMode;uniform float textureScale;uniform vec3 eye;
-layout(location=2)out vec4 reactive;
-)GLSL") + shader::grazingTransmission + R"GLSL(
-void main(){
- vec3 normal=normalize(N),toward=normalize(eye-P);
- float opacity=clamp(tint.a,0.,1.);
- if(thinGlass(alphaMode)){
-  float reflectance=thinGlassReflection(normal,toward);
-  opacity=reflectance+(1.-reflectance)*opacity;
- }else opacity=glassAlpha(opacity,alphaMode,normal,toward);
- float alpha=opacity*(textured!=0?texture(albedoMap,texcoord*textureScale).a:1.);
- if(alpha<.001)discard;
- // Opaque pixels keep six material bits and one planar bit in this byte.
- // A transparent overlay must set the high bit even for thin glazing.
- reactive=vec4(0,0,0,.5+.5*clamp(alpha*(alphaMode==3?1.8:1.18),0.,1.));
-})GLSL");
+    schedule(reactiveProgram,false,shader::meshVertex, shader::reactiveFragment);
     gl.GenQueries(3, gpuQueries.data());
     gl.GenFramebuffers(1, &iblFbo);
     gl.GenBuffers(1, &lightDataBuffer);
@@ -113,8 +74,6 @@ void Renderer::Impl::allocateAdvanced() {
         fogTarget = target();fogScattering=target(GL_RGBA16F,GL_RGBA,std::max(1,width/2),std::max(1,height/2));
     }
     const auto [postWidth,postHeight]=postDimensions();
-    if (settings().motionBlur != Quality::Off)
-        motionTarget = target(GL_RGBA16F,GL_RGBA,postWidth,postHeight);
     if (settings().antiAliasing == AntiAliasing::TAA)
         for (auto &t : temporal) {
             t = target(GL_RGBA16F,GL_RGBA,postWidth,postHeight);
@@ -131,7 +90,10 @@ void Renderer::Impl::allocateAdvanced() {
     luminance = target(GL_RGBA16F, GL_RGBA, 128, 128);
     if (settings().bloom != Quality::Off) {
         const int w=std::min(postWidth,outputWidth),h=std::min(postHeight,outputHeight);
-        bloomPrefilter=target(GL_RGBA16F,GL_RGBA,(w+1)/2,(h+1)/2);
+        // The scattering buffer is dead after atmosphere compositing. Its
+        // extent rounds down, while the post chain rounds up and may upscale.
+        if (!fogScattering.fbo || (w+1)/2!=std::max(1,width/2) || (h+1)/2!=std::max(1,height/2))
+            bloomPrefilter=target(GL_RGBA16F,GL_RGBA,(w+1)/2,(h+1)/2);
         bloomHalo=target(GL_RGBA16F,GL_RGBA,(w+3)/4,(h+3)/4);
     }
 }
@@ -330,33 +292,21 @@ unsigned Renderer::Impl::applyAtmosphere(unsigned source) {
     }
     return source;
 }
-unsigned Renderer::Impl::postAdvanced(unsigned source,unsigned& sharpScene) {
-    if (settings().antiAliasing==AntiAliasing::TAA)
-        source=temporalResolve(source);
-    measureExposure(source);
-    sharpScene=source;
-
-    const float shutter = camera.optics ? camera.optics->shutterSeconds : settings().motionBlurStrength / 60.f;
-    const float exposureFraction = std::clamp(shutter * environment.motionBlurScale /
-        std::max(1.f/360.f, environment.deltaSeconds), 0.f, 1.35f);
-    if (motionTarget.fbo && historyValid && exposureFraction > 0.f) {
-        const auto [postWidth,postHeight]=postDimensions();
-        gl.UseProgram(motionProgram);
-        sampler(motionProgram, "source", source, 0);
-        sampler(motionProgram, "motionMap", sceneMotion, 1);
-        sampler(motionProgram, "surfaceMap", sceneSurface, 2);
-        const int quality = int(settings().motionBlur);
-        integer(motionProgram, "maxSamples", std::array{0, 7, 11, 19, 25}[quality]);
-        scalar(motionProgram,"maxPixels",std::array{0.f,18.f,32.f,48.f,65.f}[quality]*postHeight/1080.f);
-        scalar(motionProgram, "exposure", exposureFraction);
-        gl.Uniform2f(uniform(motionProgram,"size"),postWidth,postHeight);
-        gl.Uniform2f(uniform(motionProgram,"sceneJitter"),jitter[0],jitter[1]);
-        gl.Uniform2f(uniform(motionProgram, "jitterDelta"), jitter[0]-previousJitter[0], jitter[1]-previousJitter[1]);
-        fullscreen(motionProgram,motionTarget.fbo,postWidth,postHeight);
-        source = motionTarget.texture;
-    }
-
-    return source;
+unsigned Renderer::Impl::shutterBlur(unsigned source,float exposureFraction,const TargetBuffer& output) {
+    const auto [postWidth,postHeight]=postDimensions();
+    gl.UseProgram(motionProgram);
+    sampler(motionProgram, "source", source, 0);
+    sampler(motionProgram, "motionMap", sceneMotion, 1);
+    sampler(motionProgram, "surfaceMap", sceneSurface, 2);
+    const int quality = int(settings().motionBlur);
+    integer(motionProgram, "maxSamples", std::array{0, 7, 11, 19, 25}[quality]);
+    scalar(motionProgram,"maxPixels",std::array{0.f,18.f,32.f,48.f,65.f}[quality]*postHeight/1080.f);
+    scalar(motionProgram, "exposure", exposureFraction);
+    gl.Uniform2f(uniform(motionProgram,"size"),postWidth,postHeight);
+    gl.Uniform2f(uniform(motionProgram,"sceneJitter"),jitter[0],jitter[1]);
+    gl.Uniform2f(uniform(motionProgram, "jitterDelta"), jitter[0]-previousJitter[0], jitter[1]-previousJitter[1]);
+    fullscreen(motionProgram,output.fbo,postWidth,postHeight);
+    return output.texture;
 }
 void Renderer::Impl::measureExposure(unsigned source) {
     const bool adaptive=settings().autoExposure && !(camera.optics && camera.optics->physicalExposure);
@@ -394,11 +344,10 @@ void Renderer::Impl::measureExposure(unsigned source) {
     exposureIndex=next;
     exposureValid=stats.autoExposureApplied=true;
 }
-unsigned Renderer::Impl::applySpeedEffects(unsigned source,unsigned sharpScene) {
+unsigned Renderer::Impl::applySpeedEffects(unsigned source,unsigned sharpScene,const TargetBuffer& output) {
     const auto& effect=environment.speedEffects;
     if (effect.radialBlur<=.001f && effect.peripheralStreaks<=.001f && effect.vignette<=.001f) return source;
     const auto [w,h]=postDimensions();
-    if (!speedEffectsTarget.fbo) speedEffectsTarget=target(GL_RGBA16F,GL_RGBA,w,h);
     const unsigned p=speedEffectsProgram;
     gl.UseProgram(p);
     sampler(p,"source",source,0);
@@ -412,14 +361,19 @@ unsigned Renderer::Impl::applySpeedEffects(unsigned source,unsigned sharpScene) 
     scalar(p,"vignette",effect.vignette);
     scalar(p,"aspect",float(outputWidth)/float(outputHeight));
     gl.Uniform4fv(uniform(p,"subject"),1,effect.subject.data());
-    fullscreen(p,speedEffectsTarget.fbo,w,h);
+    fullscreen(p,output.fbo,w,h);
     stats.speedEffectsApplied=true;
-    return speedEffectsTarget.texture;
+    return output.texture;
 }
 unsigned Renderer::Impl::drawBloom(unsigned source) {
-    if (!bloomPrefilter.fbo || settings().bloomStrength<=0.f || environment.bloomScale<=0.f) return 0;
+    if (!bloomHalo.fbo || settings().bloomStrength<=0.f || environment.bloomScale<=0.f) return 0;
     const auto [postWidth,postHeight]=postDimensions();
     const int w=std::min(postWidth,outputWidth),h=std::min(postHeight,outputHeight);
+    const auto& prefilter=bloomPrefilter.fbo?bloomPrefilter:fogScattering;
+    if (!bloomPrefilter.fbo) {
+        ++stats.graphAliases;
+        stats.graphReusedBytes+=std::uint64_t((w+1)/2)*((h+1)/2)*8u;
+    }
     gl.UseProgram(bloomProgram);
     sampler(bloomProgram,"source",source,0);
     sampler(bloomProgram,"exposureMap",exposure[exposureIndex].texture,1);
@@ -435,13 +389,13 @@ unsigned Renderer::Impl::drawBloom(unsigned source) {
     gl.Uniform4f(uniform(bloomProgram,"solarAperture"),u,v,radius,strength);
     gl.Uniform2f(uniform(bloomProgram,"solarJitter"),jitter[0],jitter[1]);
     scalar(bloomProgram,"threshold",settings().bloomThreshold);
-    scalar(bloomProgram,"exposureEV",settings().exposureCompensation+
+    scalar(bloomProgram,"exposureEV",settings().exposureCompensation+environment.exposureBiasEV+
         (camera.optics && camera.optics->physicalExposure?float(std::log2(camera.optics->exposureMultiplier())):0.f));
     integer(bloomProgram,"autoExposure",exposureValid);
     gl.Uniform2f(uniform(bloomProgram,"targetSize"),float((w+1)/2),float((h+1)/2));
-    fullscreen(bloomProgram,bloomPrefilter.fbo,(w+1)/2,(h+1)/2);
+    fullscreen(bloomProgram,prefilter.fbo,(w+1)/2,(h+1)/2);
     gl.UseProgram(bloomBlurProgram);
-    sampler(bloomBlurProgram,"source",bloomPrefilter.texture,0);
+    sampler(bloomBlurProgram,"source",prefilter.texture,0);
     gl.Uniform2f(uniform(bloomBlurProgram,"sunUV"),u,v);
     vector(bloomBlurProgram,"solarTint",rgb(environment.sunColor));
     scalar(bloomBlurProgram,"lensAspect",float(outputWidth)/float(outputHeight));

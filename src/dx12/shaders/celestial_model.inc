@@ -13,9 +13,11 @@ float3 skyScattering(float3 ray, float3 solar, float3 diffuseSky, float aerosol,
     float horizon = exp(-altitude * 13.0);
 
     float3 night = float3(0.0013, 0.0029, 0.0067) + air * float3(0.0031, 0.0046, 0.0079);
-    float3 molecular = float3(0.048, 0.151, 0.371) * (0.90 + 0.42 * cosine * cosine);
-    float3 blue = lerp(molecular, float3(0.61, 0.726, 0.835), air);
-    blue += float3(0.14, 0.099, 0.060) * horizon;
+    // Keep skylight out of the display shoulder. The long path through
+    // marine air is brightest at the horizon, not across the whole sky.
+    float3 molecular = float3(0.029, 0.119, 0.246) * (0.82 + 0.39 * cosine * cosine);
+    float3 blue = lerp(molecular, float3(0.373, 0.567, 0.641), air * (0.73 + 0.27 * air));
+    blue += float3(0.17, 0.126, 0.062) * horizon;
     blue = lerp(blue, diffuseSky * (0.78 + 0.38 * air), 0.82 * cover + 0.16 * haze);
     float3 color = lerp(night, blue, day);
 
@@ -23,6 +25,11 @@ float3 skyScattering(float3 ray, float3 solar, float3 diffuseSky, float aerosol,
     // amber band below the blue hour. Both lose saturation in overcast skies.
     float toward = clamp(cosine, 0.0, 1.0);
     float amber = toward * toward * toward;
+    float low = smoothstep(-0.02, 0.08, solar.y) * (1.0 - smoothstep(0.12, 0.43, solar.y));
+    // A broad forward-scattering belt fades into blue away from the sun.
+    // This is integrated sky light. The disc and its bloom remain separate.
+    float apricot = amber * low * (1.0 - 0.92 * cover);
+    color = lerp(color, float3(0.92, 0.45, 0.21) * (0.56 + 0.67 * air), apricot * 0.81);
     float belt = max(0.0, -cosine) * exp(-180.0 * (altitude - 0.12) * (altitude - 0.12));
     float3 twilight = float3(0.014, 0.039, 0.108) + air * float3(0.082, 0.094, 0.137);
     twilight += (1.0 - 0.86 * cover) * (float3(0.105, 0.042, 0.052) * belt
@@ -43,7 +50,9 @@ float3 solarRadiance(float3 ray, float3 solar, float3 illuminance, float radius,
     float energy = min(1.0, (0.00465 * 0.00465) / (width * width));
     float limb = 1.0 - 0.32 * clamp(r2 / (width * width), 0.0, 1.0);
     float scatter = lerp(102.0, 25.0, smoothstep(0.27, 0.87, cloudAmount));
-    float aureole = 0.34 / (1.0 + r2 * scatter) + 1.96 / (1.0 + r2 * 5100.0);
+    float sunset = 1.0 - smoothstep(0.04, 0.38, solar.y);
+    float aureole = (0.27 + 0.21 * sunset) / (1.0 + r2 * scatter * (1.0 - 0.64 * sunset)) +
+                     1.96 / (1.0 + r2 * 5100.0);
     return illuminance * (disc * limb * energy * 11.6 + aureole) * smoothstep(-0.016, 0.012, ray.y);
 }
 
@@ -180,11 +189,11 @@ float3 skyClouds(float3 background, float3 ray, float3 solar, float3 sunTint, fl
     float forwardLight = 1.0 / (1.0 + 13.0 * max(0.0, 1.0 - dot(ray, solar)));
     float rim = (1.0 - mass) * (0.15 + 2.45 * forwardLight);
     float3 lit = lerp(sunTint, float3(1.0, 0.36, 0.13), dusk);
-    float3 diffuse = lerp(float3(0.36, 0.484, 0.61), float3(0.232, 0.281, 0.34), dense);
-    diffuse *= day * (1.0 - 0.45 * mass - 0.13 * bulk);
+    float3 diffuse = lerp(float3(0.306, 0.417, 0.50), float3(0.212, 0.268, 0.305), dense);
+    diffuse *= day * (1.0 - 0.52 * mass - 0.14 * bulk);
     diffuse += float3(0.067, 0.073, 0.117) * dusk;
     float sunlight = (day + dusk * 0.62) * (1.0 - 0.84 * dense);
-    diffuse += lit * sunlight * (litFace * (0.83 - mass * 0.47) + rim);
+    diffuse += lit * sunlight * (litFace * (0.98 - mass * 0.64) + rim);
     float silver = moonPower / (1.0 + 19.0 * max(0.0, 1.0 - dot(ray, lunar)));
     // Thick clouds still have relief on a moonless night. Airglow and
     // skylight penetrate their edges more readily than the dense cores.

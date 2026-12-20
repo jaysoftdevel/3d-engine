@@ -1,4 +1,7 @@
 #include "../internal.hpp"
+#include <frontier/detail/camera_depth.hpp>
+#include "../instance_packing.hpp"
+#include "../queue_order.hpp"
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -61,20 +64,20 @@ void Renderer::Impl::mesh(const GpuMesh &m, std::span<const GpuInstance> batch, 
     drawInstances(m, batch, patches);
 }
 void Renderer::Impl::uploadPreparedInstances() {
-    preparedInstances.clear();
-    if (!caps.instanceStreaming || prepared.empty() || gpuDrivenActive()) return;
+    if (!caps.instanceStreaming || prepared.empty() || gpuDrivenActive()) {
+        preparedInstances.clear();
+        return;
+    }
     preparedInstanceSlots.resize(prepared.size());
-    preparedInstances.reserve(prepared.size());
-    // Pack exactly once in camera batch order. Off-screen casters must
-    // not split a visible run of instances of the same mesh and material.
-    const auto append=[&](std::size_t i) {
-        preparedInstanceSlots[i]=unsigned(preparedInstances.size());
-        preparedInstances.push_back(prepared[i].instance);
-    };
-    for (auto i:cameraOpaqueOrder) append(i);
-    for (auto i:transparentOrder) append(i);
+    // Keep off-screen casters out of visible runs. Workers populate CPU
+    // storage and the inverse slot map before the single context upload.
+    instanceOrder.clear();
+    instanceOrder.reserve(opaqueOrder.size()+transparentOrder.size());
+    instanceOrder.insert(instanceOrder.end(),cameraOpaqueOrder.begin(),cameraOpaqueOrder.end());
+    instanceOrder.insert(instanceOrder.end(),transparentOrder.begin(),transparentOrder.end());
     if (cameraOpaqueOrder.size()!=opaqueOrder.size())
-        for (auto i:opaqueOrder) if (!prepared[i].cameraVisible) append(i);
+        for (auto i:opaqueOrder) if (!prepared[i].cameraVisible) instanceOrder.push_back(i);
+    detail::packInstances(jobs,prepared,instanceOrder,preparedInstances,preparedInstanceSlots);
     if (preparedInstances.empty()) return;
     instanceCapacity=std::max({std::size_t{8192},instanceCapacity,preparedInstances.size()*2+4096});
     gl.BindBuffer(GL_ARRAY_BUFFER,instanceBuffer);
@@ -263,21 +266,31 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
     // All workers have finished reading the previous frame. Record the
     // next history during the existing traversal, in submission order.
     previousModels.clear();
+    const bool considerDepth=!compactScene && !settings().wireframe && !customMaterialShader &&
+        !terrainRequested && scatterCommands.empty() && prepared.size()>=16;
+    detail::CameraDepthCost depthCost{projection.m[0]*projection.m[5]};
     for (size_t index = 0; index < prepared.size(); ++index) {
         if (!prepared[index].source) continue;
         const auto &c = *prepared[index].source;
+        const auto& item=prepared[index];
+        if (considerDepth && item.cameraVisible && c.material.alphaMode==AlphaMode::Opaque) {
+            const auto& geometry=item.lodLevel?item.mesh->lods[item.lodLevel-1]:*item.mesh;
+            depthCost.add(item.bounds.halfExtent,item.sortDepth,static_cast<unsigned>(geometry.count));
+        }
         if (!compactScene && c.objectId && !c.staticTransform)
             previousModels[c.objectId]={prepared[index].instance.model,c.tireContact.compression};
         const bool blend = c.material.alphaMode == AlphaMode::Blend || c.material.alphaMode == AlphaMode::Additive;
         (blend ? transparentOrder : opaqueOrder).push_back(index);
     }
-    std::stable_sort(opaqueOrder.begin(),opaqueOrder.end(),[&](size_t a,size_t b) {
+    adaptiveCameraDepth=depthCost.worthwhile(width,height);
+    // The merge scratch becomes the instance gather order after sorting.
+    detail::orderQueue(jobs,opaqueOrder,instanceOrder,[&](size_t a,size_t b) {
         const auto& left=prepared[a].key;
         const auto& right=prepared[b].key;
         const int compare=std::memcmp(left.data(),right.data(),(left.size()-1u)*sizeof(left[0]));
         return compare?compare<0:left.back()<right.back();
     });
-    std::stable_sort(transparentOrder.begin(), transparentOrder.end(), [&](size_t a, size_t b) {
+    detail::orderQueue(jobs,transparentOrder,instanceOrder,[&](size_t a, size_t b) {
         return prepared[a].sortDepth > prepared[b].sortDepth;
     });
     for (auto index:opaqueOrder) if (prepared[index].cameraVisible) cameraOpaqueOrder.push_back(index);

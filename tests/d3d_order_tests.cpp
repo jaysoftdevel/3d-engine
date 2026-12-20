@@ -1,4 +1,5 @@
 #include "../src/dx12/scene_order.hpp"
+#include "../src/dx12/draw_plan.hpp"
 
 #include <functional>
 #include <iostream>
@@ -146,6 +147,66 @@ void opaqueQueues() {
     compare(city);
 }
 
+void indirectQueues() {
+    using namespace rf::gfx::dx12;
+    struct View { std::uint64_t BufferLocation; unsigned size,formatOrStride; };
+    struct TestMesh { View vb,ib; unsigned count; };
+    struct Item { const TestMesh* mesh; unsigned pipeline,first,count; };
+    using Indexed=IndexedDraw<View,View>;
+    using Vertices=VertexDraw<View>;
+    static_assert(sizeof(Indexed)==56 && sizeof(Vertices)==40);
+    std::vector<TestMesh> meshes;
+    std::vector<Item> items;
+    constexpr unsigned draws=20000;
+    meshes.reserve(draws);
+    for (unsigned i=0,base=0;i<draws;++i) {
+        const auto address=0x100000000ull+std::uint64_t(i)*16384;
+        const unsigned count=3u*(i%33u+1u);
+        const bool indexed=(i/31u)%2u!=0u;
+        meshes.push_back({{address,4096u,32u},{indexed?address+4096u:0u,1024u,42u},count});
+        items.push_back({&meshes.back(),i/47u%4u,base,i%13u+1u});
+        base+=items.back().count;
+    }
+    DrawPlan plan;
+    const auto queue=std::span<const Item>(items);
+    plan.build(queue);
+    require(plan.commands>draws*9/10 && plan.commands<draws,"Indirect coverage or direct tail lost");
+    require(plan.runs.size()<draws/10,"Too many indirect calls for grouped city geometry");
+    std::vector<std::byte> bytes(plan.bytes);
+    unsigned next=0,commands=0;
+    std::size_t offset=0;
+    for (const auto& run:plan.runs) {
+        require(run.first>=next && run.count>=DrawPlan::minimumRun && run.first+run.count<=items.size(),
+            "Overlapping or invalid indirect runs");
+        require(run.offset==offset && offset%8u==0,"Invalid indirect argument offset");
+        DrawPlan::pack(bytes.data(),queue,run);
+        for (const auto& item:queue.subspan(run.first,run.count)) {
+            const auto& mesh=*item.mesh;
+            require(item.pipeline==items[run.first].pipeline && run.indexed==bool(mesh.ib.BufferLocation),
+                "A draw crossed the pipeline or index binding boundary");
+            const auto* src=bytes.data()+offset;
+            require(std::memcmp(src,&mesh.vb,16)==0,"Indirect VBV changed");
+            if (run.indexed) require(std::memcmp(src+16,&mesh.ib,16)==0,"Indirect IBV changed");
+            std::array<unsigned,6> actual{};
+            std::memcpy(actual.data(),src+(run.indexed?32:16),run.indexed?24:20);
+            require(actual==std::array<unsigned,6>{item.first,mesh.count,item.count,0,0,0},
+                "Indirect draw differs from direct draw or points to a different instance");
+            offset+=run.indexed?sizeof(Indexed):sizeof(Vertices);
+        }
+        commands+=run.count;
+        next=run.first+run.count;
+    }
+    require(offset==plan.bytes && commands==plan.commands,"Unaccounted indirect records");
+    std::cout<<"DX12 packet test grouped "<<commands<<" of "<<draws<<" draws in "<<plan.runs.size()<<" calls\n";
+    plan.build(queue.first(127));
+    require(!plan.bytes && !plan.commands && plan.runs.empty(),"Small pass reused earlier commands");
+    for (unsigned i=0;i<items.size();++i) items[i].pipeline=(i/5u)%2u;
+    plan.build(queue);
+    require(!plan.bytes && plan.runs.empty(),"Fragmented geometry should use direct draws");
+    require(recordingLanes(767,7)<2 && recordingLanes(768,1)==2 && recordingLanes(20000,8)==4,
+        "Command recording overcommitted workers or split a small pass");
+}
+
 void opaqueDepth() {
     std::vector<Batch> batches;
     for (unsigned i=0;i<1024;++i)
@@ -168,5 +229,6 @@ int main() {
     cityAndGlass();
     opaqueDepth();
     opaqueQueues();
+    indirectQueues();
     std::cout<<"DX12 scene order passed 127 cascade layouts, 20000 mixed draws, depth bands and opaque queue equivalence\n";
 }

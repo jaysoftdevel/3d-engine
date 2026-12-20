@@ -38,7 +38,10 @@ PavingField pavingField(JSD_WEATHER_VECTOR p, float u, float v, bool asphalt) {
     // Keep fitted concrete joints and paint coordinates on their authored paths.
     field.u = asphalt ? x + 0.24*fine.x : u;
     field.v = asphalt ? z + 0.22*fine.y : v;
-    field.tone = 1.0 + 0.23*bed.y + 0.137*fine.z - 0.148*fresh;
+    // Independent metre-scale repair and wear fields reuse the two hashes.
+    // Wear is strongest in older asphalt and muted across a fresh patch.
+    float wear = asphalt ? (1.0 - fresh) * (0.18*bed.y + 0.21*fine.z + 0.12*fine.x) : 0.0;
+    field.tone = 1.0 + 0.23*bed.y + 0.137*fine.z - 0.148*fresh + wear;
     field.retention = 0.28*bed.x + 0.23*fine.y - 0.11*fresh;
     return field;
 }
@@ -68,7 +71,7 @@ WaterFilm layeredWater(JSD_WEATHER_VECTOR position, float damp, float retention,
     float retained = clamp(0.57 * retention + 0.31 * basin + 0.12 * wash, 0.0, 1.0);
     float depth = damp * (0.26 + 0.79 * retained) + 0.31 * (basin - 0.5) + 0.15 * (wash - 0.5);
     film.pooling = level * smoothstep(0.39, 0.73, depth);
-    film.darkening = (0.16 + 0.08 * retained) * damp + 0.17 * film.pooling;
+    film.darkening = (0.24 + 0.10 * retained) * damp + 0.19 * film.pooling;
     film.coat = max(authoredCoat * (0.34 + 0.66 * retained), 0.26 * damp + 0.72 * film.pooling);
     float brokenSurface = min(1.0, authoredRoughness + 0.13 * damp * (1.0 - retained));
     film.roughness = clamp(JSD_WEATHER_MIX(brokenSurface, 0.068 + 0.069 * rain, film.pooling), 0.08, 1.0);
@@ -89,7 +92,7 @@ JSD_WEATHER_VECTOR rainFilmSlope(JSD_WEATHER_VECTOR position, float time, float 
 // height field remains in world metres across independent street meshes.
 // Remove finer banks before they become narrower than a presentation pixel.
 WaterFilm detailedPavement(JSD_WEATHER_VECTOR p, float damp, float retention, float up, float rain,
-                           float coat, float roughness, float footprint) {
+                           float coat, float roughness, float footprint, float solarHeight) {
     float a = dot(p, JSD_WEATHER_VECTOR(0.69, 0.0, -0.44));
     float b = dot(p, JSD_WEATHER_VECTOR(0.57, 0.0, 1.17));
     float wash = 0.5 + 0.24 * sin(0.29*a + 0.17*b) + 0.26 * sin(0.46*b - 0.17*a);
@@ -101,15 +104,22 @@ WaterFilm detailedPavement(JSD_WEATHER_VECTOR p, float damp, float retention, fl
     float retained = clamp(0.72 * retention + 0.28 * wash, 0.0, 1.0);
     float depth = damp * (0.32 + 0.65 * retained) + 0.46 * broad * basin +
                   0.16 * (wash - 0.5) + close * edge;
-    float filterWidth = 0.12 + 0.13 * (1.0 - broad) + 0.038 * (1.0 - close);
+    float filterWidth = 0.085 + 0.155 * (1.0 - broad) + 0.048 * (1.0 - close);
+    // Bright diffuse sky makes a thin coat look like one broad mirror.
+    // Expose the high points between basins. Keep deep water reflective
+    // and integrate the banks into the existing footprint at distance.
+    float day = smoothstep(0.00, 0.32, solarHeight);
+    float bank = 0.623 + day * (0.069 + 0.052 * (0.74 - retention));
     WaterFilm film;
     film.pooling = smoothstep(0.68, 0.975, up) * smoothstep(0.14, 0.55, damp) *
-        smoothstep(0.555 - filterWidth, 0.555 + filterWidth, depth);
-    film.darkening = (0.17 + 0.095 * retained) * damp + 0.108 * film.pooling;
-    float thin = max(coat * (0.33 + 0.67 * retained), damp * (0.19 + 0.22 * retained));
-    film.coat = JSD_WEATHER_MIX(thin, 0.975, film.pooling);
-    float crust = min(1.0, roughness + 0.16 * (1.0 - retained) * damp);
-    float water = 0.091 + 0.061 * rain + 0.047 * (1.0 - close) + 0.044 * (1.0 - broad);
+        smoothstep(bank - filterWidth, bank + filterWidth, depth);
+    // Absorb diffuse light in saturated aggregate. Keep the dielectric
+    // reflection above it separate so a wet street still mirrors signs.
+    film.darkening = (0.31 + 0.13 * retained) * damp + 0.20 * film.pooling;
+    float thin = max(coat * (0.22 + 0.62 * retained), damp * (0.12 + 0.17 * retained));
+    film.coat = JSD_WEATHER_MIX(thin * (1.0 - 0.31 * day), 0.975, film.pooling);
+    float crust = min(1.0, roughness + (0.24 + 0.34 * day) * (1.0 - retained) * damp);
+    float water = 0.079 + 0.078 * rain + 0.036 * (1.0 - close) + 0.037 * (1.0 - broad);
     film.roughness = JSD_WEATHER_MIX(crust, water, film.pooling);
     return film;
 }

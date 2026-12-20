@@ -1,9 +1,10 @@
 #pragma once
 
 #include "device.hpp"
+#include <span>
 
 namespace rf::gfx::dx11 {
-ComPtr<ID3DBlob> compile(const char* entry,const char* profile);
+std::span<const unsigned char> shaderCode(const char* entry,const char* profile);
 
 struct OverlayVertex { float x,y,u,v; Color tint; };
 

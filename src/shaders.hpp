@@ -890,7 +890,12 @@ void main(){
  // GTAO integrates the visible cosine arc between two signed horizons.
  vec3 viewDir=normalize(-p);
  if(dot(n,viewDir)<0.)n=-n;
- float rot=fract(dot(mod(floor(gl_FragCoord.xy),4.),vec2(.5,.75)));
+ // Cover all four angle and distance strata in each 2x2 quad and all
+ // sixteen pairs in 4x4. Keep them stationary and matched to aoBlur.
+ vec2 cell=mod(floor(gl_FragCoord.xy),4.);
+ vec2 bins=mod(cell+2.*cell.yx,4.);
+ float rot=(4.*bins.x+bins.y+.5)/16.;
+ float radial=(4.*bins.y+3.5-bins.x)/16.;
  int slices=max(2,directions/2);
  float vis=0.;
  for(int i=0;i<4;i++){
@@ -902,12 +907,15 @@ void main(){
   float ca=max(.00001,dot(n,viewDir)),sa=dot(n,tangent);
   float tilt=atan(sa,ca);
   vec2 horizons=vec2(-1.);
+  float phase=fract(radial+float(i)*.618034);
+  vec2 stratum=.08+.84*vec2(phase,1.-phase);
+  vec2 stride=axis*footprint;
   for(int j=0;j<5;j++){
    if(j>=steps)break;
-   float t=(float(j)+.8)/float(steps);
-   vec2 offset=axis*footprint*(.056+.944*t*t);
+   vec2 t=(float(j)+stratum)/float(steps);
+   vec2 distanceUv=.026+.974*t*t;
    for(int k=0;k<2;k++){
-    vec2 uv=texcoord+(k==0?offset:-offset);
+    vec2 uv=texcoord+stride*(k==0?distanceUv.x:-distanceUv.y);
     if(any(lessThanEqual(uv,vec2(0)))||any(greaterThanEqual(uv,vec2(1))))continue;
     float sd=textureLod(depthMap,uv,0.).r;
     if(sd>=.999999)continue;
@@ -917,7 +925,7 @@ void main(){
     // Fade distant samples back to the local tangent horizon. Fading
     // toward -1 erases valid contact shadows before the radius cutoff.
     float baseHorizon=(k==0?-sa:sa)/length(vec2(ca,sa));
-    horizons[k]=max(horizons[k],mix(h,baseHorizon,smoothstep(.45*radius,1.3*radius,dist)));
+    horizons[k]=max(horizons[k],mix(h,baseHorizon,smoothstep(.23*radius,radius,dist)));
    }
   }
   vec2 h=min(acos(clamp(horizons,vec2(-1),vec2(1))),vec2(1.57079633)+vec2(tilt,-tilt));
@@ -936,8 +944,13 @@ void main(){
  for(int j=-2;j<=2;j++){
   vec2 uv=texcoord+direction*float(j);
   vec3 other=normalize(texture(normalMap,uv).xyz*2.-1.);
-  float weight=exp(-float(j*j)*.28)*exp(-abs(linearDepth(uv)-center)/max(.10,center*.021));
-  weight*=pow(max(0.,dot(n,other)),8.);
+  // A centred four-sample box has weights 1:2:2:2:1. Every phase
+  // contributes equally on a smooth receiver. Break the filter at
+  // silhouettes and creases, never on a small change of panel slope.
+  float tolerance=max(.024,center*.006);
+  float weight=abs(j)==2?.5:1.;
+  weight*=1.-smoothstep(tolerance,3.*tolerance,abs(linearDepth(uv)-center));
+  weight*=smoothstep(.76,.985,dot(n,other));
   sum+=texture(source,uv).r*weight;weights+=weight;
  }
  value=sum/max(weights,.001);
@@ -1135,6 +1148,7 @@ vec4 windshieldFlow(vec2 uv) {
 #undef JSD_DISPLAY_TEXT
 R"GLSL(
 #undef JSD_DISPLAY_RGB
+uniform vec3 daylightGrade;
 
 void main(){vec3 color=texture(source,texcoord).rgb;if(fusion>0.){float d=texture(depthMap,texcoord+sceneJitter).r;vec3 n=texture(normalMap,texcoord+sceneJitter).xyz*2.-1.;vec3 sum=color;float weights=1.;for(int i=0;i<4;i++){vec2 uv=texcoord+vec2(i==0?1:i==1?-1:0,i==2?1:i==3?-1:0)*pixel;float delta=abs(texture(depthMap,uv+sceneJitter).r-d);vec3 nn=texture(normalMap,uv+sceneJitter).xyz*2.-1.;float w=clamp(1.-dot(n,nn),0.,1.)*exp(-delta*4000.)*fusion;sum+=texture(source,uv).rgb*w;weights+=w;}color=sum/weights;}
 if (windshieldOptions.x > 0.001 || windshieldWiper >= 0.0) {
@@ -1170,7 +1184,7 @@ float exposure=exp2(exposureEV)*(autoExposure!=0?texture(exposureMap,vec2(.5)).r
  exposure*=exp2(correction*localExposure);
 }
 float lensTransmission=1.-vignette*smoothstep(.26,.70,length(texcoord-.5));
-outputColor=vec4(sceneToDisplay(color*lensTransmission,toneMapper,exposure,contrast,saturation,temperature),1.0);
+outputColor=vec4(sceneToDisplay(color*lensTransmission,toneMapper,exposure,contrast,saturation,temperature,daylightGrade),1.0);
 }
 )GLSL";
 inline const char *copyFragment = R"GLSL(#version 460 core

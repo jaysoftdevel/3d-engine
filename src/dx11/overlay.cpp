@@ -1,16 +1,28 @@
 #include "overlay.hpp"
+#ifdef JSD_DX11_BYTECODE
+#include "dx11_shaders.hpp"
+#else
 #include "shader_source.hpp"
 
 #include <d3dcompiler.h>
 #include <bit>
 #include <cstring>
 #include <mutex>
-#include <stdexcept>
 #include <unordered_map>
+#endif
+#include <stdexcept>
 
 namespace rf::gfx::dx11 {
 
-ComPtr<ID3DBlob> compile(const char* entry,const char* profile) {
+std::span<const unsigned char> shaderCode(const char* entry,const char* profile) {
+#ifdef JSD_DX11_BYTECODE
+    const auto result=cooked::lookup(entry,profile);
+    if (result.empty()) throw std::runtime_error("Missing precompiled Direct3D 11 shader");
+    return result;
+#else
+    const auto bytes=[](ID3DBlob* blob) {
+        return std::span<const unsigned char>(static_cast<const unsigned char*>(blob->GetBufferPointer()),blob->GetBufferSize());
+    };
     struct SystemCompiler {
         HMODULE module=LoadLibraryExW(L"d3dcompiler_47.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
         ~SystemCompiler() { if (module) FreeLibrary(module); }
@@ -24,7 +36,7 @@ ComPtr<ID3DBlob> compile(const char* entry,const char* profile) {
     static std::unordered_map<std::string,ComPtr<ID3DBlob>> cache;
     const auto key=std::string(entry)+"/"+profile;
     const std::lock_guard lock(mutex);
-    if (const auto found=cache.find(key);found!=cache.end()) return found->second;
+    if (const auto found=cache.find(key);found!=cache.end()) return bytes(found->second.Get());
     ComPtr<ID3DBlob> code,errors;
     const auto hr=buildShader(shaderSource,sizeof(shaderSource)-1u,"JSD Direct3D 11",nullptr,nullptr,entry,profile,
         D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code.GetAddressOf(),errors.GetAddressOf());
@@ -34,7 +46,8 @@ ComPtr<ID3DBlob> compile(const char* entry,const char* profile) {
         throw std::runtime_error(error);
     }
     cache.emplace(key,code);
-    return code;
+    return bytes(code.Get());
+#endif
 }
 
 void OverlayBitmap::update(int width,int height,DXGI_FORMAT format,std::span<const unsigned char> pixels) {
@@ -62,11 +75,11 @@ void OverlayBitmap::update(int width,int height,DXGI_FORMAT format,std::span<con
 }
 
 Overlay::Overlay(Device& gpu):gpu_(gpu) {
-    const auto vs=compile("overlayVs","vs_5_0"),ps=compile("overlayPs","ps_5_0");
+    const auto vs=shaderCode("overlayVs","vs_5_0"),ps=shaderCode("overlayPs","ps_5_0");
     auto& device=gpu_.gpu();
-    require(device.CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,vs_.GetAddressOf()),
+    require(device.CreateVertexShader(vs.data(),vs.size(),nullptr,vs_.GetAddressOf()),
         "Create overlay vertex shader");
-    require(device.CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,ps_.GetAddressOf()),
+    require(device.CreatePixelShader(ps.data(),ps.size(),nullptr,ps_.GetAddressOf()),
         "Create overlay pixel shader");
     const D3D11_INPUT_ELEMENT_DESC layout[]{
         {"POSITION",0,DXGI_FORMAT_R32G32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},
@@ -74,8 +87,8 @@ Overlay::Overlay(Device& gpu):gpu_(gpu) {
         {"COLOR",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,16,D3D11_INPUT_PER_VERTEX_DATA,0}
     };
     static_assert(sizeof(OverlayVertex)==32u);
-    require(device.CreateInputLayout(layout,UINT(std::size(layout)),vs->GetBufferPointer(),
-        vs->GetBufferSize(),layout_.GetAddressOf()),"Create overlay vertex layout");
+    require(device.CreateInputLayout(layout,UINT(std::size(layout)),vs.data(),
+        vs.size(),layout_.GetAddressOf()),"Create overlay vertex layout");
     constants_=gpu_.buffer(16,D3D11_BIND_CONSTANT_BUFFER,D3D11_USAGE_DEFAULT);
     D3D11_SAMPLER_DESC sampler{};
     sampler.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;

@@ -1,12 +1,98 @@
 #include "../src/dx12/driving_budget.hpp"
+#include "../src/dx12/async_schedule.hpp"
 #include <frontier/detail/sun_shadow_grid.hpp>
+#include <frontier/detail/camera_depth.hpp>
 
 #include <iostream>
+#include <cmath>
 #include <stdexcept>
 
 namespace {
 void require(bool condition,const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+namespace shadowTest {
+using uint=unsigned;
+#include "../src/dx12/shaders/shadow_bounds.inc"
+}
+void shadowReductionTests() {
+    using namespace rf::gfx::dx12;
+    using namespace shadowTest;
+    const ComputeSchedule full{true,true,true},withoutFog{false,true,true};
+    require(reduceSunDepth(full,3,2048,1920,1080) && !reduceSunDepth(full,2,2048,1920,1080) &&
+        !reduceSunDepth(withoutFog,4,2048,1920,1080) && !reduceSunDepth(full,4,2048,960,540),
+        "Shadow reduction must reuse an existing cut with enough receivers for the heavy filter");
+    // Enumerate each texel footprint, including both sides of tile seams.
+    for (unsigned y=1;y<63;++y) for (unsigned x=1;x<63;++x) {
+        const bool same=(x-1u)/16u==(x+2u)/16u && (y-1u)/16u==(y+2u)/16u;
+        require(shadowFootprintFits(x,y)==same,"A shadow filter outside the reduced tile was accepted");
+    }
+    // Sweep fractions of a depth code through a sloping receiver. For each
+    // fast path, all compared texels must agree even at the worst PCF tap.
+    unsigned lit=0,shadowed=0,filtered=0;
+    for (unsigned i=0;i<65536;++i) {
+        const float low=float(i)/65535.f;
+        const float high=std::min(1.f,low+float(i%7u)*.000067f);
+        const auto bounds=packShadowBounds(low,high);
+        require(float(bounds&65535u)/65535.f<=low && float(bounds>>16u)/65535.f>=high,
+            "Packed shadow depth interval lost coverage");
+        const float sx=(float(i%19u)-9.f)*.00012f,sy=(float(i%11u)-5.f)*.00018f;
+        const float z=low+(float(i%31u)-15.f)*.00025f,band=.000012f;
+        const auto result=classifyShadowBounds(bounds,z,std::abs(sx)+std::abs(sy),band);
+        if (!result) { ++filtered; continue; }
+        if (result==1u) ++lit;
+        else ++shadowed;
+        for (int dy=-2;dy<=2;++dy) for (int dx=-2;dx<=2;++dx) {
+            const float ref=z+float(dx)*sx+float(dy)*sy;
+            require(result==1u?low-ref>=band:high-ref<=-band,
+                "A slope or penumbra escaped the conservative shadow bounds");
+        }
+    }
+    require(lit && shadowed && filtered,"Missing full light, umbra or penumbra cases");
+}
+void computeScheduleTests() {
+    using namespace rf::gfx::dx12;
+    for (const auto disabled:{
+            computeSchedule(false,true,1920,1080,900,true,true,2000),
+            computeSchedule(true,false,1920,1080,900,true,true,2000),
+            computeSchedule(true,true,96,96,900,true,true,2000),
+            computeSchedule(true,true,1920,1080,63,true,true,2000),
+            computeSchedule(true,true,1920,1080,900,false,false,2000)})
+        require(!disabled.fog && !disabled.occlusion && !disabled.particles,
+            "Small, unsupported, or dependency-bound draws must stay on the direct list");
+    const auto dense=computeSchedule(true,true,1280,720,270,true,true,1539);
+    require(dense.fog && dense.occlusion && !dense.particlesWithFog() && dense.particlesWithOcclusion(),
+        "Only one dispatch should expand particle axes while shading proceeds");
+    require(computeSchedule(true,true,1920,1080,512,true,false,512).particlesWithFog() &&
+        !computeSchedule(true,true,1920,1080,512,true,false,511).particles,
+        "Fog-only frames share an existing cut for large particle batches");
+    require(!computeSchedule(true,true,1920,1080,512,true,true,4194305).particles,
+        "Oversized particle batches must not overflow the setup texture");
+
+    ComputeTimeline timeline;
+    std::uint64_t published=0,consumed=0;
+    auto publish=[&](std::uint64_t serial) {
+        require(serial==published+1 && published-consumed<=1,"Compute submissions lost frame order");
+        published=serial;
+    };
+    auto wait=[&](std::uint64_t serial) {
+        require(serial==consumed+1 && serial<=published,"Compute consumer ran before its producer");
+        consumed=serial;
+    };
+    // Alternate zero, one and two cuts over many allocator-ring wraps.
+    for (unsigned frame=0;frame<128;++frame) {
+        const auto cuts=(frame/3u)%3u;
+        const auto start=published;
+        for (unsigned i=0;i<cuts;++i) {
+            timeline.launch(publish,wait);
+            require(timeline.pending() && consumed==start+i && published==consumed+1,
+                "The direct queue must overlap the current dispatch and retire only prior work");
+        }
+        timeline.join(wait);
+        timeline.join(wait);
+        require(!timeline.pending() && published==consumed && consumed==start+cuts,
+            "A frame fence must cover all compute data before allocator reuse");
+    }
 }
 void shadowGridTests() {
     using namespace rf;
@@ -46,7 +132,21 @@ void shadowGridTests() {
 }
 
 int main() {
+    shadowReductionTests();
+    computeScheduleTests();
     shadowGridTests();
+    {
+        rf::gfx::detail::CameraDepthCost small{1.7f},broad{1.7f},expensive{1.7f};
+        for (unsigned i=0;i<100;++i) {
+            small.add({.05f,.05f,.05f},18.f,36);
+            broad.add({2.f,2.f,.01f},8.f,36);
+            expensive.add({2.f,2.f,.01f},8.f,150000);
+        }
+        require(!small.worthwhile(1280,720) && broad.worthwhile(1280,720),
+            "Subpixel props must not trigger the dense scene depth pass");
+        require(!broad.worthwhile(96,96) && !expensive.worthwhile(1280,720) && expensive.worthwhile(1920,1080),
+            "Depth policy must account for the triangle budget at the internal resolution");
+    }
     using namespace rf::gfx;
     using namespace rf::gfx::dx12;
     Capabilities caps;

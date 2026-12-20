@@ -5,6 +5,7 @@ namespace rf::gfx {
 
 using namespace vl;
 
+Jobs &Renderer::preparationJobs() { return impl->jobs; }
 const Capabilities &Renderer::capabilities() const {
     return impl->caps;
 }
@@ -69,7 +70,8 @@ void Renderer::begin(const Camera &camera, const Environment &environment) {
                     environment.skyColor.b,     environment.groundColor.r,
                     environment.groundColor.g,  environment.groundColor.b,
                     environment.sunIntensity,   environment.ambientIntensity,
-                    environment.fogDensity,     environment.storm,environment.bloomScale,environment.sunAngularRadius})
+                    environment.fogDensity,     environment.storm,environment.bloomScale,environment.sunAngularRadius,
+                    environment.exposureBiasEV})
         if (!std::isfinite(f))
             throw std::invalid_argument("Nonfinite camera/environment state");
     if (!std::isfinite(camera.fovDegrees) || camera.fovDegrees < 10 || camera.fovDegrees > 150 ||
@@ -78,6 +80,10 @@ void Renderer::begin(const Camera &camera, const Environment &environment) {
         camera.nearPlane >= (camera.farPlane>0?camera.farPlane:i.settings().viewDistance) || length(camera.direction) < .001f)
         throw std::invalid_argument("Invalid camera projection");
     auto &a = environment.atmosphere;
+    const auto& grade=environment.daylightGrade;
+    for (float v : {grade.strength,grade.wetness,grade.lowSun})
+        if (!(v>=0.f && v<=1.f))
+            throw std::invalid_argument("Daylight grade outside [0,1]");
     for (float f : {a.time, a.turbidity, a.cloudCoverage, a.cloudDensity, a.cloudBase, a.cloudThickness,
                     a.wind.x, a.wind.y, a.wind.z, environment.shadowDistance, environment.imageRotation, environment.deltaSeconds})
         if (!std::isfinite(f))
@@ -85,7 +91,7 @@ void Renderer::begin(const Camera &camera, const Environment &environment) {
     if (int(a.clouds) < 0 || int(a.clouds) > 4 || a.cloudCoverage < 0 || a.cloudCoverage > 1 ||
         a.cloudDensity < 0 || a.cloudDensity > 10 || a.cloudThickness < 1 || a.cloudBase < 1 ||
         environment.shadowDistance < 0 || environment.bloomScale<0 || environment.bloomScale>4 ||
-        environment.sunAngularRadius<0 || environment.sunAngularRadius>.2f)
+        environment.sunAngularRadius<0 || environment.sunAngularRadius>.2f || std::abs(environment.exposureBiasEV)>10.f)
         throw std::invalid_argument("Invalid atmosphere/shadow range");
     if (camera.optics) camera.optics->validate();
     if (environment.reflectionPlaneHeight && !std::isfinite(*environment.reflectionPlaneHeight))

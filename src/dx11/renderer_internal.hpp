@@ -1,4 +1,5 @@
 #pragma once
+#include "frontier/jobs.hpp"
 #include "../mesh_archive.hpp"
 #include "../mip_backing.hpp"
 
@@ -53,6 +54,7 @@ struct Renderer::Impl {
     ~Impl();
     Platform& platform;
     dx11::Device& gpu;
+    Jobs jobs;
     Capabilities caps;
     SettingsReport report;
     ShaderCacheStatistics shader;

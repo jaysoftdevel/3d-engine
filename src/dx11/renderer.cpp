@@ -70,6 +70,7 @@ Renderer::Renderer(Context,GraphicsSettings,RendererStartup) {
     throw std::invalid_argument("Direct3D 11 requires a native Platform window or offscreen target");
 }
 Renderer::~Renderer()=default;
+Jobs& Renderer::preparationJobs() { return impl->jobs; }
 const Capabilities& Renderer::capabilities() const { return impl->caps; }
 const SettingsReport& Renderer::settings() const { return impl->report; }
 const ShaderCacheStatistics& Renderer::shaderCacheStatistics() const { return impl->shader; }

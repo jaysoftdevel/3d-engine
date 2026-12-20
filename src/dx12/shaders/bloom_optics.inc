@@ -8,10 +8,10 @@ JSD_BLOOM_RGB bloomQuads(JSD_BLOOM_ARGUMENT JSD_BLOOM_UV uv, JSD_BLOOM_UV offset
 
 JSD_BLOOM_RGB bloomScatter(JSD_BLOOM_ARGUMENT JSD_BLOOM_UV uv, JSD_BLOOM_UV pixel, float quality) {
     JSD_BLOOM_RGB center = JSD_BLOOM_SAMPLE(uv);
-    JSD_BLOOM_RGB core = bloomQuads(JSD_BLOOM_PARAMETER uv, pixel * (0.90 + quality * 0.18));
+    JSD_BLOOM_RGB core = bloomQuads(JSD_BLOOM_PARAMETER uv, pixel * (0.88 + quality * 0.10));
     // Both footprints preserve flat-field radiance. The outer lobe adds soft veiling glare.
     if (quality < 2.0) return center * 0.36 + core * 0.16;
-    JSD_BLOOM_UV wide = pixel * (2.35 + quality * 0.42);
+    JSD_BLOOM_UV wide = pixel * (2.00 + quality * 0.36);
     JSD_BLOOM_RGB tail = bloomQuads(JSD_BLOOM_PARAMETER uv, wide * 0.68) +
         JSD_BLOOM_SAMPLE(uv + JSD_BLOOM_UV(wide.x, 0.0)) + JSD_BLOOM_SAMPLE(uv - JSD_BLOOM_UV(wide.x, 0.0)) +
         JSD_BLOOM_SAMPLE(uv + JSD_BLOOM_UV(0.0, wide.y)) + JSD_BLOOM_SAMPLE(uv - JSD_BLOOM_UV(0.0, wide.y));
@@ -20,8 +20,8 @@ JSD_BLOOM_RGB bloomScatter(JSD_BLOOM_ARGUMENT JSD_BLOOM_UV uv, JSD_BLOOM_UV pixe
         // Eight off-axis samples close the gaps between cardinal and
         // diagonal rays. Spread the horizontal flare over a continuous
         // series of bilinear footprints instead of two displaced ghosts.
-        JSD_BLOOM_RGB corona = bloomQuads(JSD_BLOOM_PARAMETER uv, pixel * JSD_BLOOM_UV(5.45, 2.26)) +
-                              bloomQuads(JSD_BLOOM_PARAMETER uv, pixel * JSD_BLOOM_UV(2.26, 5.45));
+        JSD_BLOOM_RGB corona = bloomQuads(JSD_BLOOM_PARAMETER uv, pixel * JSD_BLOOM_UV(4.48, 1.86)) +
+                              bloomQuads(JSD_BLOOM_PARAMETER uv, pixel * JSD_BLOOM_UV(1.86, 4.48));
         JSD_BLOOM_UV a = pixel * JSD_BLOOM_UV(5.5, 0.30);
         JSD_BLOOM_UV b = pixel * JSD_BLOOM_UV(7.5, -0.25);
         JSD_BLOOM_UV c = pixel * JSD_BLOOM_UV(9.5, 0.15);
@@ -31,13 +31,13 @@ JSD_BLOOM_RGB bloomScatter(JSD_BLOOM_ARGUMENT JSD_BLOOM_UV uv, JSD_BLOOM_UV pixe
         flare += (JSD_BLOOM_SAMPLE(uv + c) + JSD_BLOOM_SAMPLE(uv - c)) * 0.008;
         flare += (JSD_BLOOM_SAMPLE(uv + d) + JSD_BLOOM_SAMPLE(uv - d)) * 0.004;
         // Move energy into the outer wings without brightening broad surfaces.
-        // Flat-field energy: 0.15 + 0.44 + 0.20 + 0.112 + 0.098.
-        return center * 0.15 + core * 0.11 + tail * 0.025 + corona * 0.014 + flare * 1.225;
+        // Flat-field energy: 0.20 + 0.40 + 0.24 + 0.096 + 0.064.
+        return center * 0.20 + core * 0.10 + tail * 0.03 + corona * 0.012 + flare * 0.8;
     }
     // Redistribute a small part of the halo into longer optical wings. The
     // weights still sum to one, including for large saturated signs.
-    JSD_BLOOM_UV nearGlare = pixel * JSD_BLOOM_UV(4.5 + 0.78 * quality, 1.15);
-    JSD_BLOOM_UV farGlare = pixel * JSD_BLOOM_UV(8.7 + 1.73 * quality, -1.65);
+    JSD_BLOOM_UV nearGlare = pixel * JSD_BLOOM_UV(4.7, 0.22);
+    JSD_BLOOM_UV farGlare = pixel * JSD_BLOOM_UV(6.7, -0.16);
     JSD_BLOOM_RGB wings = (JSD_BLOOM_SAMPLE(uv + nearGlare) + JSD_BLOOM_SAMPLE(uv - nearGlare)) * 0.029;
     wings += (JSD_BLOOM_SAMPLE(uv + farGlare) + JSD_BLOOM_SAMPLE(uv - farGlare)) * 0.011;
     return center * 0.26 + core * 0.125 + tail * 0.02 + wings;

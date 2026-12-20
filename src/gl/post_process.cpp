@@ -1,4 +1,5 @@
 #include "../internal.hpp"
+#include "../render_graph.hpp"
 
 namespace rf::gfx {
 
@@ -140,56 +141,109 @@ void Renderer::Impl::uploadLensFlares(unsigned program) {
 }
 
 void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
-    unsigned sharpScene=0;
-    unsigned current = postAdvanced(source,sharpScene);
+    using I=graph::Image;
     const auto [postWidth,postHeight]=postDimensions();
-    if (dof.fbo && settings().maximumBlur>0.f && (camera.optics || settings().aperture>0.f)) {
-        const auto subject=camera.optics?camera.optics->focusDistanceMetres:std::nullopt;
-        const bool autofocus=settings().autoFocus && !subject;
-        if (autofocus) {
-            unsigned next = 1 - focusIndex;
-            gl.UseProgram(focusProgram);
-            sampler(focusProgram, "depthMap", sceneDepth, 0);
-            sampler(focusProgram, "previous", focus[focusIndex].texture, 1);
-            projectionTerms(focusProgram, false);
-            gl.Uniform2f(uniform(focusProgram, "pixel"), 1.f / width, 1.f / height);
-            scalar(focusProgram, "farDistance", farDistance);
-            scalar(focusProgram, "dt", std::clamp(environment.deltaSeconds, 0.f, .25f));
-            scalar(focusProgram, "speed", settings().focusAdaptation);
-            integer(focusProgram, "valid", focusValid);
-            gl.BindFramebuffer(GL_FRAMEBUFFER, focus[next].fbo);
-            gl.Viewport(0, 0, 1, 1);
-            gl.BindVertexArray(fullscreenVao);
-            gl.DrawArrays(GL_TRIANGLES, 0, 3);
-            ++stats.drawCalls;
-            ++stats.postPasses;
-            focusIndex = next;
-            focusValid = true;
+    const auto aa=settings().antiAliasing;
+    // MSAA has already been resolved. At native size the unsharpened
+    // non-temporal presentation shader would simply copy the tone map.
+    const bool direct=postWidth==outputWidth && postHeight==outputHeight &&
+        aa!=AntiAliasing::TAA && aa!=AntiAliasing::FXAA && aa!=AntiAliasing::SMAA &&
+        settings().sharpening<=0.f;
+    const auto& effect=environment.speedEffects;
+    const float shutter=camera.optics?camera.optics->shutterSeconds:settings().motionBlurStrength/60.f;
+    const float fraction=std::clamp(shutter*environment.motionBlurScale /
+        std::max(1.f/360.f,environment.deltaSeconds),0.f,1.35f);
+    const auto plan=graph::postPlan({
+        .temporal=aa==AntiAliasing::TAA,
+        .exposure=true, // Also invalidates adaptation on a change to manual exposure.
+        .bloom=bloomHalo.fbo && settings().bloomStrength>0.f && environment.bloomScale>0.f,
+        .motion=settings().motionBlur!=Quality::Off && historyValid && fraction>0.f,
+        .lens=settings().depthOfField!=Quality::Off && settings().maximumBlur>0.f &&
+            (camera.optics || settings().aperture>0.f),
+        .speed=effect.radialBlur>.001f || effect.peripheralStreaks>.001f || effect.vignette>.001f,
+        .present=!direct,.postWidth=unsigned(postWidth),.postHeight=unsigned(postHeight)});
+    // At most two full-sized scratch targets: each filter reads the
+    // previous filter, and the sharp input and temporal histories stay pinned.
+    std::array<I,2> owners{I::Count,I::Count};
+    auto buffer=[&](I stage)->const TargetBuffer& {
+        const auto physical=plan.storage(stage);
+        for (unsigned i=0;i<owners.size();++i) {
+            if (owners[i]!=I::Count && owners[i]!=physical) continue;
+            owners[i]=physical;
+            auto& out=postScratch[i];
+            if (!out.fbo) out=target(GL_RGBA16F,GL_RGBA,postWidth,postHeight);
+            if (physical!=stage) {
+                ++stats.graphAliases;
+                stats.graphReusedBytes+=std::uint64_t(postWidth)*postHeight*8u;
+            }
+            return out;
         }
-        gl.UseProgram(dofProgram);
-        sampler(dofProgram, "source", current, 0);
-        sampler(dofProgram, "depthMap", sceneDepth, 1);
-        projectionTerms(dofProgram, false);
-        sampler(dofProgram, "focusMap", focus[focusIndex].texture, 2);
-        integer(dofProgram, "autoFocus", autofocus);
-        scalar(dofProgram, "focusDistance", subject.value_or(settings().focusDistance));
-        integer(dofProgram, "physicalLens", camera.optics.has_value());
-        if (camera.optics) {
-            scalar(dofProgram, "lensFocalLength", camera.optics->focalLengthMetres);
-            scalar(dofProgram, "lensFNumber", camera.optics->fNumber);
-            scalar(dofProgram, "lensSensorHeight", camera.optics->sensorHeightMetres);
-            scalar(dofProgram, "imageHeight",float(postHeight));
+        throw std::logic_error("Post graph exceeded the HDR target budget");
+    };
+    unsigned current=source,sharp=source,bloom=0;
+    plan.execute([&](I stage) {
+        switch (stage) {
+        case I::Temporal: sharp=current=temporalResolve(source); break;
+        case I::Exposure: measureExposure(sharp); break;
+        case I::Motion: current=shutterBlur(current,fraction,buffer(stage)); break;
+        case I::Lens: current=lensBlur(current,farDistance,buffer(stage)); break;
+        case I::Speed: current=applySpeedEffects(current,sharp,buffer(stage)); break;
+        case I::Bloom: bloom=drawBloom(sharp); break;
+        case I::Display: mapDisplay(current,bloom,direct); break;
+        case I::Present: antialias(display.texture); break;
+        default: throw std::logic_error("Invalid OpenGL post pass");
         }
-        scalar(dofProgram, "aperture", settings().aperture);
-        scalar(dofProgram,"maxBlur",settings().maximumBlur*float(postHeight)/float(outputHeight));
-        integer(dofProgram,"samples",effectSamples(std::array{0,8,16,24,32}[int(settings().depthOfField)],8));
-        gl.Uniform2f(uniform(dofProgram,"pixel"),1.f/postWidth,1.f/postHeight);
-        gl.Uniform2f(uniform(dofProgram,"sceneJitter"),jitter[0],jitter[1]);
-        fullscreen(dofProgram,dof.fbo,postWidth,postHeight);
-        current = dof.texture;
+    });
+    stats.graphPasses+=plan.size();
+}
+unsigned Renderer::Impl::lensBlur(unsigned current,float farDistance,const TargetBuffer& output) {
+    const auto [postWidth,postHeight]=postDimensions();
+    const auto subject=camera.optics?camera.optics->focusDistanceMetres:std::nullopt;
+    const bool autofocus=settings().autoFocus && !subject;
+    if (autofocus) {
+        unsigned next = 1 - focusIndex;
+        gl.UseProgram(focusProgram);
+        sampler(focusProgram, "depthMap", sceneDepth, 0);
+        sampler(focusProgram, "previous", focus[focusIndex].texture, 1);
+        projectionTerms(focusProgram, false);
+        gl.Uniform2f(uniform(focusProgram, "pixel"), 1.f / width, 1.f / height);
+        scalar(focusProgram, "farDistance", farDistance);
+        scalar(focusProgram, "dt", std::clamp(environment.deltaSeconds, 0.f, .25f));
+        scalar(focusProgram, "speed", settings().focusAdaptation);
+        integer(focusProgram, "valid", focusValid);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, focus[next].fbo);
+        gl.Viewport(0, 0, 1, 1);
+        gl.BindVertexArray(fullscreenVao);
+        gl.DrawArrays(GL_TRIANGLES, 0, 3);
+        ++stats.drawCalls;
+        ++stats.postPasses;
+        focusIndex = next;
+        focusValid = true;
     }
-    current=applySpeedEffects(current,sharpScene);
-    const unsigned bloom=drawBloom(sharpScene);
+    gl.UseProgram(dofProgram);
+    sampler(dofProgram, "source", current, 0);
+    sampler(dofProgram, "depthMap", sceneDepth, 1);
+    projectionTerms(dofProgram, false);
+    sampler(dofProgram, "focusMap", focus[focusIndex].texture, 2);
+    integer(dofProgram, "autoFocus", autofocus);
+    scalar(dofProgram, "focusDistance", subject.value_or(settings().focusDistance));
+    integer(dofProgram, "physicalLens", camera.optics.has_value());
+    if (camera.optics) {
+        scalar(dofProgram, "lensFocalLength", camera.optics->focalLengthMetres);
+        scalar(dofProgram, "lensFNumber", camera.optics->fNumber);
+        scalar(dofProgram, "lensSensorHeight", camera.optics->sensorHeightMetres);
+        scalar(dofProgram, "imageHeight",float(postHeight));
+    }
+    scalar(dofProgram, "aperture", settings().aperture);
+    scalar(dofProgram,"maxBlur",settings().maximumBlur*float(postHeight)/float(outputHeight));
+    integer(dofProgram,"samples",effectSamples(std::array{0,8,16,24,32}[int(settings().depthOfField)],8));
+    gl.Uniform2f(uniform(dofProgram,"pixel"),1.f/postWidth,1.f/postHeight);
+    gl.Uniform2f(uniform(dofProgram,"sceneJitter"),jitter[0],jitter[1]);
+    fullscreen(dofProgram,output.fbo,postWidth,postHeight);
+    return output.texture;
+}
+void Renderer::Impl::mapDisplay(unsigned current,unsigned bloom,bool direct) {
+    const auto [postWidth,postHeight]=postDimensions();
     gl.UseProgram(tonemapProgram);
     const auto& rain=camera.windshield;
     gl.Uniform4f(uniform(tonemapProgram,"windshieldOptions"),rain.coverage,rain.flowPhase,rain.crosswind,rain.airSpeed);
@@ -205,7 +259,7 @@ void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
     sampler(tonemapProgram, "exposureMap", exposure[exposureIndex].texture, 4);
     sampler(tonemapProgram,"luminanceMap",luminance.texture,5);scalar(tonemapProgram,"localExposure",settings().localExposure);
     scalar(tonemapProgram, "bloomStrength", bloom?settings().bloomStrength*environment.bloomScale:0.f);
-    scalar(tonemapProgram, "exposureEV", settings().exposureCompensation +
+    scalar(tonemapProgram, "exposureEV", settings().exposureCompensation+environment.exposureBiasEV +
         (camera.optics && camera.optics->physicalExposure ? float(std::log2(camera.optics->exposureMultiplier())) : 0));
     integer(tonemapProgram, "autoExposure", exposureValid);
     integer(tonemapProgram, "refinedMeter",settings().illuminationQuality==Quality::Ultra);
@@ -213,19 +267,14 @@ void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
     scalar(tonemapProgram, "contrast", settings().contrast);
     scalar(tonemapProgram, "saturation", settings().saturation);
     scalar(tonemapProgram, "temperature", settings().temperature);
+    const auto& grade=environment.daylightGrade;
+    gl.Uniform3f(uniform(tonemapProgram,"daylightGrade"),grade.strength,grade.wetness,grade.lowSun);
     scalar(tonemapProgram, "vignette", settings().vignette);
     scalar(tonemapProgram, "fusion", std::array{0.f, .15f, .3f, .5f, .7f}[int(settings().edgeFusion)]);
     gl.Uniform2f(uniform(tonemapProgram,"pixel"),1.f/postWidth,1.f/postHeight);
     gl.Uniform2f(uniform(tonemapProgram,"sceneJitter"),jitter[0],jitter[1]);
     uploadLensFlares(tonemapProgram);
-    const auto aa=settings().antiAliasing;
-    // MSAA has already been resolved. At native size the unsharpened
-    // non-temporal presentation shader would simply copy the tone map.
-    const bool direct=postWidth==outputWidth && postHeight==outputHeight &&
-        aa!=AntiAliasing::TAA && aa!=AntiAliasing::FXAA && aa!=AntiAliasing::SMAA &&
-        settings().sharpening<=0.f;
     fullscreen(tonemapProgram,direct?outputFramebuffer():display.fbo,postWidth,postHeight);
-    if (!direct) antialias(display.texture);
 }
 
 } // namespace rf::gfx

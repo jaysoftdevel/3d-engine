@@ -23,6 +23,7 @@ struct Frame {
     Float4 horizonLight,horizonDirection;
     Float4 atmosphere,cloudLayer,moonDirectionRadius,celestialOptions;
     Float4 starBasisX,starBasisY,starBasisZ;
+    Float4 daylightGrade;
 };
 struct Instance {
     Mat4 model,normal;
@@ -62,7 +63,7 @@ public:
     std::vector<std::array<unsigned,2>> tileRanges;
     std::vector<unsigned> tileIndices;
     StructuredUpload lightUpload,rangeUpload,indexUpload;
-    std::vector<Candidate> opaque,transparent,casters;
+    std::vector<Candidate> opaque,transparent,casters,occluders;
 
     void lights(Frame&,std::span<const Light>,const Mat4& view,const Mat4& projection,
                 unsigned width,unsigned height,Statistics&);

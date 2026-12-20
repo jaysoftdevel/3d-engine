@@ -64,8 +64,10 @@ struct Frame {
     Float4 horizonLight, horizonDirection; // radiance and rain, direction and exposure key
     Float4 cloudLayer; // base, thickness and horizontal wind
     Uint4 rayResources{noIndex,noIndex,0u,0u}; // TLAS, materials, query mask, range in metres
+    Float4 daylightGrade;
+    Uint4 asyncResources{noIndex,0u,noIndex,noIndex}; // particle axes SRV, sprite count, axes UAV, shadow bounds SRV
 };
-static_assert(sizeof(Instance)==416 && sizeof(Frame)==1248);
+static_assert(sizeof(Instance)==416 && sizeof(Frame)==1280);
 static_assert(sizeof(SceneLight)==96);
 
 inline Float4 vector4(V3 v,float w=0.f) { return {v.x,v.y,v.z,w}; }
