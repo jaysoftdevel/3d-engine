@@ -916,9 +916,13 @@ uniform float radius;
 float viewZ(float d){return -depthTerms.y/(d*2.-1.+depthTerms.x);}
 vec3 position(vec2 uv,float d){float z=viewZ(d);vec2 n=uv*2.-1.;return vec3(-z*(n.x+projectionXY.z)/projectionXY.x,-z*(n.y+projectionXY.w)/projectionXY.y,z);}
 void main(){
- float d=texture(depthMap,texcoord).r;
+ // Reconstruct from the actual source texel, including fractional render scales.
+ ivec2 size=textureSize(depthMap,0);
+ ivec2 pixel=clamp(ivec2(texcoord*vec2(size)),ivec2(0),size-1);
+ vec2 center=(vec2(pixel)+.5)/vec2(size);
+ float d=texelFetch(depthMap,pixel,0).r;
  if(d>=.999999){value=1.;return;}
- vec3 p=position(texcoord,d),n=normalize(mat3(view)*(texture(normalMap,texcoord).xyz*2.-1.));
+ vec3 p=position(center,d),n=normalize(mat3(view)*(texelFetch(normalMap,pixel,0).xyz*2.-1.));
  vec2 footprint=.5*projectionXY.xy*(radius/max(-p.z,.65));
  // GTAO integrates the visible cosine arc between two signed horizons.
  vec3 viewDir=normalize(-p);
@@ -930,7 +934,7 @@ void main(){
  float rot=(4.*bins.x+bins.y+.5)/16.;
  float radial=(4.*bins.y+3.5-bins.x)/16.;
  int slices=max(2,directions/2);
- float vis=0.;
+ float obscurity=0.;
  for(int i=0;i<4;i++){
   if(i>=slices)break;
   float angle=3.14159265*(float(i)+rot)/float(slices);
@@ -938,7 +942,6 @@ void main(){
   vec3 plane=normalize(cross(viewDir,vec3(axis,0)));
   vec3 tangent=cross(plane,viewDir);
   float ca=max(.00001,dot(n,viewDir)),sa=dot(n,tangent);
-  float tilt=atan(sa,ca);
   vec2 horizons=vec2(-1.);
   float phase=fract(radial+float(i)*.618034);
   vec2 stratum=.08+.84*vec2(phase,1.-phase);
@@ -948,11 +951,13 @@ void main(){
    vec2 t=(float(j)+stratum)/float(steps);
    vec2 distanceUv=.026+.974*t*t;
    for(int k=0;k<2;k++){
-    vec2 uv=texcoord+stride*(k==0?distanceUv.x:-distanceUv.y);
+    vec2 uv=center+stride*(k==0?distanceUv.x:-distanceUv.y);
     if(any(lessThanEqual(uv,vec2(0)))||any(greaterThanEqual(uv,vec2(1))))continue;
-    float sd=textureLod(depthMap,uv,0.).r;
+    ivec2 tap=ivec2(uv*vec2(size));
+    float sd=texelFetch(depthMap,tap,0).r;
     if(sd>=.999999)continue;
-    vec3 dp=position(uv,sd)-p-n*.017;
+    vec3 dp=position((vec2(tap)+.5)/vec2(size),sd)-p-n*.017;
+    if(dot(dp,n)<=0.)continue;
     float dist=length(dp);
     float h=dot(dp,viewDir)/max(.001,dist);
     // Fade distant samples back to the local tangent horizon. Fading
@@ -961,12 +966,15 @@ void main(){
     horizons[k]=max(horizons[k],mix(h,baseHorizon,smoothstep(.23*radius,radius,dist)));
    }
   }
+  if(all(lessThanEqual(horizons,vec2(-1.))))continue;
+  float tilt=atan(sa,ca);
   vec2 h=min(acos(clamp(horizons,vec2(-1),vec2(1))),vec2(1.57079633)+vec2(tilt,-tilt));
   h.y=-h.y;
   vec2 arc=vec2(ca)-length(vec2(ca,sa))*cos(2.*h-tilt)+2.*h*sa;
-  vis+=.25*(arc.x+arc.y);
+  // Subtract from the unobstructed arc of this same view slice.
+  obscurity+=max(0.,ca+sa*tilt-.25*(arc.x+arc.y));
  }
- value=clamp(1.-1.18*(1.-vis/float(slices)),.32,1.);
+ value=max(1.-1.18*obscurity/float(slices),.32);
 })GLSL";
 inline const char *aoBlur = R"GLSL(#version 460 core
 in vec2 texcoord;out float value;uniform sampler2D source,depthMap,normalMap;uniform vec2 direction;uniform vec2 depthTerms;

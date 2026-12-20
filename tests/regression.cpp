@@ -2,6 +2,7 @@
 #include "../src/particle_sample.hpp"
 #include "cinematic_tests.hpp"
 #include "lighting_tests.hpp"
+#include "ambient_plane_tests.hpp"
 #include "low_beam_tests.hpp"
 #include "pavement_tests.hpp"
 #include "anti_aliasing_tests.hpp"
@@ -470,6 +471,7 @@ int main(int argc, char **argv) {
             textureReadAheadTest(renderer,test);
             virtualTextureGraphicsTests(renderer,test);
             lightingGraphicsTests(renderer,test);
+            ambientPlaneGraphicsTests(renderer,test);
             lowBeamGraphicsTests(renderer,test);
             pavementGraphicsTests(renderer,test);
             antiAliasingGraphicsTests(renderer,test);

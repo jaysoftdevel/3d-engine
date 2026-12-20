@@ -1,4 +1,7 @@
-float3 aoPosition(float2 uv, float depth) {
+// A depth load describes the centre of its source texel. The AO grid
+// need not divide the source evenly, particularly at adaptive resolutions.
+float3 aoPosition(int2 pixel, float depth) {
+    float2 uv = (float2(pixel) + 0.5) * sourceSize.zw;
     float4 p = mul(inverseViewProjection, float4(uv * float2(2.0, -2.0) + float2(-1, 1), depth, 1));
     return p.xyz / max(0.00001, p.w);
 }
@@ -10,17 +13,18 @@ float4 occlusionSample(float2 uv, float2 position) {
     if (deviceDepth <= 0.0) return float4(1, 0, 0, 1);
     float metres = reflectionDepthMetres(deviceDepth);
     if (metres > 75.0) return float4(1, metres, 0, 1);
-    float3 world = aoPosition(uv, deviceDepth);
-    float2 stepUv = sourceSize.zw * 2.0;
-    float2 h = float2(stepUv.x, 0), v = float2(0, stepUv.y);
-    float dl = depth.Load(int3(reflectionTexel(uv - h), 0));
-    float dr = depth.Load(int3(reflectionTexel(uv + h), 0));
-    float da = depth.Load(int3(reflectionTexel(uv - v), 0));
-    float db = depth.Load(int3(reflectionTexel(uv + v), 0));
+    float3 world = aoPosition(pixel, deviceDepth);
+    float2 centerUv = (float2(pixel) + 0.5) * sourceSize.zw;
+    // Out-of-bounds loads return zero, the reversed-Z background.
+    int2 h = int2(2, 0), v = int2(0, 2);
+    float dl = depth.Load(int3(pixel - h, 0));
+    float dr = depth.Load(int3(pixel + h, 0));
+    float da = depth.Load(int3(pixel - v, 0));
+    float db = depth.Load(int3(pixel + v, 0));
     float3 dx = abs(dl - deviceDepth) < abs(dr - deviceDepth) ?
-        world - aoPosition(uv - h, dl) : aoPosition(uv + h, dr) - world;
+        world - aoPosition(pixel - h, dl) : aoPosition(pixel + h, dr) - world;
     float3 dy = abs(da - deviceDepth) < abs(db - deviceDepth) ?
-        world - aoPosition(uv - v, da) : aoPosition(uv + v, db) - world;
+        world - aoPosition(pixel - v, da) : aoPosition(pixel + v, db) - world;
     float3 view = normalizeOr(eyeTime.xyz - world, float3(0, 1, 0));
     float3 normal = normalizeOr(cross(dx, dy), view);
     normal *= dot(normal, view) < 0.0 ? -1.0 : 1.0;
@@ -30,45 +34,52 @@ float4 occlusionSample(float2 uv, float2 position) {
     // slice and integrate cosine-weighted visibility between its horizons.
     uint slices = occlusionResources.x >= 3u ? 3u : 2u;
     uint steps = occlusionResources.x >= 4u ? 3u : 2u;
-    // Each 2x2 quad covers all four angle and distance strata. A 4x4
-    // neighbourhood covers all sixteen pairs without a moving pattern.
-    float2 cell = fmod(floor(position), 4.0);
-    float2 bins = fmod(cell + 2.0 * cell.yx, 4.0);
-    float rotation = (4.0 * bins.x + bins.y + 0.5) / 16.0;
-    float radial = (4.0 * bins.y + 3.5 - bins.x) / 16.0;
-    float visibility = 0.0;
+    // Keep four strata per quad but rotate them independently between
+    // quads. This breaks up the old repeating 4x4 mask without time noise.
+    uint2 at = uint2(position);
+    uint seed = (at.x >> 1u) * 0x9e3779b9u ^ (at.y >> 1u) * 0x85ebca6bu;
+    seed = (seed ^ (seed >> 16u)) * 0x7feb352du;
+    uint2 cell = at & 1u;
+    float2 phases = frac(float2(cell + 2u * cell.yx) * 0.25 +
+                         (float2(seed & 65535u, seed >> 16u) + 0.5) / 65536.0);
+    float obscurity = 0.0;
     [loop] for (uint i=0; i<slices; ++i) {
-        float angle = pi * (float(i)+rotation) / float(slices);
+        float angle = pi * (float(i)+phases.x) / float(slices);
         float2 axis = float2(cos(angle),sin(angle));
         float3 across = rightVector.xyz * axis.x - upVector.xyz * axis.y;
         float3 tangent = normalizeOr(across - view * dot(view,across), rightVector.xyz);
         float ca = max(.00001,dot(normal,view)), sa = dot(normal,tangent);
-        float tilt = atan2(sa,ca);
         float2 horizon = float2(-1,-1);
-        float phase = frac(radial + float(i) * .618034);
+        float phase = frac(phases.y + float(i) * .618034);
         float2 stratum = .08 + .84 * float2(phase,1.0-phase);
         float2 stride = axis * pixels * sourceSize.zw;
         [loop] for (uint j=0; j<steps; ++j) {
             float2 t = (float(j)+stratum)/float(steps);
             float2 distanceUv = .026+.974*t*t;
             [unroll] for (int k=0; k<2; ++k) {
-                float2 q = uv + stride * (k==0?distanceUv.x:-distanceUv.y);
+                float2 q = centerUv + stride * (k==0?distanceUv.x:-distanceUv.y);
                 if (reflectionBorder(q)<=0.0) continue;
-                float z = depth.Load(int3(reflectionTexel(q),0));
+                int2 tap = reflectionTexel(q);
+                float z = depth.Load(int3(tap,0));
                 if (z<=0.0) continue;
-                float3 dp = aoPosition(q,z)-world-normal*.017;
+                float3 dp = aoPosition(tap,z)-world-normal*.017;
+                if (dot(dp,normal) <= 0.0) continue;
                 float dist = length(dp);
                 float h = dot(dp,view)/max(.001,dist);
                 float baseHorizon = (k==0?-sa:sa)/length(float2(ca,sa));
                 horizon[k] = max(horizon[k],lerp(h,baseHorizon,smoothstep(.23*radius,radius,dist)));
             }
         }
+        if (all(horizon <= -1.0)) continue;
+        float tilt = atan2(sa,ca);
         float2 h = min(acos(clamp(horizon,-1.0,1.0)),1.57079633+float2(tilt,-tilt));
         h.y = -h.y;
         float2 arc = ca-length(float2(ca,sa))*cos(2.0*h-tilt)+2.0*h*sa;
-        visibility += .25*(arc.x+arc.y);
+        // An open slice integrates to ca + sa*tilt. Only the missing arc
+        // represents a real blocker at grazing angles.
+        obscurity += max(0.0, ca + sa*tilt - .25*(arc.x+arc.y));
     }
-    float ao = 1.0 - clamp(1.18*(1.0-visibility/float(slices)),0.0,.62) *
+    float ao = 1.0 - min(1.18*obscurity/float(slices),.62) *
         (1.0-smoothstep(35.0,75.0,metres));
     if (occlusionResources.z != noImage && temporalResources.x != noImage) {
         Texture2D<float4> velocity = ResourceDescriptorHeap[temporalResources.x];

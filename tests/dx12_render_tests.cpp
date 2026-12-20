@@ -3,6 +3,7 @@
 #include "mesh_streaming_tests.hpp"
 #include "texture_mip_tests.hpp"
 #include "low_beam_tests.hpp"
+#include "ambient_plane_tests.hpp"
 #include <frontier/platform.hpp>
 #include <frontier/renderer.hpp>
 #include "../src/streaming_budget.hpp"
@@ -844,6 +845,7 @@ int main() {
         cityRayQueryTest(platform,renderer);
         rf::gfx::meshStreamingBudgetTests(renderer,require);
         rf::gfx::lowBeamGraphicsTests(renderer,require);
+        rf::gfx::ambientPlaneGraphicsTests(renderer,require);
         rf::gfx::cameraDepthGraphicsTests(renderer,require);
         return 0;
     } catch (const std::exception& error) {
