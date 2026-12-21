@@ -127,6 +127,74 @@ void antiAliasingGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     settings.antiAliasing=AntiAliasing::Off;
     renderer.setSettings(settings);
     camera.farPlane=650.f;
+    // Use a wall behind the shaft's conservative raster proxy, and a
+    // post narrower than the lens halo to exercise both depth tests.
+    const auto lampOptic=[&](ParticleStyle style,bool blocked) {
+        ParticleSprite optic;
+        optic.position={0,1,1};
+        optic.color={1,1,.6f,1};
+        optic.size=1.65f;
+        optic.softness=.10f;
+        optic.style=style;
+        if (style==ParticleStyle::LightCone) {
+            optic.position.y=2.6f;
+            optic.velocity={0,-3.2f,0};
+        }
+        renderer.begin(camera,env);
+        const float width=style==ParticleStyle::LensFlare?.12f:4.f;
+        if (blocked) renderer.primitive(Primitive::Box,{{0,1,-1},{width,4,.02f},0});
+        renderer.particles(std::span(&optic,1));
+        renderer.end();
+        return renderer.captureRgba();
+    };
+    const auto litPixels=[](const auto& frame,int y) {
+        int count=0;
+        for (int x=0;x<int(frame.width);++x)
+            count+=frame.rgba[4*(std::size_t(y)*frame.width+x)]>18;
+        return count;
+    };
+    const auto shaft=lampOptic(ParticleStyle::LightCone,false);
+    const auto nearWidth=litPixels(shaft,shaft.height/4);
+    check(nearWidth>4 && litPixels(shaft,shaft.height/2)>nearWidth*2 &&
+        litPixels(lampOptic(ParticleStyle::LightCone,true),shaft.height/2)==0,
+        "an illuminated shaft widens from the source and stops at camera depth");
+    const auto diffraction=lampOptic(ParticleStyle::LensFlare,false);
+    check(litPixels(diffraction,diffraction.height/2)>30 &&
+        litPixels(lampOptic(ParticleStyle::LensFlare,true),diffraction.height/2)==0,
+        "a narrow post across the optical centre extinguishes the full flare");
+    const auto halo=lampOptic(ParticleStyle::Light,false);
+    const auto offset=std::size_t(halo.height)*12/100;
+    const auto red=[&](std::size_t dx,std::size_t dy) {
+        return int(halo.rgba[4*((halo.height/2+dy)*halo.width+halo.width/2+dx)]);
+    };
+    check(red(offset,0)>25 && std::abs(red(offset,0)-red(offset*3/5,offset*4/5))<7,
+        "equal-radius samples on a resolved halo preserve circular symmetry");
+
+    // Measure both sides of the actual contact point. Translation toward
+    // the camera must not generate a long streak from radial speed alone.
+    const auto sparkCoverage=[&](V3 velocity) {
+        ParticleSprite spark;
+        spark.position={0,1,1};
+        spark.velocity=velocity;
+        spark.size=.018f;
+        spark.stretch=.012f/spark.size;
+        spark.color={6.5f,2.4f,.74f,.92f};
+        spark.style=ParticleStyle::Spark;
+        renderer.begin(camera,env);
+        renderer.particles(std::span(&spark,1));
+        renderer.end();
+        const auto frame=renderer.captureRgba();
+        std::array<int,2> count{};
+        for (int row=0;row<int(frame.height);++row)
+            count[row>=int(frame.height/2)]+=litPixels(frame,row);
+        return count;
+    };
+    const auto upward=sparkCoverage({0,31,0}),downward=sparkCoverage({0,-31,0});
+    const auto radial=sparkCoverage({0,0,-31});
+    check(upward[1]>2*upward[0] && downward[0]>2*downward[1] &&
+        radial[0]+radial[1]>0 && 3*(radial[0]+radial[1])<upward[1],
+        "sparks trail the projected motion and collapse into points along the view ray");
+
     ParticleSprite lamp;
     lamp.position={0,1,521};
     lamp.color={4.f,3.1f,2.2f,1};

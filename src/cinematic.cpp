@@ -63,7 +63,7 @@ void Renderer::particles(std::span<const ParticleSprite> particles) {
               p.color.g, p.color.b, p.color.a, p.size, p.rotation, p.stretch, p.softness, p.age})
             if (!std::isfinite(f))
                 throw std::invalid_argument("nonfinite particle sprite");
-        if (p.size <= 0 || p.softness < 0 || p.stretch < 0 || int(p.style) < 0 || p.style>ParticleStyle::InkTrail)
+        if (p.size <= 0 || p.softness < 0 || p.stretch < 0 || int(p.style) < 0 || p.style>ParticleStyle::LightCone)
             throw std::invalid_argument("invalid particle sprite");
         if (p.flight) {
             const auto& f=*p.flight;
@@ -90,9 +90,9 @@ void Renderer::Impl::prepareParticles() {
     order.clear();
     if (particleCommands.empty())
         return;
-    const float far=camera.farPlane>0?camera.farPlane:settings().viewDistance;
+    const float farLimit=camera.farPlane>0?camera.farPlane:settings().viewDistance;
     const CullingFrustum frustum(cameraVisibilityMatrix(camera.position,camera.direction,
-        camera.fovDegrees,float(outputWidth)/float(outputHeight),camera.nearPlane,far));
+        camera.fovDegrees,float(outputWidth)/float(outputHeight),camera.nearPlane,farLimit));
     const V3 forward=normalized(camera.direction);
     const float inverseProjectionHeight=2.f/(projection.m[5]*float(height));
     order.reserve(particleCommands.size());
@@ -103,6 +103,14 @@ void Renderer::Impl::prepareParticles() {
         if (particle.style==ParticleStyle::Light) {
             const float pixel=std::max(0.f,depth)*inverseProjectionHeight;
             size=std::max(size,2.45f*pixel)+1.5f*pixel;
+        }
+        else if (particle.style==ParticleStyle::LightCone)
+            size+=length(particle.velocity);
+        else if (particle.style==ParticleStyle::Spark) {
+            // Conservative support for the offset tail and the pixel filter.
+            const float tangent=length(particle.position-camera.position)/std::max(.001f,depth);
+            const float travel=size*std::min(32.f,length(particle.velocity)*tangent*particle.stretch);
+            size=std::max(size,1.55f*depth*inverseProjectionHeight)+1.74f*travel;
         }
         else extension+=length(particle.velocity)*particle.stretch;
         const float extent=1.415f*size*extension+.004f;
@@ -120,7 +128,8 @@ void Renderer::Impl::prepareParticles() {
     gpu.reserve(order.size());
     for (const auto& item:order) {
         const auto index=item.second;
-        auto &p = particleCommands[index];
+        auto p = particleCommands[index];
+        if (p.style==ParticleStyle::Spark) projectSpark(p,camera,inverseProjectionHeight);
         gpu.push_back({p.position.x, p.position.y, p.position.z, p.size, p.velocity.x, p.velocity.y,
                        p.velocity.z, p.stretch, p.color.r, p.color.g, p.color.b, p.color.a, p.rotation,
                        p.softness, p.age, float(p.style)});

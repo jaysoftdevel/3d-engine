@@ -38,6 +38,9 @@ void compactMeshStorage(std::vector<T>& data) {
 
 } // namespace
 
+MeshStagingScope Renderer::tryBackgroundMeshStaging() {
+    return impl->meshArchive.tryBackground();
+}
 MeshId Renderer::stageMesh(std::vector<Vertex> vertices) {
     validateMesh(vertices);
     if (vertices.size()*sizeof(Vertex)>meshBudget)
@@ -222,7 +225,8 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres,T
     t.lastRequested=i.streamingFrame;
     if (t.demand.request(std::uint64_t(i.streamingFrame)+1u,level,t.residentMip,distanceMetres,priority))
         i.textureRequests.push_back(id.value);
-    if (t.softwareBc7) prepareTexture(id,edgePixels,distanceMetres,priority);
+    if (t.softwareBc7 && level<t.residentMip && priority==t.demand.priority)
+        prepareTexture(id,edgePixels,distanceMetres,priority);
 }
 void Renderer::prepareTexture(TextureId id,int edgePixels,float distanceMetres,TexturePriority priority) {
     auto& i=*impl;
@@ -231,11 +235,15 @@ void Renderer::prepareTexture(TextureId id,int edgePixels,float distanceMetres,T
     if (!std::isfinite(distanceMetres) || distanceMetres<0.f)
         throw std::invalid_argument("Invalid texture preparation distance");
     const auto& texture=found->second;
-    const int goal=std::max(texture.residentMip-2,i.textureMip(texture,std::max(edgePixels,32)));
-    for (int level=texture.residentMip-1;level>=goal;--level) {
+    // Tiny tail levels upload inline and do not consume either worker
+    // slot. Start decoding the first expensive levels on the initial scan.
+    const int goal=i.textureMip(texture,std::max(edgePixels,32));
+    unsigned jobsLeft=2;
+    for (int level=texture.residentMip-1;level>=goal && jobsLeft;--level) {
         const auto& mip=texture.mips[level];
         const auto bytes=uploadedMipBytes(texture,mip);
         if (bytes<=smallDecodeBytes) continue;
+        --jobsLeft;
         i.preparedTextures.stage(id.value,level,std::uint64_t(i.streamingFrame)+1u,bytes,
             distanceMetres,priority==TexturePriority::Visible,[width=mip.width,height=mip.height,
                 blocks=mip.softwareBlocks,backing=mip.backing] {
@@ -480,20 +488,28 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     stats.texturePreparedRamBytes=preparedTextures.bytes();
     stats.texturePreparedPending=preparedTextures.pending();
     const auto resident=[&](unsigned id) { return textures.at(id).residentMip; };
-    detail::orderTextureRequests(textureRequestQueues,textureRequests,requestFrame,[&](unsigned id) {
+    const auto lookup=[&](unsigned id) {
         const auto found=textures.find(id);
         return found==textures.end()?nullptr:&found->second.demand;
-    },resident);
-    const auto burstDeadline=!preloadView && textureRequestQueues[0].size()>=detail::textureBurstBacklog?
-        Clock::now()+detail::textureBurstCpuTime:Clock::time_point{};
+    };
+    if (driving) detail::retainTextureForecasts(textureRequestQueues,textureRequests,requestFrame,lookup,resident);
+    detail::orderTextureRequests(textureRequestQueues,textureRequests,requestFrame,lookup,resident);
+    // Tiny previews may fit the byte budget yet cost dozens of driver
+    // calls. Give each lane one chance before enforcing the CPU deadline.
+    const auto deadline=preloadView?Clock::time_point::max():Clock::now()+detail::textureBurstCpuTime;
+    std::array<unsigned,2> uploads{};
     bool burst=false;
-    const auto missedDeadline=[&] { return burst && Clock::now()>=burstDeadline; };
     const auto streamLane=[&](unsigned lane,std::size_t budget) {
+        const auto missedDeadline=[&] {
+            return !preloadView && (uploads[lane] || burst) && Clock::now()>=deadline;
+        };
         const auto finish=stats.mipUploadBytes+budget;
         for (const auto& entry:textureRequestQueues[lane]) {
             if (stats.mipUploadBytes>=finish || missedDeadline()) break;
             auto& t=textures.at(entry.second);
-            const int desired=std::max(t.demand.level,textureMip(t,caps.maxTextureSize));
+            const int target=std::max(t.demand.level,textureMip(t,caps.maxTextureSize));
+            const int desired=detail::texturePromotionGoal(target,t.residentMip,textureMip(t,128),
+                textureRequestQueues[lane].size(),t.demand.age(requestFrame),preloadView || burst);
             const int previousMip=t.residentMip;
             for (int level=t.residentMip-1;level>=desired && !missedDeadline();--level) {
                 const auto remaining=finish-stats.mipUploadBytes;
@@ -503,6 +519,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
                 if (t.softwareBc7 && !prepared && !preloadView &&
                     uploadedMipBytes(t,t.mips[level])>smallDecodeBytes) break;
                 const auto pixels=prepared?std::span<const unsigned char>(*prepared):std::span<const unsigned char>{};
+                ++uploads[lane];
                 if (t.pendingMip<0 && uploadedMipBytes(t,t.mips[level])<=remaining) uploadMip(t,level,pixels);
                 else if (!uploadMipPart(t,level,remaining,pixels)) break;
             }
@@ -517,7 +534,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     if (preloadView) streamLane(0u,mipBudget*12u);
     else detail::shareTextureBudget(textureRequestQueues,detail::uploadBudgetForFrame(mipBudget,environment.deltaSeconds),
         stats,streamLane);
-    if (burstDeadline!=Clock::time_point{}) {
+    if (!preloadView && textureRequestQueues[0].size()>=detail::textureBurstBacklog) {
         burst=true;
         streamLane(0u,detail::textureBurstAllowance(textureRequestQueues,mipBudget,stats));
     }

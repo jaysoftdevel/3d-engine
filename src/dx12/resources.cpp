@@ -158,6 +158,13 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     stats.texturePreparedRamBytes=a.preparedTextures.bytes();
     stats.texturePreparedPending=a.preparedTextures.pending();
     const int cap=std::min(caps.maxTextureSize,textureEdgeLimit(report.effective.textureQuality));
+    const auto resident=[&](unsigned id) { return a.textures.at(id).residentTop; };
+    const auto lookup=[&](unsigned id) {
+        const auto found=a.textures.find(id);
+        return found==a.textures.end()?nullptr:&found->second.demand;
+    };
+    if (!preloadView && !policy.pressure && !copyPressure)
+        detail::retainTextureForecasts(a.textureRequestQueues,a.textureRequests,a.frame,lookup,resident);
     const auto desiredTop=[&](const TextureMipSource& source) {
         return std::max(mipForEdge(source,cap),source.demand.level);
     };
@@ -236,11 +243,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             }
         }
     }
-    const auto resident=[&](unsigned id) { return a.textures.at(id).residentTop; };
-    detail::orderTextureRequests(a.textureRequestQueues,a.textureRequests,a.frame,[&](unsigned id) {
-        const auto found=a.textures.find(id);
-        return found==a.textures.end()?nullptr:&found->second.demand;
-    },resident);
+    detail::orderTextureRequests(a.textureRequestQueues,a.textureRequests,a.frame,lookup,resident);
     unsigned mipEvictions=evictions.mips;
     const auto makeTextureRoom=[&](std::size_t added,std::size_t limit) {
         if (added && textureDetail+added>limit+disposableTextureBytes) return false;
@@ -287,7 +290,9 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     const auto streamTexture=[&](unsigned id,unsigned lane,std::size_t& budget) {
         auto& source=a.textures.at(id);
         if (a.copyingTextures.contains(id)) return;
-        const auto goal=desiredTop(source);
+        const auto goal=detail::texturePromotionGoal(desiredTop(source),source.residentTop,
+            mipForEdge(source,256),a.textureRequestQueues[lane].size(),source.demand.age(a.frame),
+            preloadView || burst);
         const auto base=coarseTop(source,cap);
         const auto locatePending=[&]() -> std::optional<TextureBuild>& {
             for (auto& pending:a.pendingTextures)
@@ -316,9 +321,12 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
             // predicted mips. Aged requests and visible textures can still
             // progress directly when the preparation queue is occupied.
             const auto detailLimit=availableDetail();
-            if (!continuing && useCopyQueue && lane==1u && uploadBytes>=256u*1024u && source.demand.age(a.frame)<12u &&
-                allowance.fits(uploadBytes,tailBytes(source,newTop)) &&
-                tailBytes(source,newTop)<=remainingBytes(detailLimit,textureDetail)) break;
+            const auto preferAsync=[&](int level,std::size_t bytes) {
+                return useCopyQueue && lane==1u && bytes>=256u*1024u && source.demand.age(a.frame)<12u &&
+                    allowance.fits(bytes,tailBytes(source,level)) &&
+                    tailBytes(source,level)<=remainingBytes(detailLimit,textureDetail);
+            };
+            if (!continuing && preferAsync(newTop,uploadBytes)) break;
             auto added=detailFor(newTop,uploadBytes);
             const unsigned allocationLimit=preloadView?48u:lane==0u?24u:8u;
             if (!continuing && allocations[lane]>=allocationLimit) break;
@@ -327,7 +335,10 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
                 while (newTop>goal) {
                     const auto bytes=source.levels[static_cast<std::size_t>(newTop-1)].view().size();
                     const auto detail=detailFor(newTop-1,bytes);
-                    if (bytes>budget-uploadBytes || textureDetail+added+detail>detailLimit) break;
+                    // A tiny leading level must not drag a large forecast
+                    // into the graphics list when COPY can upload it in parallel.
+                    if (bytes>budget-uploadBytes || textureDetail+added+detail>detailLimit ||
+                        preferAsync(newTop-1,bytes)) break;
                     --newTop;
                     uploadBytes+=bytes;
                     added+=detail;

@@ -116,6 +116,74 @@ void forecastTest() {
     store.prime(order,lookup); // Safe teardown with in-flight jobs.
 }
 
+void backgroundStagingTest() {
+    using Archive=detail::MeshArchive;
+    Archive store(0);
+    std::vector<unsigned> empty;
+    std::vector<Vertex> base(3);
+    base.front().p.x=72.f;
+    std::vector<Archive::Ref> refs{store.stage(base,empty)};
+    const auto lookup=[&](unsigned id)->const auto& { return refs.at(id); };
+    const unsigned zero=0;
+    Archive::View live{};
+    {
+        // Stall the reader at the file cursor before putting writes on the
+        // same worker. Neither staging nor first use may wait on the worker.
+        std::lock_guard blocked(refs.front().file->cursor);
+        store.prime(std::span(&zero,1u),lookup);
+        {
+            auto batch=store.tryBackground();
+            check(bool(batch) && !store.tryBackground());
+            for (unsigned i=1;i<=Archive::maxWrites;++i) {
+                std::vector<Vertex> vertices(i%2u?3u:399u);
+                vertices.front().p.x=float(i);
+                const auto n=static_cast<unsigned>(vertices.size());
+                std::vector<unsigned> indices{0u,1u,n-1u};
+                const auto* address=vertices.data();
+                refs.push_back(store.stage(vertices,indices));
+                const auto& ref=refs.back();
+                check(!vertices.capacity() && !indices.capacity() && store.ready(ref));
+                check(ref.bytes()==n*sizeof(Vertex)+3u*sizeof(unsigned));
+                live=store.read(ref,{},{});
+                check(live.vertices.data()==address && live.vertices.front().p.x==float(i));
+                check(live.indices.back()==n-1u);
+            }
+            // Oversized submissions preserve the original RAM geometry.
+            std::vector<Vertex> extra(3);
+            auto beyond=store.stage(extra,empty);
+            check(!beyond.bytes() && extra.size()==3u);
+        }
+        check(!store.tryBackground());
+        check(!store.ready(refs.front()));
+    }
+    const auto timeout=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    while (store.ready(refs.back()) && std::chrono::steady_clock::now()<timeout) {
+        store.prime({},lookup);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(!store.ready(refs.back()) && bool(store.tryBackground()));
+    // Publication cannot invalidate a view borrowed until the next read.
+    check(live.vertices.front().p.x==float(Archive::maxWrites));
+    for (unsigned i=1;i<refs.size();++i) {
+        const auto data=store.read(refs[i],{},{});
+        check(data.vertices.front().p.x==float(i) && data.indices.back()+1u==data.vertices.size());
+    }
+    // Leaving the scope restores synchronous explicit loading.
+    std::vector<Vertex> fresh(3);
+    check(bool(store.stage(fresh,empty).file));
+
+    // The byte cap also applies when the count limit has not been reached.
+    // Tear down with outstanding writes and with their handles discarded.
+    auto batch=store.tryBackground();
+    check(bool(batch));
+    for (unsigned i=0;i<Archive::maxWriteBytes/(2u<<20);++i) {
+        std::vector<Vertex> vertices((2u<<20)/sizeof(Vertex));
+        check(store.stage(vertices,empty).bytes()>0u);
+    }
+    std::vector<Vertex> over((2u<<20)/sizeof(Vertex));
+    check(!store.stage(over,empty).bytes() && !over.empty());
+}
+
 void pageTest() {
     using Pool=dx12::GeometryPages<unsigned>;
     Pool pool;
@@ -161,6 +229,7 @@ void pageTest() {
 int main() {
     archiveTest();
     forecastTest();
+    backgroundStagingTest();
     pageTest();
-    std::cout<<"Archive round trips, bounded forecast, interleaved loads and 50000 page allocations passed\n";
+    std::cout<<"Archive round trips, nonblocking staging, bounded forecast, interleaved loads and 50000 page allocations passed\n";
 }

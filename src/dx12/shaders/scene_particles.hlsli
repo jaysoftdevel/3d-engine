@@ -7,6 +7,8 @@ struct ParticleVertex {
     nointerpolation float age : TEXCOORD3;
     nointerpolation float softness : TEXCOORD4;
     nointerpolation float phase : TEXCOORD5;
+    nointerpolation float4 aperture : TEXCOORD6;
+    nointerpolation float3 beam : TEXCOORD7;
 };
 // The same transform is evaluated once per sprite on compute or inline
 // in the vertex shader on small batches and single-queue devices.
@@ -71,8 +73,23 @@ ParticleVertex particleVs(uint vertex : SV_VertexID, uint instanceID : SV_Instan
     output.softness = sprite.shape.y;
     output.phase = sprite.velocityRotation.w;
     output.world = sprite.positionSize.xyz + basis.x.xyz * corners[vertex].x + basis.y.xyz * corners[vertex].y;
-    output.position = mul(viewProjection, float4(output.world, 1));
+    output.aperture = sprite.positionSize;
+    output.beam = sprite.velocityRotation.xyz;
     output.color = sprite.color;
+    if (output.style == 15u) {
+        float3 mid = sprite.positionSize.xyz + output.beam * 0.5 - eyeTime.xyz;
+        float bound = sqrt(0.25 * dot(output.beam, output.beam) + sprite.positionSize.w * sprite.positionSize.w);
+        float d = length(mid);
+        float3 alongView = mid / max(0.001, d);
+        float3 reference = abs(dot(alongView, upVector.xyz)) > 0.99 ? rightVector.xyz : upVector.xyz;
+        float3 along = normalizeOr(cross(alongView, reference),rightVector.xyz);
+        float3 across = cross(along, alongView);
+        output.world = eyeTime.xyz + mid + (along * corners[vertex].x + across * corners[vertex].y - alongView) * bound;
+        output.color.a *= smoothstep(bound+0.35, bound+2.0, d);
+    }
+    // Reject a shaft whose proxy has reached the camera before it can
+    // cover the viewport with fragments of zero optical weight.
+    output.position = output.color.a < 0.001 ? float4(0,0,-1,1) : mul(viewProjection, float4(output.world, 1));
     return output;
 }
 float2 emitterIntegral(float2 x) {
@@ -87,8 +104,44 @@ float emitterCoverage(float2 uv, float2 footprint, float support) {
         (2.0 * halfWidth);
     return max(0.0, coverage.x * coverage.y);
 }
+#define JSD_LAMP_TEXT(...) __VA_ARGS__
+#define JSD_LAMP_V2 float2
+#define JSD_LAMP_V3 float3
+#include "lamp_optics.inc"
+#undef JSD_LAMP_V3
+#undef JSD_LAMP_V2
+#undef JSD_LAMP_TEXT
+#define JSD_SPARK_TEXT(...) __VA_ARGS__
+#include "spark_profile.inc"
+#undef JSD_SPARK_TEXT
+
+float particleDepthDistance(int2 pixel) {
+    Texture2D<float> sceneDepth = ResourceDescriptorHeap[sceneFeatures.x];
+    float depth = sceneDepth.Load(int3(pixel, 0));
+    if (depth <= 0.0) return 1e5;
+    float2 uv = (float2(pixel) + 0.5) * sourceSize.zw;
+    float4 hit = mul(inverseViewProjection, float4(uv * float2(2, -2) + float2(-1, 1), depth, 1));
+    return length(hit.xyz / max(0.000001, hit.w) - eyeTime.xyz);
+}
 [earlydepthstencil]
 float4 particlePs(ParticleVertex input) : SV_Target {
+    if (input.style == 15u) {
+        float3 toPlane = input.world - eyeTime.xyz;
+        float last = particleDepthDistance(int2(input.position.xy));
+        float scatter = lampScattering(normalizeOr(toPlane,float3(0,0,1)),last,input.aperture.xyz-eyeTime.xyz,
+            input.beam,input.softness,input.aperture.w);
+        return float4(input.color.rgb,scatter*input.color.a);
+    }
+    if (input.style == 14u) {
+        float4 clipPos = mul(viewProjection,float4(input.aperture.xyz,1));
+        float2 center = (clipPos.xy / max(0.001,clipPos.w)) * float2(0.5,-0.5) + 0.5;
+        int2 pixel = int2(clamp(center * sourceSize.xy, 0.0, sourceSize.xy - 1.0));
+        float blocker = particleDepthDistance(pixel);
+        float visible = smoothstep(-0.02,0.0,blocker-length(input.aperture.xyz-eyeTime.xyz));
+        float2 footprint = fwidth(input.texturePosition);
+        float flare = lampDiffraction(input.texturePosition,max(footprint.x,footprint.y));
+        return float4(input.color.rgb,flare * visible * input.color.a);
+    }
     if (input.style >= 11) {
     float s=input.texturePosition.yx.x, t=input.texturePosition.yx.y;
     float widthAA=min(.18,max(.014,fwidth(t)+fwidth(s)*.42));
@@ -122,14 +175,17 @@ float4 particlePs(ParticleVertex input) : SV_Target {
     float opacity = exp(-r * 3.8) * (1.0 - smoothstep(0.62, 1.0, r));
     if (input.style == 4) {
         float2 footprint = max(fwidth(input.texturePosition), 0.0001);
-        opacity = emitterCoverage(input.texturePosition, footprint, 0.51) +
-            0.24 * emitterCoverage(input.texturePosition, footprint, 0.84);
+        opacity = (exp(-11.0 * r) + 0.24 * exp(-5.0 * r)) * (1.0 - smoothstep(0.48,1.0,r));
+        float unresolved = smoothstep(0.15,0.31,max(footprint.x,footprint.y));
+        if (unresolved > 0.0) opacity = lerp(opacity, emitterCoverage(input.texturePosition, footprint, 0.51) +
+            0.24 * emitterCoverage(input.texturePosition, footprint, 0.78), unresolved);
     }
     if (input.style == 5) opacity = 1.0 - smoothstep(0.74, 0.90,
         max(abs(input.texturePosition.x - input.texturePosition.y * 0.3), abs(input.texturePosition.y)));
-    if (input.style == 2)
-        opacity = (1.0 - smoothstep(0.05, 0.95, abs(input.texturePosition.x))) *
-            (1.0 - smoothstep(0.12, 1.0, abs(input.texturePosition.y)));
+    if (input.style == 2) {
+        float2 footprint = fwidth(input.texturePosition);
+        opacity = sparkProfile(input.texturePosition.y, input.texturePosition.x, footprint.y, footprint.x);
+    }
     bool rain = input.style == 9;
     if (rain || input.style == 10) {
         float2 footprint = max(fwidth(input.texturePosition), 0.0001);

@@ -6,6 +6,7 @@
 #include "overlay.hpp"
 #include "stream_demand.hpp"
 #include "../mip_reveal.hpp"
+#include "../texture_stream_order.hpp"
 
 #include <array>
 #include <limits>
@@ -24,7 +25,7 @@ struct Mesh {
     std::size_t bytes{};
     std::size_t dynamicCapacity{};
     StreamDemand demand;
-    unsigned lastUse{};
+    unsigned lastUse{},drawFrame{};
 };
 struct Texture {
     ComPtr<ID3D11Texture2D> data;
@@ -36,11 +37,11 @@ struct Texture {
         return mips[level];
     }
     DXGI_FORMAT format=outputFormat;
-    int width{},height{},resident{},coarse{},wanted{};
+    int width{},height{},resident{},coarse{};
     std::size_t bytes{};
-    bool normalXY{},atlas{},visible{};
-    StreamDemand demand;
-    unsigned lastUse{};
+    bool normalXY{},atlas{};
+    detail::TextureDemand demand;
+    unsigned lastUse{},promotedAt{};
     detail::MipReveal reveal;
 };
 struct UiVertex { float x,y; Color color; };
@@ -77,6 +78,7 @@ struct Renderer::Impl {
     std::unordered_map<unsigned,dx11::Mesh> meshes;
     std::unordered_map<unsigned,dx11::Texture> textures;
     std::vector<unsigned> meshRequests,textureRequests;
+    detail::TextureQueues textureRequestQueues;
     std::unordered_set<unsigned> residentMeshes;
     std::vector<std::pair<float,unsigned>> meshRequestPriorities;
     std::array<MeshId,3> primitives{};

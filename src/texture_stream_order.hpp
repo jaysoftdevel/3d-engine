@@ -23,9 +23,16 @@ struct TextureDemand {
     float distance{};
     int level{-1};
     TexturePriority priority{TexturePriority::Visible};
+    unsigned forecastGap{};
 
     bool request(std::uint64_t now,int top,int resident,float metres,TexturePriority kind) {
-        if (frame!=now || level<0 || (kind==TexturePriority::Visible && priority==TexturePriority::LookAhead)) {
+        // An already sharp enough visible instance must not cancel an
+        // upcoming closer instance of the same facade. Only an unmet visible
+        // target takes precedence, regardless of submission order.
+        const bool replace=kind==TexturePriority::Visible?
+            (top<resident || !waiting(resident)):(!waiting(resident) && top<resident);
+        forecastGap=0;
+        if (frame!=now || level<0 || (kind!=priority && replace)) {
             frame=now;
             level=top;
             distance=metres;
@@ -34,10 +41,7 @@ struct TextureDemand {
             level=std::min(level,top);
             distance=std::min(distance,metres);
         }
-        if (!waiting(resident)) {
-            firstPending=0;
-            return false;
-        }
+        if (!waiting(resident)) return false;
         if (!firstPending || now-lastPending>2u) firstPending=now;
         lastPending=now;
         if (queuedFrame==now) return false;
@@ -56,6 +60,37 @@ inline constexpr unsigned textureQueue(TexturePriority priority) {
 }
 
 using TextureQueues=std::array<std::vector<std::pair<float,unsigned>>,2>;
+
+// A route scan may revisit a material only every few frames. Keep a small
+// set of unfinished predictions alive while the CPU worker or copy queue
+// catches up. Never revive visible work, expired turns or a superseded goal.
+// The previous sorted queue provides the candidates without a texture scan.
+inline constexpr unsigned forecastGraceFrames=6u;
+template<class Lookup,class Resident>
+void retainTextureForecasts(const TextureQueues& queues,std::vector<unsigned>& requested,
+                            std::uint64_t frame,Lookup lookup,Resident resident) {
+    unsigned retained=0;
+    for (const auto& entry:queues[1]) {
+        const auto id=entry.second;
+        auto* demand=lookup(id);
+        if (!demand || demand->frame+1u!=frame ||
+            demand->priority!=TexturePriority::LookAhead || demand->forecastGap>=forecastGraceFrames ||
+            !demand->waiting(resident(id))) continue;
+        ++demand->forecastGap;
+        demand->frame=demand->queuedFrame=demand->lastPending=frame;
+        requested.push_back(id);
+        if (++retained>=24u) break;
+    }
+}
+
+// Cover several newly seen surfaces before allowing one large texture
+// to take a whole frame. Once the preview is live, or after a short wait,
+// the normal target wins. Loading screens can always go straight to it.
+inline int texturePromotionGoal(int target,int resident,int preview,std::size_t backlog,
+                                unsigned age,bool preload) {
+    if (preload || backlog<6u || age>=2u || resident<=preview) return target;
+    return std::max(target,preview);
+}
 
 inline constexpr std::size_t uploadBudgetForFrame(std::size_t bytes,float seconds) {
     // At 30 Hz allow up to the same bytes per second as at 60 Hz.
@@ -85,7 +120,9 @@ void orderTextureRequests(TextureQueues& queues,const std::vector<unsigned>& req
         // A growing age bonus limits starvation from continuously entering the
         // view of closer materials. Ignore older work that has left the request set.
         const float ageing=priority==0u?12.f:42.f;
-        queues[priority].emplace_back(request->distance-ageing*float(std::min(request->age(frame),240u)),id);
+        // A non-renewed forecast loses priority faster than it gains age.
+        const float rank=request->distance+96.f*float(request->forecastGap);
+        queues[priority].emplace_back(rank-ageing*float(std::min(request->age(frame),240u)),id);
     }
     for (auto& queue:queues) std::sort(queue.begin(),queue.end());
 }

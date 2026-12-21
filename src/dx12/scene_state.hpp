@@ -81,7 +81,7 @@ struct RenderQueue {
     std::vector<Sprite> sprites;
     std::vector<FogRegion> fogRegions;
     unsigned lightSpriteStart{};
-    bool nearbyReceiver{},contactLight{},earlyDepth{};
+    bool nearbyReceiver{},contactLight{},earlyDepth{},depthSprites{};
     void reset() {
         // prepare() resizes and overwrites all instance slots after selection.
         // Retaining the size avoids clearing the full stream on every frame.
@@ -96,7 +96,7 @@ struct RenderQueue {
         sprites.clear();
         fogRegions.clear();
         lightSpriteStart=0;
-        nearbyReceiver=contactLight=earlyDepth=false;
+        nearbyReceiver=contactLight=earlyDepth=depthSprites=false;
     }
 };
 struct FrameScratch {
@@ -203,7 +203,7 @@ ComPtr<ID3D12Resource> target(Device& gpu,unsigned width,unsigned height,DXGI_FO
 void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights,const Mat4& view,
     const Mat4& projection,float nearPlane,float farPlane,const SceneTargets& targets,Statistics* stats);
 void addSprites(FrameScratch& scratch,std::span<const ParticleSprite> sprites,const Camera& camera,
-    const CullingFrustum& frustum,Statistics& stats);
+    const CullingFrustum& frustum,float inverseProjectionHeight,Statistics& stats);
 void prepareFroxelFog(Frame& frame,FrameScratch& scratch,std::span<const FogVolume> regions,
     const CullingFrustum& frustum,const GraphicsSettings& settings,const SceneTargets& targets,
     float farPlane);

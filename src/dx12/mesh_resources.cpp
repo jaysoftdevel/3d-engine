@@ -174,6 +174,9 @@ MeshId Renderer::createIndexedMesh(std::span<const Vertex> vertices,std::span<co
     observeMesh(impl->observer,id,vertices,indices);
     return id;
 }
+MeshStagingScope Renderer::tryBackgroundMeshStaging() {
+    return assets(*impl).meshArchive.tryBackground();
+}
 MeshId Renderer::stageMesh(std::vector<Vertex> vertices) {
     MeshBounds bounds{};
     validateMesh(vertices,{},&bounds);

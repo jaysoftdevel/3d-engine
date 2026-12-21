@@ -42,10 +42,27 @@ void main(){
  }
  color=vec4(clamp(background,vec3(0),vec3(60000)),1);normal=vec4(.5,1,.5,1);surface=vec4(1,0,1,0);motion=vec4(texcoord-previousUV,farDistance,farDistance);}
 )GLSL";
+#define JSD_LAMP_V2 vec2
+#define JSD_LAMP_V3 vec3
+#define JSD_STRINGIFY_LAMP(...) #__VA_ARGS__
+#define JSD_LAMP_TEXT(...) JSD_STRINGIFY_LAMP(__VA_ARGS__)
+inline constexpr char lampOptics[]=
+#include "dx12/shaders/lamp_optics.inc"
+;
+#undef JSD_LAMP_TEXT
+#undef JSD_STRINGIFY_LAMP
+#undef JSD_LAMP_V3
+#undef JSD_LAMP_V2
+#define JSD_SPARK_TEXT(...) #__VA_ARGS__
+inline constexpr char sparkProfile[]=
+#include "dx12/shaders/spark_profile.inc"
+;
+#undef JSD_SPARK_TEXT
 inline const char *particleVertex = R"GLSL(#version 460 core
 layout(location=0)in vec4 centerSize;layout(location=1)in vec4 velocityStretch;
 layout(location=2)in vec4 rgba;layout(location=3)in vec4 properties;
-uniform mat4 vp,view;uniform vec3 right,up;uniform float projectionHeight;
+uniform mat4 vp,view;uniform vec3 right,up,eye;uniform float projectionHeight;
+flat out vec4 aperture;flat out vec3 beam;
 out vec2 uv;out vec4 tint;out vec4 options;out float linearDepth;out vec3 world;
 void main(){
  vec2 corners[6]=vec2[](vec2(-1,-1),vec2(1,-1),vec2(1,1),vec2(-1,-1),vec2(1,1),vec2(-1,1));
@@ -54,7 +71,19 @@ void main(){
  vec3 along=right,across=up;float extent=1.,size=centerSize.w;
  vec3 center=centerSize.xyz,velocity=velocityStretch.xyz;
  tint=rgba;
- if(properties.w>3.5 && properties.w<4.5){
+ aperture=centerSize;beam=velocity;
+ if(properties.w==15.){
+  // A tangent plane to the near side of the bounding sphere. Hardware
+  // depth can reject occluded shafts without clipping the visible chord.
+  vec3 mid=center+.5*beam-eye;
+  float bound=sqrt(.25*dot(beam,beam)+size*size);
+  float d=length(mid);
+  vec3 alongView=mid/max(.001,d);
+  along=normalize(cross(alongView,abs(dot(up,alongView))>.99?right:up));
+  across=cross(along,alongView);
+  center=eye+mid-alongView*bound;size=bound;
+  tint.a*=smoothstep(bound+.35,bound+2.,d);
+ }else if(properties.w>3.5 && properties.w<4.5){
   // Resolve a lamp core and soft edge even when the fixture is smaller than one pixel.
   float pixel=max(0.,-(view*vec4(center,1)).z)/projectionHeight;
   size=max(size,2.45*pixel);
@@ -73,6 +102,7 @@ void main(){
 )GLSL";
 inline const std::string particleFragment = std::string(R"GLSL(#version 460 core
 in vec2 uv;in vec4 tint,options;in float linearDepth;in vec3 world;
+flat in vec4 aperture;flat in vec3 beam;uniform mat4 vp;
 uniform sampler2D depthMap;uniform sampler3D noiseVolume;uniform vec2 viewport;
 uniform vec2 depthTerms;uniform vec3 eye,sun,sunColor,skyColor;uniform float sunIntensity;
 uniform samplerBuffer smokeLights;
@@ -80,7 +110,7 @@ uniform usamplerBuffer smokeLightRanges,smokeLightIndices;
 uniform vec4 smokeGrid;
 uniform vec2 smokeGridDepth;
 layout(location=0)out vec4 color;layout(location=1)out vec4 reactive;
-)GLSL")+lighting::layerFog+R"GLSL(
+)GLSL")+lighting::layerFog+lampOptics+sparkProfile+R"GLSL(
 // Antiderivative of the compact (1 - x*x)^2 light profile.
 vec2 emitterIntegral(vec2 x){
  vec2 p=clamp(x,-1.,1.),q=p*p;
@@ -125,9 +155,29 @@ void main(){
  int style=int(options.w+.5);
  vec2 footprint=max(fwidth(uv),vec2(.0001));
  float radius=length(uv);
- if(style!=4 && style<11 && radius>1.)discard;
+ if(style!=2 && style!=4 && style<11 && radius>1.)discard;
  vec2 screen=gl_FragCoord.xy/viewport;
  float scene=depthTerms.y/(texture(depthMap,screen).r*2.-1.+depthTerms.x);
+ if(style==15){
+  vec3 toPlane=world-eye;
+  float lengthMetres=length(toPlane);
+  float last=scene*lengthMetres/max(.001,linearDepth);
+  float glow=lampScattering(toPlane/max(.001,lengthMetres),last,aperture.xyz-eye,beam,options.y,aperture.w);
+  if(glow*tint.a<.00015)discard;
+  color=vec4(tint.rgb*(glow*tint.a),0.);
+  reactive=vec4(0,0,0,1);return;
+ }
+ if(style==14){
+  // Test the emitter as well as each pixel. A post partly covering the
+  // halo must block the whole diffraction pattern if it hides the LED.
+  vec4 clip=vp*vec4(aperture.xyz,1.);
+  vec2 center=clip.xy/max(.001,clip.w)*.5+.5;
+  float blocker=depthTerms.y/(textureLod(depthMap,center,0.).r*2.-1.+depthTerms.x);
+  float visible=smoothstep(-.018,.0,blocker-clip.w);
+  float flare=lampDiffraction(uv,max(footprint.x,footprint.y))*visible*tint.a;
+  if(flare<.00015)discard;
+  color=vec4(tint.rgb*flare,0.);reactive=vec4(0,0,0,1);return;
+ }
  float fade=clamp((scene-linearDepth)/max(options.y,.001),0.,1.)*tint.a;
  if(fade<.0014)discard;
  if(style>=11){
@@ -161,7 +211,12 @@ void main(){
 }
  if(style==4){
   // Integrate over each pixel so a distant lamp keeps its energy across jitter and motion.
-  float glow=emitterCoverage(footprint,.51)+.24*emitterCoverage(footprint,.78);
+  // Only unresolved cores need the separable pixel integral. Large
+  // highlights must be rotationally symmetric, including the outer halo.
+  float r2=dot(uv,uv);
+  float glow=(exp(-11.*r2)+.24*exp(-5.*r2))*(1.-smoothstep(.48,1.,r2));
+  float unresolved=smoothstep(.15,.31,max(footprint.x,footprint.y));
+  if(unresolved>0.)glow=mix(glow,emitterCoverage(footprint,.51)+.24*emitterCoverage(footprint,.78),unresolved);
   vec3 emission=fogLayer(tint.rgb,world-eye,eye.y,true)*(fade*glow);
   color=vec4(emission,0.);
   // The opaque depth and motion buffers belong to the background behind this sprite.
@@ -178,7 +233,11 @@ if(style==9 || style==10){
   color=vec4(tint.rgb*alpha,alpha);reactive=vec4(0,0,0,1);
   return;
  }
-}else alpha=exp(-radius*radius*3.2)*(1.-smoothstep(.72,1.,radius));if(style<2){vec3 q=vec3(uv*1.15+world.xz*.017,options.z*.19);float noise=texture(noiseVolume,q*.46).g*.6+texture(noiseVolume,q*1.4).r*.4;alpha*=smoothstep(.16,.76,noise);if(style==1)alpha*=1.4;}if(style==2)alpha=(1.-smoothstep(.05,1.,abs(uv.y)))*(1.-smoothstep(.35,1.,abs(uv.x)));if(style==3)alpha=(1.-smoothstep(.35,1.,radius));
+}else if(style==2){
+ alpha=sparkProfile(uv.x,uv.y,footprint.x,footprint.y);
+}else alpha=exp(-radius*radius*3.2)*(1.-smoothstep(.72,1.,radius));
+if(style<2){vec3 q=vec3(uv*1.15+world.xz*.017,options.z*.19);float noise=texture(noiseVolume,q*.46).g*.6+texture(noiseVolume,q*1.4).r*.4;alpha*=smoothstep(.16,.76,noise);if(style==1)alpha*=1.4;}
+if(style==3)alpha=(1.-smoothstep(.35,1.,radius));
 if(style==5){float width=.69*(.90-uv.y)/1.58;float edge=min(width-abs(uv.x+uv.y*.14),uv.y+.68);alpha=smoothstep(-.045,.045,edge);}
 if(style==6)alpha=(1.-smoothstep(.20,1.,abs(uv.x)))*(1.-smoothstep(.17,.79,abs(uv.y)));
 if(style==7){

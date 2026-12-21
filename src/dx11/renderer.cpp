@@ -14,8 +14,8 @@ namespace rf::gfx {
 
 namespace {
 bool finite(V3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
-void quad(std::vector<Vertex>& vertices,V3 a,V3 b,V3 c,V3 d,V3 normal,Color from,Color to) {
-    const Vertex p{a,normal,from,0,0},q{b,normal,from,1,0},r{c,normal,to,1,1},s{d,normal,to,0,1};
+void quad(std::vector<Vertex>& vertices,V3 a,V3 b,V3 c,V3 d,V3 normal,Color from,Color to,float u=0.f) {
+    const Vertex p{a,normal,from,u,0},q{b,normal,from,u+1,0},r{c,normal,to,u+1,1},s{d,normal,to,u,1};
     vertices.insert(vertices.end(),{p,q,r,p,r,s});
 }
 void ribbon(std::vector<Vertex>& vertices,V3 a,V3 b,V3 side,V3 normal,Color from,Color to) {
@@ -338,18 +338,54 @@ void Renderer::render() {
                     mistLights[slot]=&light;
                 }
             };
+            const float pixelAngle=2.f*std::tan(i.camera.fovDegrees*pi/360.f)/float(height);
             for (const auto& source:i.sprites) {
-                const auto sprite=sampleSprite(source);
+                auto sprite=sampleSprite(source);
+                const bool spark=sprite.style==ParticleStyle::Spark;
+                if (spark) projectSpark(sprite,i.camera,pixelAngle);
                 if (sprite.color.a<.001f) continue;
                 const auto center=sprite.position;
-                const float size=std::max(.01f,sprite.size);
+                const float size=spark?sprite.size:std::max(.01f,sprite.size);
                 const bool rain=sprite.style==ParticleStyle::Rain;
-                const V3 projected=(rain || sprite.style==ParticleStyle::PrelitRain || sprite.style>=ParticleStyle::InkFlame)?sprite.velocity-look*dot(sprite.velocity,look):V3{};
+                const V3 projected=(spark || rain || sprite.style==ParticleStyle::PrelitRain || sprite.style>=ParticleStyle::InkFlame)?sprite.velocity-look*dot(sprite.velocity,look):V3{};
                 const float lengthOnScreen=length(projected);
                 const float extension=1.f+std::min(32.f,lengthOnScreen*sprite.stretch);
-                const float extent=size*(1.f+extension);
+                const float extent=sprite.style==ParticleStyle::LightCone?size+length(sprite.velocity):
+                    size*(1.f+extension);
                 if (!frustum.intersects({center,{extent,extent,extent}})) {
                     ++i.stats.culledSprites;
+                    continue;
+                }
+                // The compatibility path approximates shafts with radial sprites.
+                // Taper overlapping soft cross sections along the real beam,
+                // using the camera depth test independently for each section.
+                if (sprite.style==ParticleStyle::LightCone) {
+                    const float reach=length(sprite.velocity);
+                    for (int slice=0;slice<12;++slice) {
+                        const float t=(float(slice)+.5f)/12.f;
+                        const float h=t*t;
+                        const float radius=std::max(.025f,mix(sprite.softness,size,h));
+                        const auto point=center+sprite.velocity*h;
+                        const auto x=right*radius,y=up*radius;
+                        auto tone=sprite.color;
+                        tone.a*=std::min(1.f,reach*t/(6.f*radius))*(1.f-h*h)/(1.f+h*reach*.82f);
+                        quad(glow,point-x-y,point+x-y,point+x+y,point-x+y,look*-1.f,tone,tone);
+                    }
+                    ++i.stats.particleSprites;
+                    continue;
+                }
+                if (sprite.style==ParticleStyle::LensFlare) {
+                    // Short diffraction rays use the same additive pass as the halo.
+                    const auto lobe=[&](V3 x,V3 y,float weight) {
+                        auto tone=sprite.color; tone.a*=weight;
+                        quad(glow,center-x-y,center+x-y,center+x+y,center-x+y,look*-1.f,tone,tone);
+                    };
+                    lobe(right*(size*.56f),up*(size*.56f),.30f);
+                    lobe(right*size,up*(size*.024f),.81f);
+                    for(float sign:{-1.f,1.f})
+                        lobe((right*.5f+up*(sign*.866f))*(size*.51f),
+                            (up*.5f-right*(sign*.866f))*(size*.02f),.19f);
+                    ++i.stats.particleSprites;
                     continue;
                 }
                 const bool light=sprite.style==ParticleStyle::Light || sprite.style==ParticleStyle::Spark;
@@ -392,8 +428,10 @@ void Renderer::render() {
                     tint.g*=fill+sky.g*.59f;
                     tint.b*=fill+sky.b*.59f;
                 }
-                const auto x=horizontal*(size*.5f),y=vertical*(size*.5f*extension);
-                quad(light?glow:mist,center-x-y,center+x-y,center+x+y,center-x+y,look*-1.f,tint,tint);
+                const float radius=spark?size:size*.5f;
+                const auto x=horizontal*radius,y=vertical*(radius*extension);
+                // Pack the spark profile into U=[2,3] of the existing glow batch.
+                quad(light?glow:mist,center-x-y,center+x-y,center+x+y,center-x+y,look*-1.f,tint,tint,spark?2.f:0.f);
                 ++i.stats.particleSprites;
             }
             dynamic(i.particlesMesh,mist,overlayMaterial,cameraFar);

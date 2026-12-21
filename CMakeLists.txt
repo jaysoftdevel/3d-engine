@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 include(cmake/ProjectGuards.cmake)
-jsd_guard_project(jsd.engine 0.5.150)
-project(JSDGameEngine VERSION 0.5.150 LANGUAGES C CXX)
+jsd_guard_project(jsd.engine 0.5.154)
+project(JSDGameEngine VERSION 0.5.154 LANGUAGES C CXX)
 set(JSD_ENGINE_STANDALONE OFF)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
  set(JSD_ENGINE_STANDALONE ON)
@@ -43,9 +43,11 @@ if(JSD_NATIVE_D3D11)
  set(_jsd_surface_weather "${CMAKE_CURRENT_SOURCE_DIR}/src/dx12/shaders/surface_weather.inc")
  set(_jsd_celestial "${CMAKE_CURRENT_SOURCE_DIR}/src/dx12/shaders/celestial_model.inc")
  set(_jsd_bloom_threshold "${CMAKE_CURRENT_SOURCE_DIR}/src/dx12/shaders/bloom_threshold.inc")
+ set(_jsd_spark_profile "${CMAKE_CURRENT_SOURCE_DIR}/src/dx12/shaders/spark_profile.inc")
  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/dx11/render.hlsl" "${_jsd_dx11_emission}" "${_jsd_irradiance_atlas}"
-    "${_jsd_display_transfer}" "${_jsd_light_distribution}" "${_jsd_surface_weather}" "${_jsd_celestial}" "${_jsd_bloom_threshold}")
+    "${_jsd_display_transfer}" "${_jsd_light_distribution}" "${_jsd_surface_weather}" "${_jsd_celestial}" "${_jsd_bloom_threshold}"
+    "${_jsd_spark_profile}")
  file(READ "${_jsd_dx11_emission}" _jsd_dx11_emission_filter)
  string(REGEX REPLACE "^JSD_EMISSION_TEXT[(][ \t\r\n]*|[)][ \t\r\n]*$" "" _jsd_dx11_emission_filter "${_jsd_dx11_emission_filter}")
  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/dx11/render.hlsl" JSD_DX11_HLSL)
@@ -60,7 +62,10 @@ if(JSD_NATIVE_D3D11)
  string(REGEX REPLACE "JSD_CELESTIAL_TEXT[(]|[)][ \t\r\n]*$" "" _jsd_celestial_source "${_jsd_celestial_source}")
  file(READ "${_jsd_bloom_threshold}" _jsd_bloom_source)
  string(REGEX REPLACE "JSD_BLOOM_TEXT[(]|[)][ \t\r\n]*$" "" _jsd_bloom_source "${_jsd_bloom_source}")
+ file(READ "${_jsd_spark_profile}" _jsd_spark_source)
+ string(REGEX REPLACE "JSD_SPARK_TEXT[(]|[)][ \t\r\n]*$" "" _jsd_spark_source "${_jsd_spark_source}")
  string(PREPEND JSD_DX11_HLSL "${_jsd_dx11_emission_filter}\n${_jsd_irradiance_source}\n"
+    "${_jsd_spark_source}\n"
     "#define JSD_DISPLAY_RGB float3\n${_jsd_display_source}\n"
     "#define JSD_LIGHT_VECTOR float3\n${_jsd_light_source}\n"
     "#define JSD_WEATHER_VECTOR float3\n#define JSD_WEATHER_MIX lerp\n${_jsd_weather_source}\n"
@@ -282,6 +287,6 @@ install(FILES third_party/smaa/LICENSE.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/
 install(FILES third_party/cgltf/cgltf.h third_party/stb/stb_image.h DESTINATION ${CMAKE_INSTALL_DATADIR}/jsd-game-engine/licenses)
 
 install(FILES third_party/SDL2/LICENSE.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/jsd-game-engine/licenses RENAME SDL2-LICENSE.txt)
-jsd_install_receipt(jsd.engine 0.5.150)
+jsd_install_receipt(jsd.engine 0.5.154)
 endif()
 include(cmake/WindowsRuntime.cmake)

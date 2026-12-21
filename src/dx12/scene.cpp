@@ -662,7 +662,7 @@ void Renderer::Impl::drawScene() {
         stats.shadowResolution=std::max(stats.shadowResolution,state.sunFar.edge);
     }
     tileLights(state.scratch,frame,lights,view,cameraProjection,camera.nearPlane,farPlane,state.scene,&stats);
-    addSprites(state.scratch,sprites,camera,cameraFrustum,stats);
+    addSprites(state.scratch,sprites,camera,cameraFrustum,frame.rightVector[3],stats);
     prepareFroxelFog(frame,state.scratch,fogRegions,cameraFrustum,settings,state.scene,farPlane);
     if (tier) {
         // Preserve the full aerial range and the grid shape. Only the number

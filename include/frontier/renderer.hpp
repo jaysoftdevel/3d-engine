@@ -14,7 +14,7 @@
 namespace rf { class Jobs; }
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.150";
+inline constexpr const char *Version = "0.5.154";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -460,7 +460,10 @@ struct ProceduralScatter {
 
 // PrelitRain uses Rain's streak shape with caller-provided radiance. It
 // needs no light grid lookup, volumetric scattering or ballistic state.
-enum class ParticleStyle { Dust, Steam, Spark, Sand, Light, Chip, WaterDrop, WaterMist, Smoke, Rain, PrelitRain, InkSmoke, InkFlame, InkTrail };
+// LensFlare is additive and tested at the lens centre as well as each pixel.
+// A LightCone uses position as the aperture, velocity as the vector to the
+// far cap, size as its radius and softness as the aperture radius in metres.
+enum class ParticleStyle { Dust, Steam, Spark, Sand, Light, Chip, WaterDrop, WaterMist, Smoke, Rain, PrelitRain, InkSmoke, InkFlame, InkTrail, LensFlare, LightCone };
 // Ballistic motion from the submitted position and velocity, sampled once for visibility and drawing.
 struct ParticleFlight {
     V3 wind{}, surfaceNormal{};
@@ -594,6 +597,21 @@ struct FramePixels {
     int width{}, height{};
     std::vector<unsigned char> rgba;
 };
+namespace detail { class MeshArchive; }
+
+// Holds a render-thread staging reservation until the end of one city
+// update. Don't retain a reservation beyond the renderer's lifetime.
+class MeshStagingScope {
+    friend class detail::MeshArchive;
+    bool* active_;
+    explicit MeshStagingScope(bool* active):active_(active) { if (active_) *active_=true; }
+public:
+    MeshStagingScope(const MeshStagingScope&)=delete;
+    MeshStagingScope& operator=(const MeshStagingScope&)=delete;
+    ~MeshStagingScope() { if (active_) *active_=false; }
+    explicit operator bool() const noexcept { return active_!=nullptr; }
+};
+
 class Renderer {
     struct Impl;
     std::unique_ptr<Impl> impl;
@@ -621,6 +639,9 @@ class Renderer {
     void tireDecals(std::span<const TireDecal>);
     // Staged meshes keep their handles when evicted. Request before submit and
     // draw a coarse mesh until the requested detail is resident.
+    // Defer compression and storage of new geometry for one live update.
+    // Retry a declined scope next frame. Explicit loading stays synchronous.
+    [[nodiscard]] MeshStagingScope tryBackgroundMeshStaging();
     MeshId stageMesh(std::vector<Vertex> vertices);
     MeshId stageIndexedMesh(std::vector<Vertex> vertices,std::vector<unsigned> triangles);
     bool requestMesh(MeshId mesh,float distanceMetres);
@@ -661,7 +682,8 @@ class Renderer {
     VirtualTextureId stageVirtualTexture(int edge,std::array<PreparedMipChain,3>&& maps);
     void destroyVirtualTexture(VirtualTextureId);
     // Visible requests retain the quality needed by this frame. Look-ahead requests
-    // share a bounded part of the upload budget and yield to visible use of the same handle.
+    // share a bounded part of the upload budget and yield to unmet visible targets.
+    // Incomplete forecasts can continue for up to six unrequested driving frames.
     void requestTexture(TextureId texture,int edgePixels,float distanceMetres=0);
     void requestTexture(TextureId texture,int edgePixels,float distanceMetres,TexturePriority priority);
     // Prepare CPU-side upload data. Fine mips become resident through requestTexture.

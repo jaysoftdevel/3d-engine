@@ -176,6 +176,12 @@ float3 lightResponse(float3 base,float3 normal,float3 coatNormal,float3 towardEy
 float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     if (features.x==4.0) return float4(0,0,0,saturate(input.color.a));
     if (car.y>0.5) {
+        // Spark UVs occupy U=[2,3] inside the existing additive mesh.
+        if (input.uv.x>1.5) {
+            float2 streak=(input.uv-float2(2.0,0.0))*2.0-1.0;
+            float2 pixel=fwidth(streak);
+            return float4(input.color.rgb,input.color.a*sparkProfile(streak.y,streak.x,pixel.y,pixel.x));
+        }
         float radius=length(input.uv*2.0-1.0);
         float coverage=1.0-smoothstep(car.y>1.5?.03:.24,.99,radius);
         return float4(input.color.rgb,input.color.a*coverage*coverage);

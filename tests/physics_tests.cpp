@@ -159,5 +159,35 @@ int main(){
         near(first->position.y,4.) && near(rotatedRoof->position.y,4.) && district.statistics().bodies==1,
         "district obstacles keep their positions and rotations in a single static body");
     check(!district.rayCast({-3195,6,3000},{-3195,0,3000}),"space between compound colliders stays clear");
+    // Roadside props start static, break loose, settle and can be hit again
+    // before their tile is streamed out. Use an isolated, zero-gravity lane.
+    district.gravity({});
+    BodySettings post;
+    post.motion=MotionType::Static;
+    post.linearDampingPerSecond=0;
+    const auto fixture=district.box(post);
+    for(unsigned hit=0;hit<2;++hit){
+        district.motionType(fixture,MotionType::Dynamic);
+        district.force(fixture,{10.f,0,0});
+        district.step(.1f);
+        district.step(.1f);
+        check(near(district.state(fixture).velocity.x,1.),"released post receives one step of force");
+        district.motionType(fixture,MotionType::Static);
+        const auto settled=district.state(fixture).position;
+        district.step(.1f);
+        check(near(district.state(fixture).position.x,settled.x),"settled post stays put");
+    }
+    district.motionType(fixture,MotionType::Kinematic);
+    const auto target=V3{2,0,0};
+    district.moveKinematic(fixture,target,{},.1f);
+    district.step(.1f);
+    check(near(district.state(fixture).position.x,target.x) && near(district.state(fixture).velocity.x,0.),
+        "reactivated kinematic body reaches its target and stops");
+    district.remove(fixture);
+    const auto replacement=district.box(post);
+    district.step(.1f);
+    check(near(district.state(replacement).position.x,0.) && district.statistics().bodies==2,
+        "retiring a moving fixture leaves no residual motion on its replacement");
+    rejects([&]{district.state(fixture);},"streamed-out fixture handles remain invalid");
     std::cout<<checks<<" physics checks, "<<failures<<" failures\n";return failures?1:0;
 }

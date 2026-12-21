@@ -443,7 +443,8 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres,T
         a.textureRequests.push_back(id.value);
     // A speculative request may already own the queue slot. Promote its CPU
     // job as soon as the material is visible without adding a duplicate copy.
-    if (promote && source.demand.waiting(source.residentTop))
+    if ((promote || priority==TexturePriority::LookAhead) && next<source.residentTop &&
+        source.demand.priority==priority)
         prepareTexture(id,edgePixels,source.demand.distance,priority);
 }
 void Renderer::prepareTexture(TextureId id,int edgePixels,float distanceMetres,TexturePriority priority) {
@@ -454,10 +455,12 @@ void Renderer::prepareTexture(TextureId id,int edgePixels,float distanceMetres,T
         throw std::invalid_argument("Invalid texture preparation distance");
     const auto& source=found->second;
     const int cap=std::min(impl->caps.maxTextureSize,textureEdgeLimit(impl->report.effective.textureQuality));
-    const int goal=std::max(source.residentTop-2,mipForEdge(source,std::min(cap,std::max(32,edgePixels))));
-    for (int level=source.residentTop-1;level>=goal;--level) {
+    const int goal=mipForEdge(source,std::min(cap,std::max(32,edgePixels)));
+    unsigned jobsLeft=2;
+    for (int level=source.residentTop-1;level>=goal && jobsLeft;--level) {
         const auto& mip=source.levels[static_cast<std::size_t>(level)];
         if (mip.view().size()<16u*1024u) continue;
+        --jobsLeft;
         const auto rows=blockCompressed(source)?(mip.height+3u)/4u:mip.height;
         const auto pitch=std::size_t(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
         const auto stride=(mip.view().size()/rows+pitch-1u)&~(pitch-1u);

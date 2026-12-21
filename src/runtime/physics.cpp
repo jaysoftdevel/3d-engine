@@ -89,6 +89,10 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
     Broadphase broad;PairFilter pairs;ObjectFilter objects;WorldSettings config;
     JPH::PhysicsSystem system;JPH::TempAllocatorImplWithMallocFallback temporary;
     JPH::JobSystemThreadPool jobs;std::map<uint32_t,Record> bodies;
+    // Keep the original body-ID order for integration without walking every
+    // static city collider. Map nodes stay put until their own body is removed.
+    // Sleeping dynamic bodies still need forces, so use motion type, not awake state.
+    std::map<uint32_t,Record*> simulated;
     std::mutex mutex;std::vector<Contact> events;double accumulator=0;
     std::vector<ContactMotion> motions;
     static constexpr std::size_t maxContactMotions=128;
@@ -170,10 +174,14 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
     const Record &record(Body b)const{auto i=bodies.find(b.value);if(i==bodies.end())throw std::invalid_argument("Stale physics body");return i->second;}
     JPH::BodyID id(Body b)const{record(b);return JPH::BodyID(b.value);}
     Record &dynamic(Body b){auto &r=record(b);if(r.motion!=MotionType::Dynamic)throw std::invalid_argument("Force/velocity operation requires a dynamic body");return r;}
-    BodyState state(Body b)const{
-        auto id=this->id(b);const auto &api=system.GetBodyInterface();auto p=api.GetPosition(id);auto q=api.GetRotation(id);
+    BodyState state(JPH::BodyID id,MotionType motion)const{
+        const auto &api=system.GetBodyInterface();auto p=api.GetPosition(id);auto q=api.GetRotation(id);
         return {{float(p.GetX()),float(p.GetY()),float(p.GetZ())},vec(api.GetLinearVelocity(id)),
-                {q.GetX(),q.GetY(),q.GetZ(),q.GetW()},api.IsActive(id),vec(api.GetAngularVelocity(id)),record(b).motion};
+                {q.GetX(),q.GetY(),q.GetZ(),q.GetW()},api.IsActive(id),vec(api.GetAngularVelocity(id)),motion};
+    }
+    BodyState state(Body b)const{
+        const auto &r=record(b);
+        return state(JPH::BodyID(b.value),r.motion);
     }
     Body create(const BodySettings &s,JPH::RefConst<JPH::Shape> shape){
         vectorCheck(s.position);Quat q=rotationCheck(s.rotation);
@@ -207,7 +215,10 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
         if(id.IsInvalid())throw std::runtime_error("Physics body capacity exhausted");
         Body b{id.GetIndexAndSequenceNumber()};
         Record r;r.settings=s;r.motion=motion;r.shape=shape;r.mass={mass,volume,inertia,motion==MotionType::Dynamic?1/mass:0};
-        bodies.emplace(b.value,std::move(r));record(b).previous=state(b);stats.bodies=static_cast<unsigned>(bodies.size());return b;
+        r.previous=state(id,motion);
+        auto &stored=bodies.emplace(b.value,std::move(r)).first->second;
+        if(motion!=MotionType::Static)simulated.emplace(b.value,&stored);
+        stats.bodies=static_cast<unsigned>(bodies.size());return b;
     }
     std::optional<RayHit> castShape(const JPH::RShapeCast &cast,Body self,QueryFilter filter,float inflation=0)const{
         JPH::ShapeCastSettings settings;settings.mReturnDeepestPoint=true;settings.mExtraConvexRadius=inflation;
@@ -225,9 +236,9 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
     }
     void tick(float h,unsigned collisionSteps){
         auto &api=system.GetBodyInterface();
-        for(auto &[key,r]:bodies){
-            if(r.motion==MotionType::Static)continue; // no per-tick state/lock work for static scenery
-            Body b{key};r.previous=state(b);JPH::BodyID id(key);
+        for(const auto &[key,entry]:simulated){
+            auto &r=*entry;
+            JPH::BodyID id(key);r.previous=state(id,r.motion);
             if(r.motion==MotionType::Kinematic){
                 if(r.moving)api.MoveKinematic(id,JPH::RVec3(r.target.x,r.target.y,r.target.z),quat(r.targetRotation),std::max(h,r.remaining));
                 continue;
@@ -247,7 +258,8 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
         }
         auto error=system.Update(h,collisionSteps,&temporary,&jobs);
         if(error!=JPH::EPhysicsUpdateError::None)throw std::runtime_error("Physics solver budget exhausted");
-        for(auto &[key,r]:bodies)if(r.moving){
+        for(const auto &[key,entry]:simulated)if(entry->moving){
+            auto &r=*entry;
             r.remaining=std::max(0.f,r.remaining-h);
             if(r.remaining<=1e-7f){r.moving=false;api.SetLinearAndAngularVelocity(JPH::BodyID(key),JPH::Vec3::sZero(),JPH::Vec3::sZero());}
         }
@@ -305,7 +317,11 @@ Body PhysicsWorld::staticBoxes(std::span<const StaticBox> boxes,float friction,f
     if (shape.HasError()) throw std::invalid_argument(shape.GetError().c_str());
     return impl->create(settings,shape.Get());
 }
-void PhysicsWorld::remove(Body b){auto id=impl->id(b);auto &api=impl->system.GetBodyInterface();api.RemoveBody(id);api.DestroyBody(id);impl->bodies.erase(b.value);impl->stats.bodies=static_cast<unsigned>(impl->bodies.size());}
+void PhysicsWorld::remove(Body b){
+    auto id=impl->id(b);auto &api=impl->system.GetBodyInterface();api.RemoveBody(id);api.DestroyBody(id);
+    impl->simulated.erase(b.value);
+    impl->bodies.erase(b.value);impl->stats.bodies=static_cast<unsigned>(impl->bodies.size());
+}
 BodyState PhysicsWorld::state(Body b)const{return impl->state(b);}
 BodyState PhysicsWorld::interpolatedState(Body b,float alpha)const{
     if(!std::isfinite(alpha)||alpha<0||alpha>1)throw std::invalid_argument("Invalid interpolation fraction");
@@ -328,6 +344,8 @@ void PhysicsWorld::motionType(Body b,MotionType m){
     auto &r=impl->record(b);auto id=impl->id(b);auto &api=impl->system.GetBodyInterface();
     if(m!=MotionType::Static&&r.shape->MustBeStatic())throw std::invalid_argument("Shape requires a static body");
     auto previous=state(b);
+    if(r.motion==MotionType::Static && m!=MotionType::Static)impl->simulated.emplace(b.value,&r);
+    if(r.motion!=MotionType::Static && m==MotionType::Static)impl->simulated.erase(b.value);
     api.SetMotionType(id,mode(m),m==MotionType::Static?JPH::EActivation::DontActivate:JPH::EActivation::Activate);
     api.SetObjectLayer(id,m==MotionType::Static?0:1);r.motion=m;r.mass.inverseMassPerKg=m==MotionType::Dynamic?1/r.mass.massKg:0;r.moving=false;r.force=r.torque=r.persistentForce={};
     if(m!=MotionType::Static)api.SetLinearAndAngularVelocity(id,m==MotionType::Dynamic?vec(previous.velocity):JPH::Vec3::sZero(),m==MotionType::Dynamic?vec(previous.angularVelocity):JPH::Vec3::sZero());
@@ -367,7 +385,10 @@ std::optional<RayHit> PhysicsWorld::rayCast(V3 from,V3 to,QueryFilter filter)con
     auto p=ray.GetPointOnRay(hit.mFraction);auto shape=impl->system.GetBodyInterface().GetTransformedShape(hit.mBodyID);
     return RayHit{{hit.mBodyID.GetIndexAndSequenceNumber()},hit.mFraction,from+(to-from)*hit.mFraction,vec(shape.GetWorldSpaceSurfaceNormal(hit.mSubShapeID2,p))};
 }
-void PhysicsWorld::gravity(V3 g){vectorCheck(g);impl->config.gravityMps2=g;impl->system.SetGravity(vec(g));for(auto &[id,r]:impl->bodies)if(r.motion==MotionType::Dynamic)impl->system.GetBodyInterface().ActivateBody(JPH::BodyID(id));}
+void PhysicsWorld::gravity(V3 g){
+    vectorCheck(g);impl->config.gravityMps2=g;impl->system.SetGravity(vec(g));
+    for(const auto &[id,r]:impl->simulated)if(r->motion==MotionType::Dynamic)impl->system.GetBodyInterface().ActivateBody(JPH::BodyID(id));
+}
 V3 PhysicsWorld::gravity()const{return impl->config.gravityMps2;}
 double PhysicsWorld::kineticEnergyJoules(Body b)const{
     auto s=state(b);auto p=massProperties(b);auto q=rf::compose({},s.rotation);V3 w=rf::transformVector(rf::inverse(q),s.angularVelocity);
@@ -380,7 +401,7 @@ void PhysicsWorld::step(float seconds,unsigned collisionSteps){
     impl->motions.clear();
     unsigned count=unsigned(std::ceil(double(seconds)/impl->config.fixedStepSeconds-1e-6));count=std::max(1u,count);
     for(unsigned i=0;i<count;++i)impl->tick(seconds/count,collisionSteps);
-    for(auto &[id,r]:impl->bodies)r.force=r.torque={};
+    for(const auto &[id,r]:impl->simulated)r->force=r->torque={};
 }
 AdvanceResult PhysicsWorld::advance(double seconds,const std::function<void(PhysicsWorld &,float)> &beforeTick){
     if(!std::isfinite(seconds)||seconds<0||!std::isfinite(impl->accumulator+seconds))throw std::invalid_argument("Invalid physics frame duration");

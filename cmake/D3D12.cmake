@@ -75,6 +75,8 @@ set(_jsd_scene_includes
     "${_jsd_shader_sources}/shaders/material_response.inc"
     "${_jsd_shader_sources}/shaders/bloom_threshold.inc"
     "${_jsd_shader_sources}/shaders/light_distribution.inc"
+    "${_jsd_shader_sources}/shaders/lamp_optics.inc"
+    "${_jsd_shader_sources}/shaders/spark_profile.inc"
     "${_jsd_shader_sources}/shaders/celestial_model.inc"
     "${_jsd_shader_sources}/shaders/surface_weather.inc"
     "${_jsd_shader_sources}/shaders/emission_filter.inc"

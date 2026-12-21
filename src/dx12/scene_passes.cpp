@@ -274,7 +274,7 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     // Sparse scenes still fuse motion into the material pass.
     const bool depthPrepass=(frame.sceneFeatures[1]!=0 || queue.earlyDepth) && !queue.opaque.empty();
     const bool fusedMotion=motionBuffer && !depthPrepass;
-    const bool depthBeforeTranslucency=reflections || ambientOcclusion ||
+    const bool depthBeforeTranslucency=reflections || ambientOcclusion || queue.depthSprites ||
         (frame.froxelGrid[0]!=0 && queue.lightSpriteStart!=0);
     const bool vendorResolve=temporal && (&targets==&state.scene) && (state.dlssFrame || state.fsrFrame);
     const bool solarBloom=frame.resources[3]!=noIndex && frame.celestialOptions[1]>.5f &&

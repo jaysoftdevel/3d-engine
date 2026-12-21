@@ -42,9 +42,34 @@ inline SampledSprite sampleSprite(const ParticleSprite& source) {
     }
     const float life=std::max(0.f,1.f-source.age);
     out.color.a*=std::sqrt(life)*(out.style==ParticleStyle::Spark?1.f:life);
+    // Limit a newborn streak to the part of its shutter interval since
+    // impact. Otherwise its tail can extend through the struck surface.
+    if (out.style==ParticleStyle::Spark && out.size>0.f)
+        out.stretch=std::min(out.stretch,.5f*t/out.size);
     if (out.style==ParticleStyle::WaterMist) out.size*=1.f+1.65f*out.age;
     if (out.style==ParticleStyle::Smoke) out.size*=1.f+2.65f*out.age;
     return out;
+}
+
+// Draw a streak from the particle's past position to its incandescent tip.
+// The perspective derivative cancels motion directly along the eye ray,
+// including at the edges of a wide-angle lens. Keep the final motion in
+// the camera plane so the same sprite basis works on all three backends.
+inline void projectSpark(SampledSprite& p,const Camera& camera,float inverseProjectionHeight) {
+    const auto ray=p.position-camera.position;
+    const float depth=dot(ray,camera.direction);
+    if (depth<=0.f || p.size<=0.f) return;
+    p.velocity=p.velocity-ray*(dot(p.velocity,camera.direction)/depth);
+    const float speed=length(p.velocity);
+    const float travel=speed>.01f?p.size*std::clamp(speed*p.stretch,0.f,32.f):0.f;
+    const float radius=std::max(p.size,1.55f*depth*inverseProjectionHeight);
+    // Keep fine filaments resolved during jitter and compensate for the
+    // enlarged projected area instead of making distant sparks brighter.
+    p.color.a*=(p.size/radius)*((p.size+travel)/(radius+travel));
+    p.position=p.position-p.velocity*(.74f*travel/std::max(.01f,speed));
+    p.size=radius;
+    p.stretch=travel/(radius*std::max(.01f,speed));
+    p.rotation=0.f;
 }
 
 } // namespace rf::gfx

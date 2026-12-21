@@ -137,6 +137,9 @@ MeshId Renderer::createIndexedMesh(std::span<const Vertex> vertices,std::span<co
     observeMesh(impl->observer,id,vertices,indices);
     return id;
 }
+MeshStagingScope Renderer::tryBackgroundMeshStaging() {
+    return impl->meshArchive.tryBackground();
+}
 MeshId Renderer::stageMesh(std::vector<Vertex> vertices) { return stageIndexedMesh(std::move(vertices),{}); }
 MeshId Renderer::stageIndexedMesh(std::vector<Vertex> vertices,std::vector<unsigned> indices) {
     auto mesh=meshInfo(vertices,indices);
@@ -337,7 +340,6 @@ TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain raw,bool srgb,
     }
     map.format=textureFormat(srgb,bc);
     map.normalXY=bc==TextureBlocks::BC5Normal;
-    map.wanted=map.coarse;
     i.upload(map,map.coarse);
     i.stagedTextureBytes+=map.bytes;
     i.textures.emplace(id.value,std::move(map));
@@ -358,10 +360,8 @@ void Renderer::requestTexture(TextureId id,int edge,float distance,TexturePriori
     auto& map=found->second;
     const int goal=textureTarget(impl->report.effective,map,edge);
     map.lastUse=impl->streamFrame;
-    if (goal>=map.resident) return;
-    map.demand.request(impl->textureRequests,id.value,distance);
-    map.wanted=std::min(map.wanted,goal);
-    map.visible|=priority==TexturePriority::Visible;
+    if (map.demand.request(impl->streamFrame,goal,map.resident,distance,priority))
+        impl->textureRequests.push_back(id.value);
 }
 bool Renderer::textureMipReady(TextureId id,int edge) const {
     const auto found=impl->textures.find(id.value);
@@ -404,7 +404,8 @@ void Renderer::preloadSceneResources() {
 void Renderer::Impl::stream(bool preload) {
     const auto started=std::chrono::steady_clock::now();
     for (const auto& draw:draws) {
-        if (const auto mesh=meshes.find(draw.mesh.value);mesh!=meshes.end()) mesh->second.lastUse=streamFrame;
+        if (const auto mesh=meshes.find(draw.mesh.value);mesh!=meshes.end())
+            mesh->second.drawFrame=mesh->second.lastUse=streamFrame;
         const auto& m=draw.material;
         for (const auto id:{m.albedoTexture,m.normalTexture,m.ormTexture,m.emissiveTexture})
             if (const auto map=textures.find(id.value);map!=textures.end()) map->second.lastUse=streamFrame;
@@ -415,12 +416,20 @@ void Renderer::Impl::stream(bool preload) {
     sortMeshRequests(meshRequests,meshRequestPriorities,[&](unsigned id) {
         return meshes.at(id).demand.distance;
     });
+    if (!preload) meshArchive.prime(meshRequests,[&](unsigned id)->const auto& {
+        return meshes.at(id).backing;
+    });
+    const auto meshDeadline=started+std::chrono::microseconds(2500);
     unsigned allocations=0;
     for (const auto id:meshRequests) {
         auto& mesh=meshes.at(id);
         mesh.demand={};
         if (mesh.vertices) continue;
-        if (allocations>=(preload?256u:28u) || mesh.bytes>meshBudget-meshUploads) {
+        // Match DX12 and GL. A forecast may wait for archived bytes while
+        // a submitted draw keeps its same-frame fallback.
+        const bool waitForDecode=!preload && mesh.drawFrame!=streamFrame && !meshArchive.ready(mesh.backing);
+        if (allocations>=(preload?256u:28u) || mesh.bytes>meshBudget-meshUploads || waitForDecode ||
+            (!preload && allocations>=2u && std::chrono::steady_clock::now()>=meshDeadline)) {
             ++stats.pendingStreamedMeshes;
             continue;
         }
@@ -430,50 +439,58 @@ void Renderer::Impl::stream(bool preload) {
     }
     meshRequests.clear();
     stats.meshStreamingCpuMilliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
-    std::erase_if(textureRequests,[&](unsigned id) { return !textures.contains(id); });
-    std::ranges::sort(textureRequests,[&](unsigned a,unsigned b) {
-        const auto& x=textures.at(a); const auto& y=textures.at(b);
-        return std::tuple{!x.visible,x.demand.distance,a}<std::tuple{!y.visible,y.demand.distance,b};
-    });
     const auto cap=textureEdgeLimit(report.effective.textureQuality);
-    for (const auto id:textureRequests) {
-        auto& map=textures.at(id);
-        map.wanted=std::max(map.wanted,textureTarget(report.effective,map,cap));
-        const auto remaining=mipBudget-std::min(mipBudget,mipUploads);
-        // Let predictions take idle bandwidth after visible requests have
-        // been serviced. Never steal the reserve from a waiting visible map.
-        const auto forecastBudget=stats.pendingVisibleTextures?mipBudget/4u:mipBudget;
-        const auto spare=forecastBudget-std::min(forecastBudget,prefetchUploads);
-        const auto slot=map.visible?remaining:std::min(remaining,spare);
-        const auto preferred=preload?map.wanted:std::max(map.resident-2,map.wanted);
-        int goal=preferred;
-        while (goal<map.resident && textureBytes(map,goal)>slot) ++goal;
-        // A visible final mip can exceed the ordinary budget on its own.
-        // Promote one level as the first upload rather than leaving it pending indefinitely.
-        if (goal==map.resident && map.visible && !mipUploads && preferred<map.resident) goal=map.resident-1;
-        if (goal<map.resident) {
-            const auto bytes=textureBytes(map,goal);
-            const auto previous=map.resident;
-            stagedTextureBytes-=map.bytes;
-            upload(map,goal);
-            stagedTextureBytes+=map.bytes;
-            if (!preload) {
-                map.reveal.promote(previous-goal);
-                gpu.context().SetResourceMinLOD(map.data.Get(),map.reveal.minLod());
-            } else map.reveal={};
-            mipUploads+=bytes;
-            if (!map.visible) prefetchUploads+=bytes;
-        }
-        if (map.resident>map.wanted) {
-            if (map.visible) ++stats.pendingVisibleTextures;
-            else ++stats.pendingLookAheadTextures;
-        }
-        map.wanted=map.coarse;
-        map.visible=false;
-        map.demand={};
-    }
-    textureRequests.clear();
+    const auto resident=[&](unsigned id) { return textures.at(id).resident; };
+    const auto lookup=[&](unsigned id) {
+        const auto found=textures.find(id);
+        return found==textures.end()?nullptr:&found->second.demand;
+    };
     const auto memory=std::size_t(gpu.adapterInfo().dedicatedBytes);
+    const auto textureLimit=std::clamp(memory/7u,128u*MiB,384u*MiB);
+    if (!preload && stagedTextureBytes<=textureLimit)
+        detail::retainTextureForecasts(textureRequestQueues,textureRequests,streamFrame,lookup,resident);
+    detail::orderTextureRequests(textureRequestQueues,textureRequests,streamFrame,lookup,resident);
+    bool visibleWaiting=false;
+    for (unsigned lane=0;lane<textureRequestQueues.size();++lane) {
+        if (preload && lane==1u) break;
+        const bool visible=lane==0u;
+        for (const auto& entry:textureRequestQueues[lane]) {
+            auto& map=textures.at(entry.second);
+            const auto target=std::max(map.demand.level,textureTarget(report.effective,map,cap));
+            const auto wanted=detail::texturePromotionGoal(target,map.resident,textureTarget(report.effective,map,256),
+                textureRequestQueues[lane].size(),map.demand.age(streamFrame),preload);
+            const auto remaining=mipBudget-std::min(mipBudget,mipUploads);
+            // DX11 uploads whole chains. Reserve the last quarter for predictions
+            // when both lanes have work, except for a first oversized visible mip.
+            const auto reserve=!preload && !textureRequestQueues[1].empty()?mipBudget/4u:0u;
+            const auto forecastBudget=visibleWaiting?reserve:mipBudget;
+            const auto spare=forecastBudget-std::min(forecastBudget,prefetchUploads);
+            const auto slot=visible?remaining-std::min(remaining,reserve):std::min(remaining,spare);
+            const auto preferred=preload?wanted:std::max(map.resident-2,wanted);
+            int goal=preferred;
+            while (goal<map.resident && textureBytes(map,goal)>slot) ++goal;
+            // A visible final mip can exceed the ordinary budget on its own.
+            if (goal==map.resident && visible && !mipUploads && preferred<map.resident) goal=map.resident-1;
+            if (goal<map.resident) {
+                const auto bytes=textureBytes(map,goal);
+                const auto previous=map.resident;
+                stagedTextureBytes-=map.bytes;
+                upload(map,goal);
+                map.promotedAt=map.lastUse=streamFrame;
+                stagedTextureBytes+=map.bytes;
+                if (!preload) {
+                    map.reveal.promote(previous-goal);
+                    gpu.context().SetResourceMinLOD(map.data.Get(),map.reveal.minLod());
+                } else map.reveal={};
+                mipUploads+=bytes;
+                if (!visible) prefetchUploads+=bytes;
+            }
+            if (visible && map.resident>target) visibleWaiting=true;
+        }
+    }
+    detail::countPendingTextures(textureRequestQueues,streamFrame,stats,
+        [&](unsigned id)->auto& { return textures.at(id).demand; },resident);
+    textureRequests.clear();
     const auto meshLimit=std::clamp(memory/4u,192u*MiB,480u*MiB);
     if (stagedMeshBytes>meshLimit) {
         // Visit only uploaded, evictable meshes. Keep a little headroom
@@ -493,12 +510,11 @@ void Renderer::Impl::stream(bool preload) {
         // Keep this frame and the previous frame protected.
         if (stagedMeshBytes>meshLimit) trim(2u,meshLimit);
     }
-    const auto textureLimit=std::clamp(memory/7u,128u*MiB,384u*MiB);
     unsigned retired=0;
     std::size_t totalBytes=0,compressedBytes=0;
     for (auto& [id,map]:textures) {
         if (map.mips.empty()) { totalBytes+=map.bytes; continue; }
-        if (map.reveal.advance(preload?1.f:std::min(.06f,environment.deltaSeconds)))
+        if (map.promotedAt!=streamFrame && map.reveal.advance(preload?1.f:std::min(.06f,environment.deltaSeconds)))
             gpu.context().SetResourceMinLOD(map.data.Get(),map.reveal.minLod());
         // Lowering quality must also affect visible textures that were
         // promoted on the previous preset. Spread recreations over frames.

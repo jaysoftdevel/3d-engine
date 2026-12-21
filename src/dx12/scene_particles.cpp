@@ -50,7 +50,7 @@ void prepareFroxelFog(Frame& frame,FrameScratch& scratch,std::span<const FogVolu
 }
 
 void addSprites(FrameScratch& scratch,std::span<const ParticleSprite> sprites,const Camera& camera,
-    const CullingFrustum& frustum,Statistics& stats) {
+    const CullingFrustum& frustum,float inverseProjectionHeight,Statistics& stats) {
     auto& queue=scratch.queue;
     auto& transparent=scratch.transparentSprites;
     auto& additive=scratch.additiveSprites;
@@ -58,10 +58,12 @@ void addSprites(FrameScratch& scratch,std::span<const ParticleSprite> sprites,co
     additive.clear();
     for (const auto& source:sprites) {
         if (!(source.size>0.f && source.color.a>0.f)) continue;
-        const auto event=sampleSprite(source);
+        auto event=sampleSprite(source);
+        if (event.style==ParticleStyle::Spark) projectSpark(event,camera,inverseProjectionHeight);
         if (event.ballistic && event.color.a<.001f) continue;
         const auto position=event.position;
-        const float extent=event.size*(1.f+std::min(32.f,length(event.velocity)*std::max(0.f,event.stretch)));
+        const float extent=event.style==ParticleStyle::LightCone?event.size+length(event.velocity):
+            event.size*(1.f+std::min(32.f,length(event.velocity)*std::max(0.f,event.stretch)));
         if (!frustum.intersects({position,{extent,extent,extent}})) {
             ++stats.culledSprites;
             continue;
@@ -69,7 +71,9 @@ void addSprites(FrameScratch& scratch,std::span<const ParticleSprite> sprites,co
         Sprite sprite{vector4(event.position,event.size),vector4(event.velocity,event.rotation),color4(event.color),
             {event.stretch,event.softness,float(event.style),event.age}};
         if (event.ballistic) ++stats.ballisticParticleSprites;
-        if (event.style==ParticleStyle::Light || event.style==ParticleStyle::Spark) {
+        if (event.style==ParticleStyle::Light || event.style==ParticleStyle::Spark ||
+            event.style==ParticleStyle::LensFlare || event.style==ParticleStyle::LightCone) {
+            queue.depthSprites|=event.style==ParticleStyle::LensFlare || event.style==ParticleStyle::LightCone;
             additive.push_back(sprite);
             if (event.style==ParticleStyle::Light) {
                 ++stats.lightSprites;

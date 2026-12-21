@@ -1,6 +1,8 @@
 #pragma once
 
 #include <frontier/renderer.hpp>
+#include "../src/texture_stream_order.hpp"
+#include "../src/mip_reveal.hpp"
 #include <chrono>
 #include <cmath>
 #include <thread>
@@ -142,7 +144,75 @@ void packedBc7UploadTest(Renderer& renderer,Check check) {
 }
 
 template<class Check>
+void progressiveTextureTests(Check check) {
+    using namespace detail;
+    constexpr auto visible=TexturePriority::Visible,predicted=TexturePriority::LookAhead;
+    for (const bool forecastFirst:{false,true}) {
+        TextureDemand d;
+        const auto mixed=[&](std::uint64_t frame,int current) {
+            unsigned queued=0;
+            if (forecastFirst) queued+=d.request(frame,0,3,200.f,predicted);
+            queued+=d.request(frame,current,3,20.f,visible);
+            if (!forecastFirst) queued+=d.request(frame,0,3,200.f,predicted);
+            return queued;
+        };
+        check(mixed(1,3)==1u && d.priority==predicted && d.level==0 && d.distance==200.f,
+              "A resident visible instance leaves a closer future instance eligible");
+        check(mixed(2,2)==1u && d.priority==visible && d.level==2 && d.distance==20.f,
+              "A missing visible mip preempts its forecast without sharpening beyond demand");
+    }
+
+    std::array<TextureDemand,32> entries{};
+    std::vector<unsigned> ids;
+    const auto lookup=[&](unsigned id) { return id<entries.size()?&entries[id]:nullptr; };
+    const auto resident=[](unsigned){return 3;};
+    TextureQueues queues;
+    for (unsigned id=0;id<entries.size();++id)
+        if (entries[id].request(1u,0,3,float(id),predicted)) ids.push_back(id);
+    orderTextureRequests(queues,ids,1u,lookup,resident);
+    queues[1].emplace_back(0.f,999u); // A destroyed texture is no longer in the map.
+    ids.clear();
+    if (entries[0].request(2u,1,3,2.f,visible)) ids.push_back(0u);
+    retainTextureForecasts(queues,ids,2u,lookup,resident);
+    orderTextureRequests(queues,ids,2u,lookup,resident);
+    check(queues[0].size()==1u && queues[1].size()==24u && queues[1].front().second==1u,
+          "The route scan carries a bounded nearest set without duplicating a new visible request");
+    for (unsigned frame=3;frame<=forecastGraceFrames+2u;++frame) {
+        ids.clear();
+        retainTextureForecasts(queues,ids,frame,lookup,resident);
+        orderTextureRequests(queues,ids,frame,lookup,resident);
+        check(queues[0].empty() && queues[1].size()==(frame<=forecastGraceFrames+1u?24u:0u),
+              "Sparse forecasts expire without extending their own lifetime");
+    }
+    check(texturePromotionGoal(0,4,2,8,0,false)==2 && texturePromotionGoal(0,2,2,8,0,false)==0 &&
+          texturePromotionGoal(0,4,2,8,2,false)==0 && texturePromotionGoal(0,4,2,8,0,true)==0 &&
+          texturePromotionGoal(3,4,2,8,0,false)==3,
+          "Busy uploads share previews without delaying existing detail or exceeding their target");
+
+    MipReveal reveal;
+    reveal.promote(2);
+    reveal.advance(.0799f);
+    const auto before=reveal.minLod();
+    reveal.advance(.0001f);
+    const auto middle=reveal.minLod();
+    reveal.promote(1);
+    const auto after=reveal.minLod();
+    reveal.advance(.0001f);
+    check(std::abs(after-middle-1.f)<.00001f &&
+          std::abs((after-reveal.minLod())-(before-middle))<.00002f,
+          "A second promotion preserves the sampled level and its sharpening rate");
+    bool monotone=true;
+    for (int i=0;i<80;++i) {
+        const auto from=reveal.minLod();
+        reveal.advance(.003f);
+        monotone&=reveal.minLod()>=0.f && reveal.minLod()<=from;
+    }
+    check(monotone && reveal.minLod()==0.f,"Mip transitions settle without overshoot");
+}
+
+template<class Check>
 void textureReadAheadTest(Renderer& renderer,Check check) {
+    progressiveTextureTests(check);
     const auto previous=renderer.settings().requested;
     auto settings=GraphicsSettings::minimal();
     settings.textureQuality=TextureQuality::High;
@@ -160,6 +230,17 @@ void textureReadAheadTest(Renderer& renderer,Check check) {
           renderer.statistics().lookAheadMipUploadBytes>0 &&
           renderer.statistics().pendingVisibleTextures==1u,
           "A large visible request leaves upload room for the finer preview of a smaller source");
+    for (const bool forecastFirst:{true,false}) {
+        const auto shared=renderer.stageTexture(128,128,previewPixels,true,TextureBlocks::None);
+        renderer.begin(camera);
+        if (forecastFirst) renderer.requestTexture(shared,128,240.f,TexturePriority::LookAhead);
+        renderer.requestTexture(shared,32,12.f);
+        if (!forecastFirst) renderer.requestTexture(shared,128,240.f,TexturePriority::LookAhead);
+        renderer.end();
+        check(renderer.textureMipReady(shared,128) && renderer.statistics().lookAheadMipUploadBytes>0,
+              "A distant visible surface can prefetch the same texture for a closer facade");
+        renderer.destroyTexture(shared);
+    }
     const auto limited=renderer.stageTexture(128,128,previewPixels,true,TextureBlocks::None);
     renderer.begin(camera);
     renderer.requestTexture(limited,128,8.f,TexturePriority::LookAhead);
