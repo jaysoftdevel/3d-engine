@@ -324,6 +324,7 @@ void postProcessingGraphicsTests(rf::gfx::Renderer& renderer,Check check) {
     Capabilities compatibility{};
     compatibility.nativeDirect3D11=true;
     const auto resolved=resolveSettings(GraphicsSettings::max(),compatibility).effective;
+    check(resolved.depthOfField==Quality::Low,"D3D11 enables the low-cost lens in its existing display pass");
     check(resolved.bloom==Quality::Ultra && resolved.reflections==Quality::Off,
           "D3D11 exposes its single-pass Ultra glare and retains reflection limits");
     settings.toneMapper=ToneMapper::ACES;

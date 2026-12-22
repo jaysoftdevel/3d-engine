@@ -260,6 +260,7 @@ unsigned Renderer::Impl::lensBlur(unsigned current,float farDistance,const Targe
         scalar(dofProgram, "imageHeight",float(postHeight));
     }
     scalar(dofProgram, "aperture", settings().aperture);
+    scalar(dofProgram,"distantBlur",camera.optics?camera.optics->distanceBlurPixels*float(postHeight)/1080.f:0.f);
     scalar(dofProgram,"maxBlur",settings().maximumBlur*float(postHeight)/float(outputHeight));
     integer(dofProgram,"samples",effectSamples(std::array{0,8,16,24,32}[int(settings().depthOfField)],8));
     gl.Uniform2f(uniform(dofProgram,"pixel"),1.f/postWidth,1.f/postHeight);
@@ -278,6 +279,7 @@ void Renderer::Impl::mapDisplay(unsigned current,unsigned bloom,bool direct,bool
             optics.fNumber*(subject-f)*optics.sensorHeightMetres);
         gl.Uniform2f(uniform(tonemapProgram,"fixedLens"),subject,scale);
         projectionTerms(tonemapProgram,false);
+        scalar(tonemapProgram,"distantBlur",optics.distanceBlurPixels*float(postHeight)/1080.f);
         scalar(tonemapProgram,"maxBlur",settings().maximumBlur*float(postHeight)/float(outputHeight));
         integer(tonemapProgram,"samples",effectSamples(std::array{0,8,16,24,32}[int(settings().depthOfField)],8));
     } else gl.Uniform2f(uniform(tonemapProgram,"fixedLens"),0.f,0.f);

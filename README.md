@@ -59,7 +59,10 @@ An optional sky mask shares the diffuse irradiance atlas. Set `skyMaskSize`
 to its edge length and pack the XZ slices horizontally above the mask. The
 green channel stores coverage. Red stores coverage times the normalized
 elevation above the volume origin, in units of vertical spacing times the
-plane count. The original vertical layout remains valid with size zero.
+plane count. Alpha stores the soft obstruction from nearby building walls
+and blue stores its premultiplied height in the same units. Zero these two
+channels for deck-only data. The original vertical layout remains valid
+with size zero.
 
 The Direct3D 11 compatibility renderer uses
 FXAA and HDR bloom. Graphics settings report the passes available on the

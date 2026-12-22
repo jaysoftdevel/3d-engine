@@ -93,14 +93,17 @@ void Renderer::Impl::drawShadows(){
  float far=environment.shadowDistance>0?std::clamp(environment.shadowDistance,16.f,250.f):std::min(settings().viewDistance*.7f,180.f);
  const float fractions[]={.10f,.25f,.52f,1.f};
  const float lowFractions[]={.32f,1.f};
- const float casterReach=std::max(156.f,far*1.52f);
+ const float casterReach=detail::sunCasterReach(far);
  float begin=camera.nearPlane, previousEnd=begin;
  V3 f=normalized(camera.direction),sun=normalized(environment.sunDirection);if(length(sun)<.1f)sun={.3f,.8f,.2f};
  const auto previousMatrices = shadowMatrices;
  const bool paged = pagedShadowsActive();
  pagedCasters.clear();
  for(int c=0;c<cascadeCount;c++){
-  const float end=far*(low?lowFractions[c]:fractions[c]);
+  // Keep the car and road splits sharp as the skyline coverage grows.
+  const float extentLimit=low?78.f:195.f;
+  const float splitBase=c==cascadeCount-1?far:std::min(far,extentLimit);
+  const float end=splitBase*(low?lowFractions[c]:fractions[c]);
   shadowSplits[c]=end;
   shadowBlendStarts[c]=end-(end-previousEnd)*(c==cascadeCount-1?.26f:.28f);
   if(paged)shadowMatrices[c]=pagedCascadeMatrix(c,end,casterReach,sun);else{

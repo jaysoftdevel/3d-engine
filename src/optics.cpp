@@ -8,6 +8,7 @@ void nonnegative(double n){if(!std::isfinite(n)||n<0)throw std::invalid_argument
 constexpr double pi=std::numbers::pi;
 }
 void CameraOptics::validate()const{
+    nonnegative(distanceBlurPixels);
     positive(focalLengthMetres);positive(sensorHeightMetres);positive(fNumber);positive(shutterSeconds);positive(iso);
     if (focusDistanceMetres && (!std::isfinite(*focusDistanceMetres) || *focusDistanceMetres<=focalLengthMetres))
         throw std::invalid_argument("Focus must be beyond the focal length");

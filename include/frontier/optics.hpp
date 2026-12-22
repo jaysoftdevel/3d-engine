@@ -8,6 +8,8 @@ struct CameraOptics {
     float fNumber=2.8f, shutterSeconds=1.f/120, iso=100;
     bool physicalExposure=false;
     std::optional<float> focusDistanceMetres{};
+    // Optional atmospheric defocus, in output pixels at 1080p. Zero keeps a physical lens.
+    float distanceBlurPixels{};
     void validate() const;
     float verticalFovDegrees() const;
     double ev100() const;

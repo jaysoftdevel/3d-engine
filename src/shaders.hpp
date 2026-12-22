@@ -1012,6 +1012,12 @@ inline const std::string lensKernel=R"GLSL(
 uniform vec2 depthTerms;
 uniform int samples;
 uniform float maxBlur;
+uniform float distantBlur;
+float lensCircle(float physical,float depth) {
+    if (distantBlur>0. && depth>95.)
+        physical=max(physical,distantBlur*smoothstep(95.,410.,depth));
+    return clamp(physical,-maxBlur,maxBlur);
+}
 float depthAt(vec2 uv) {
     ivec2 size=textureSize(depthMap,0);
     ivec2 at=clamp(ivec2(floor((uv+sceneJitter)*vec2(size))),ivec2(0),size-1);
@@ -1021,7 +1027,7 @@ float depthAt(vec2 uv) {
 
 vec3 gatherLens(vec3 center,float depth,float focus,float scale){
     float difference=1.-focus/max(depth,.08);
-    float signedCircle=clamp(difference*scale,-maxBlur,maxBlur);
+    float signedCircle=lensCircle(difference*scale,depth);
     float radius=abs(signedCircle);
     // In-focus pixels and subpixel circles require a single scene read.
     if (radius<.52 || samples<=0) {
@@ -1032,7 +1038,7 @@ vec3 gatherLens(vec3 center,float depth,float focus,float scale){
     float edge=max(.04,depth*.021);
     // Fix the first eight directions and fade in the outer sample set.
     // Tiny discs do not warrant the full Ultra kernel.
-    float refine=smoothstep(1.2,3.1,radius);
+    float refine=(distantBlur>0. && depth>95.)?0.:smoothstep(1.2,3.1,radius);
     vec3 sum=center;
     float total=1.;
     for (int i=0;i<32;++i) {
@@ -1043,7 +1049,7 @@ vec3 gatherLens(vec3 center,float depth,float focus,float scale){
         vec2 uv=clamp(texcoord+ray*pixel*(radius*ring),pixel*.5,vec2(1)-pixel*.5);
         ray=turn*ray;
         float tapDepth=depthAt(uv),delta=tapDepth-depth;
-        float tapCircle=clamp((1.-focus/max(tapDepth,.08))*scale,-maxBlur,maxBlur);
+        float tapCircle=lensCircle((1.-focus/max(tapDepth,.08))*scale,tapDepth);
         // A sharp or differently focused surface cannot spill into a blurred silhouette.
         float overlap=smoothstep(radius*ring*.42,max(.54,radius*ring*.87),abs(tapCircle));
         float compatible=smoothstep(-edge*1.35,-edge*.24,delta)*

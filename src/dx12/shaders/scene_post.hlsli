@@ -145,6 +145,12 @@ float lensInverseDepth(Texture2D<float> depth, int2 size, float2 uv) {
     return max(0.000001, lerp(postLens.w, 1.0, deviceDepth)) / postLensRange.x;
 }
 
+float lensCircle(float physical, float metres) {
+    if (postLensRange.w > 0.0 && metres > 95.0)
+        physical = max(physical, postLensRange.w * (displaySize.y / 1080.0) * smoothstep(95.0, 410.0, metres));
+    return clamp(physical, -postLens.z, postLens.z);
+}
+
 float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
     [branch] if (postLens.z <= 0.0 || sceneFeatures.x == noImage) return sharp;
     Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
@@ -154,11 +160,12 @@ float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
     int2 colorSize = int2(sourceSize.xy);
     float invDepth = lensInverseDepth(depth, size, uv);
     float scale = postLens.y * (postLensRange.z > 0.0 ? displaySize.y : 1.0);
-    float circle = clamp((1.0 - postLens.x * invDepth) * scale, -postLens.z, postLens.z);
+    float distance = rcp(invDepth);
+    float circle = lensCircle((1.0 - postLens.x * invDepth) * scale, distance);
     float radius = abs(circle);
     [branch] if (radius < 0.58) return sharp;
-    float distance = rcp(invDepth);
     uint count = uint(postLensRange.y);
+    if (postLensRange.w > 0.0 && distance > 95.0) count = min(count, 8u);
     float refinement = smoothstep(1.2, 3.1, radius);
     float3 sum = sharp;
     float weight = 1.0;
@@ -174,10 +181,11 @@ float3 lensResolve(Texture2D<float4> image, float2 uv, float3 sharp) {
         direction = float2(-0.73737 * direction.x - 0.67549 * direction.y,
                             0.67549 * direction.x - 0.73737 * direction.y);
         float tapInverse = lensInverseDepth(depth, size, sampleUv);
-        float tapCircle = clamp((1.0 - postLens.x * tapInverse) * scale, -postLens.z, postLens.z);
+        float tapDistance = rcp(tapInverse);
+        float tapCircle = lensCircle((1.0 - postLens.x * tapInverse) * scale, tapDistance);
         float sharedFocus = circle > 0.0 ? tapCircle : -tapCircle;
         if (sharedFocus <= radius * ring * 0.38) continue;
-        float delta = rcp(tapInverse) - distance;
+        float delta = tapDistance - distance;
         float overlap = smoothstep(radius * ring * 0.38, max(0.58, radius * ring * 0.86), sharedFocus);
         // Reject foreground silhouettes from the background gather and avoid
         // carrying distant highlights into the sharply focused car and road.

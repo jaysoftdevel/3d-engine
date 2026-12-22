@@ -53,9 +53,13 @@ Mat4 shadowMatrix(const Camera& camera,const Environment& env,float range,unsign
     const auto center=camera.position+camera.direction*(range*.25f);
     const float texelSize=2.f*range/float(edge);
     constexpr float nearPlane=.1f;
-    const float farPlane=range*3.f+64.f;
+    // A far tower may shade the near split. Both splits need to reach
+    // the same upstream casters even though their texel pitches differ.
+    const float receivers=std::max(range,std::min(env.shadowDistance,250.f));
+    const float lightDepth=range+detail::sunCasterReach(receivers);
+    const float farPlane=lightDepth+range;
     filter={1.f/float(edge),.9f,texelSize/(farPlane-nearPlane),texelSize};
-    const auto view=detail::SunShadowGrid(env.sunDirection).snapped(center,texelSize,range+32.f,camera.position);
+    const auto view=detail::SunShadowGrid(env.sunDirection).snapped(center,texelSize,lightDepth,camera.position);
     return orthographic(-range,range,-range,range,nearPlane,farPlane)*view;
 }
 

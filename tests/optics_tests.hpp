@@ -91,6 +91,33 @@ template<class Check> void opticsGraphicsTests(Check check,rf::gfx::Renderer &re
     const auto fixedOpen=apertureFrame(1.f),fixedStopped=apertureFrame(16.f);
     check(fixedOpen!=fixedStopped && renderer.statistics().postPasses+1==separatePasses,
           "Known physical focus keeps the visible aperture response and saves one full-screen pass");
+    // Two adjoining panels at identical depth exercise the inline gather.
+    // The projected silhouette is constant at both distances. The 1080p
+    // radius is intentionally large for the small test framebuffer.
+    const auto facade=[&](float metres,float blur) {
+        auto view=camera;
+        view.farPlane=950.f;
+        view.optics->focusDistanceMetres=10.f;
+        view.optics->distanceBlurPixels=blur;
+        renderer.resetHistory();
+        renderer.begin(view,env);
+        for (int sign:{-1,1}) {
+            Draw panel=object;
+            panel.objectId=901240+sign;
+            // Keep the 450 m facade inside the draw range even on Minimal.
+            panel.viewDistanceOverride=view.farPlane;
+            panel.material.emissive=sign<0?Color{.04f,.04f,.04f,1}:Color{.77f,.77f,.77f,1};
+            panel.transform.position={float(sign)*metres,0,metres-10.f};
+            panel.transform.scale={metres*.125f,metres*.125f,1.f};
+            renderer.submit(panel);
+        }
+        return capture();
+    };
+    check(facade(35.f,0.f)==facade(35.f,12.f),"Driving lens leaves close window detail intact");
+    const auto sharpFacade=facade(450.f,0.f);
+    const auto sharpPasses=renderer.statistics().postPasses;
+    check(sharpFacade!=facade(450.f,12.f) && renderer.statistics().postPasses==sharpPasses,
+          "Distant building softens without another full-screen pass");
     camera.optics->focusDistanceMetres.reset();
     settings.depthOfField=Quality::Off;settings.motionBlur=Quality::High;
     // Keep both zero-exposure and blur-disabled frames on the same rendering path.

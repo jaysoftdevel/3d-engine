@@ -406,7 +406,7 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
         }
         frame.postLens={focus,circleScale,settings.maximumBlur,nearPlane/farPlane};
         frame.postLensRange={nearPlane,std::array{0.f,8.f,12.f,16.f,24.f}[int(settings.depthOfField)],
-            camera.optics?1.f:0.f,0.f};
+            camera.optics?1.f:0.f,camera.optics?camera.optics->distanceBlurPixels:0.f};
     }
     frame.bloomOptions={settings.bloomThreshold,settings.bloom==Quality::Off?0.f:settings.bloomStrength*env.bloomScale,
         settings.vignette,settings.sharpening};
@@ -594,7 +594,7 @@ void Renderer::Impl::drawScene() {
     auto shadowEdge=std::array{0u,512u,1024u,2048u,3072u}[quality];
     if (tier) shadowEdge=std::min(shadowEdge,2048u);
     const float shadowRange=std::clamp(environment.shadowDistance>0.f?environment.shadowDistance:
-        settings.viewDistance*.55f,28.f,220.f);
+        settings.viewDistance*.55f,28.f,250.f);
     const bool splitSun=settings.shadows>=Quality::High && shadowRange>=(state.sunFar.depth?88.f:96.f);
     if (!splitSun) state.sunFar.release(gpu);
     std::optional<CullingFrustum> sunFrustum,sunFarFrustum;

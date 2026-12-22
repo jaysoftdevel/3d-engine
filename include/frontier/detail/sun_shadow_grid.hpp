@@ -1,8 +1,15 @@
 #pragma once
 
 #include "frontier/math.hpp"
+#include <algorithm>
 
 namespace rf::gfx::detail {
+
+// A tower behind the camera can shade a receiver in the nearest split.
+// Expand only the light-depth interval, leaving the texel grid unchanged.
+inline constexpr float sunCasterReach(float range) {
+    return std::max(156.f,range*1.52f);
+}
 
 // Keep the shadow axes independent of camera position. Constructing a look-at
 // target one metre from an eye kilometres from the origin loses enough precision

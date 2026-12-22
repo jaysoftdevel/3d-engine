@@ -16,6 +16,7 @@ cbuffer Instance : register(b1) {
 };
 cbuffer Resolve : register(b2) {
     float4 sourceSize, tone, style, speedOptions, protectedSubject;
+    float4 resolveLens, reverseDepth;
 };
 struct DamageMark { float4 centerRadius, offsetAbrasion, travelCrumple; };
 cbuffer Damage : register(b3) { DamageMark damageMarks[8]; };
@@ -434,9 +435,31 @@ float3 lensGlare(float2 uv,float3 lens) {
     float disc=(1.0-smoothstep(.00009,.00055,dot(ghost,ghost)))*smoothstep(.004,.061,dot(axis,axis));
     return sunColor.rgb*(veil+streak+float3(.085,.26,.24)*disc)*(lens.z*tone.w/(.5+.5*tone.x));
 }
+float lensDepth(float2 uv) {
+    int2 p=clamp(int2(uv*sourceSize.zw),int2(0,0),int2(sourceSize.zw)-1);
+    return reverseDepth.y/max(.0000001,shadowMap.Load(int3(p,0))+reverseDepth.x);
+}
+float3 resolveFocus(float2 uv,float3 center) {
+    [branch] if (resolveLens.z<=.58) return center;
+    float metres=lensDepth(uv);
+    float radius=abs(1.0-resolveLens.x/max(.08,metres))*resolveLens.y;
+    radius=min(resolveLens.z,max(radius,resolveLens.w*smoothstep(95.0,410.0,metres)));
+    [branch] if (radius<=.58) return center;
+    const float2 disk[4]={float2(.72,.31),float2(-.31,.72),float2(-.72,-.31),float2(.31,-.72)};
+    float3 sum=center;
+    float count=1.0;
+    [unroll] for (int i=0;i<4;++i) {
+        float2 at=saturate(uv+disk[i]*radius*sourceSize.xy);
+        float gap=abs(lensDepth(at)-metres)/max(.08,metres);
+        float w=1.0-smoothstep(.04,.18,gap);
+        sum+=radiance(at)*w;
+        count+=w;
+    }
+    return lerp(center,sum/count,smoothstep(.58,1.05,radius));
+}
 float4 resolvePs(Screen input) : SV_Target {
     float2 uv=input.uv;
-    float3 center=radiance(uv);
+    float3 center=resolveFocus(uv,radiance(uv));
     float2 radial=uv-float2(.5,.53);
     float amount=speedOptions.x*smoothstep(.20,.64,length(radial));
     if (protectedSubject.z>0 && protectedSubject.w>0) {

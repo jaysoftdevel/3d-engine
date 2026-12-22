@@ -29,9 +29,11 @@ float overheadCover(vec3 world){
  vec2 f=(world.xz-irradianceOrigin.xz)*irradianceInvSpacing.xz/(irradianceCells.xz-1.);
  if(any(lessThan(f,vec2(0)))||any(greaterThan(f,vec2(1))))return 0.;
  vec2 uv=vec2(f.x,(irradianceCells.z+f.y*irradianceWidth)/(irradianceCells.z+irradianceWidth));
- vec2 mask=textureLod(bakedIrradiance,uv,0.).rg;
- float gap=irradianceOrigin.y+mask.x*irradianceCells.y/(max(mask.y,.01)*irradianceInvSpacing.y)-world.y;
- return mask.y*smoothstep(1.45,3.8,gap)*(1.-smoothstep(14.,38.,gap));
+ vec4 mask=textureLod(bakedIrradiance,uv,0.);
+ vec2 gap=irradianceOrigin.y+mask.rb*irradianceCells.y/(max(mask.ga,.01)*irradianceInvSpacing.y)-world.y;
+ float deck=mask.g*smoothstep(1.45,3.8,gap.x)*(1.-smoothstep(14.,38.,gap.x));
+ float walls=mask.a*smoothstep(.6,6.5,gap.y)*(1.-smoothstep(30.,40.,gap.y));
+ return max(deck,walls);
 }
 vec3 volumeDiffuse(vec3 world,vec3 normal){
  if(irradianceStrength<=0.)return vec3(0);

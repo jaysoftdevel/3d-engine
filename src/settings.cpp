@@ -383,7 +383,7 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
         limit(s.reflections,Quality::Off,"Screen-space reflections");
         limit(s.ambientOcclusion,Quality::Off,"Ambient occlusion");
         limit(s.volumetricFog,Quality::Off,"Volumetric fog");
-        limit(s.depthOfField,Quality::Off,"Depth of field");
+        if (s.depthOfField>Quality::Low) limit(s.depthOfField,Quality::Low,"Four-tap depth of field");
         limit(s.motionBlur,Quality::Off,"Velocity-buffer motion blur");
         limit(s.edgeFusion,Quality::Off,"Edge fusion");
         limit(s.subsurfaceScattering,Quality::Off,"Subsurface blur");

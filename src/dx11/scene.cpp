@@ -139,7 +139,7 @@ Scene::Scene(Device& device):gpu(device) {
         code.size(),layout.GetAddressOf()),"Create Direct3D 11 mesh layout");
     frame=gpu.buffer(sizeof(Frame),D3D11_BIND_CONSTANT_BUFFER,D3D11_USAGE_DEFAULT);
     object=gpu.buffer(sizeof(Instance),D3D11_BIND_CONSTANT_BUFFER,D3D11_USAGE_DEFAULT);
-    presentation=gpu.buffer(80,D3D11_BIND_CONSTANT_BUFFER,D3D11_USAGE_DEFAULT);
+    presentation=gpu.buffer(112,D3D11_BIND_CONSTANT_BUFFER,D3D11_USAGE_DEFAULT);
     damage=gpu.buffer(sizeof(std::array<DamageMark,8>),D3D11_BIND_CONSTANT_BUFFER,D3D11_USAGE_DEFAULT);
     raster=rasterState(gpu,D3D11_FILL_SOLID,D3D11_CULL_NONE,false);
     cull=rasterState(gpu,D3D11_FILL_SOLID,D3D11_CULL_BACK,false);
@@ -292,8 +292,9 @@ VisibilityBounds bounds(const Mesh& mesh,const Mat4& model) {
 Mat4 sunMatrix(V3 sun,const Camera& camera,float range,unsigned edge) {
     const float step=range*2.f/float(edge);
     const auto center=camera.position+camera.direction*range*.24f;
-    const auto view=detail::SunShadowGrid(sun).snapped(center,step,range+32.f,camera.position);
-    return orthographic(-range,range,-range,range,.1f,range*3.f+64.f)*view;
+    const float lightDepth=range+detail::sunCasterReach(range);
+    const auto view=detail::SunShadowGrid(sun).snapped(center,step,lightDepth,camera.position);
+    return orthographic(-range,range,-range,range,.1f,lightDepth+range)*view;
 }
 Mat4 zeroToOne() {
     auto result=Mat4::identity();
@@ -328,7 +329,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     reverse.m[14]=cam.nearPlane*rasterFar/(rasterFar-cam.nearPlane);
     const auto sun=normalized(env.sunDirection);
     const float shadowRange=std::min(env.shadowDistance>0?env.shadowDistance:48.f,
-        settings.shadows==Quality::Low?64.f:112.f);
+        settings.shadows==Quality::Low?94.f:settings.shadows==Quality::Medium?144.f:184.f);
     const unsigned shadowEdge=preview || env.sunIntensity<=.005f || sun.y<.015f || settings.shadows==Quality::Off?
         0u:settings.shadows==Quality::Low?1024u:1536u;
     if (!preview && settings.shadows==Quality::Off && pass.shadow.texture) pass.shadow={};
@@ -623,19 +624,32 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             ctx.OMSetDepthStencilState(pass.off.Get(),0);
             place(float(x),float(y),unsigned(outputWidth),unsigned(outputHeight));
             const auto& subject=env.speedEffects.subject;
-            const std::array<Float4,5> resolveOptions{{
+            const bool lens=!preview && !settings.wireframe && settings.depthOfField!=Quality::Off &&
+                settings.maximumBlur>.58f && (cam.optics || settings.aperture>0.f);
+            float focus=settings.focusDistance,scalePixels=settings.maximumBlur*settings.aperture;
+            if (lens && cam.optics) {
+                const auto& optics=*cam.optics;
+                const float f=optics.focalLengthMetres;
+                focus=std::max(f+.001f,optics.focusDistanceMetres.value_or(focus));
+                scalePixels=.5f*f*f*float(height)/(optics.fNumber*(focus-f)*optics.sensorHeightMetres);
+            }
+            const std::array<Float4,7> resolveOptions{{
                 {1.f/float(width),1.f/float(height),float(width),float(height)},
                 {std::exp2(settings.exposureCompensation+env.exposureBiasEV),float(settings.toneMapper),settings.bloomThreshold,
                     bloom?env.bloomScale*settings.bloomStrength:0.f},
                 {settings.saturation,settings.contrast,settings.antiAliasing==AntiAliasing::FXAA?1.f:0.f,settings.vignette},
                 {env.speedEffects.radialBlur,env.speedEffects.vignette,settings.temperature,float(settings.bloom)},
-                {subject[0],1.f-subject[1],subject[2],subject[3]}
+                {subject[0],1.f-subject[1],subject[2],subject[3]},
+                {focus,scalePixels,lens?settings.maximumBlur*scale:0.f,
+                    cam.optics?cam.optics->distanceBlurPixels*float(height)/1080.f:0.f},
+                {reverse.m[10],reverse.m[14],0.f,0.f}
             }};
             ctx.UpdateSubresource(pass.presentation.Get(),0,nullptr,resolveOptions.data(),0,0);
             ctx.PSSetConstantBuffers(2,1,pass.presentation.GetAddressOf());
             ctx.PSSetShaderResources(7,1,hdr.view.GetAddressOf());
-            // Both scene targets have been detached. Only the resolve vertices read
-            // depth and HDR, so solar visibility adds no per-pixel texture lookups.
+            // The scene DSV is detached. Reuse its view, with no copy or extra pass.
+            if (lens) ctx.PSSetShaderResources(4,1,depth.view.GetAddressOf());
+            // Solar visibility is still evaluated only at the fullscreen vertices.
             const bool solar=bloom && settings.bloomStrength>0.f && env.explicitSunDisc &&
                 env.sunIntensity>0.f && sun.y>0.f && dot(sun,cam.direction)>0.f;
             if (solar) {
