@@ -408,6 +408,7 @@ void main(){
    n=safe(n-rainFilmSlope(P,rainFilmTime,footprint,film*rainIntensity),n);
   }
  }
+ base.rgb=layeredPigment(base.rgb,pm,min(coat,compactClearcoat),pr,dot(n,v));
  vec3 lit=base.rgb*hemiLight*(1.-.47*pm);
  if(sunIntensity>0.)lit+=shade(base.rgb,n,v,sunRay,sunRay,pr,pm,diffuseWrap)*sunColor*sunIntensity;
 if(localLightCount>0){
@@ -450,6 +451,7 @@ vec3 e=emissive*surfaceEmission();
 if(hasEmissive!=0){
  float footprint=filterDistantEmission!=0?emissionFootprint(P,eye):1.;
  e*=footprintSample(emissiveMap,uv,dFdx(uv),dFdy(uv),footprint).rgb;
+ e*=displayTransmission(dot(n,v),filterDistantEmission!=0?1.:0.);
 }
 lit+=e;
 // Single-pass environment response for lacquer, glazing and shallow water.
@@ -807,6 +809,7 @@ float pane=alphaMode==0 && hasOrm!=0 && glassReflectance>.04 ?
    orm.a*(glassReflectance-.04)*(1.-metal):0.;
 // Shade the room behind the opaque atlas, keeping exterior reflections
 // independent of its interior parallax and walls.
+base=layeredPigment(base,metal,min(clearcoat,coatAmount),r,dot(n,v));
 base*=glazingTransmission(pane,clamp(dot(reflectionNormal,v),0.,1.));
 vec3 lit=glass?base*mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.38:
  deferIndirect!=0?vec3(0):indirectLighting(base,reflectionNormal,v,r,metal,P,orm.r,coatAmount,coatRoughness,environmentResponse,false,probeReflectionsOnly!=0);
@@ -863,6 +866,7 @@ vec3 e=emissive*surfaceEmission()*roomShade*(1.-pane);
 if(hasEmissive!=0){
  float footprint=filterDistantEmission!=0?emissionFootprint(P,eye):1.;
  e*=mappedFiltered(emissiveMap,footprint).rgb;
+ e*=displayTransmission(dot(geometricNormal,v),filterDistantEmission!=0?1.:0.);
 }
 if(celShaded!=0){
     vec3 inkBase=base;

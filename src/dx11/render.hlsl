@@ -265,7 +265,7 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     }
     float metal=saturate(finish.y*orm.b);
     float pane=max(0.0,weather.y-.04)*orm.a*(1.0-metal);
-    color*=1.0-pane;
+    color=layeredPigment(color,metal,min(optics.x,coat),rough,dot(normal,view))*(1.0-pane);
     float skySide=dot(normal.xz,sun.xz)*saturate(sun.w);
     float3 ambient=lerp(ground.rgb,sky.rgb,saturate(normal.y*.5+.5+.135*skySide))*sky.a;
     if (irradianceOrigin.w>0.0) {
@@ -313,7 +313,7 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     lit+=skyRadiance(reflect(-view,normal))*(f0+(1.0-f0)*grazing)*(1.0-.70*rough)*(1.0-coatF)*environmentResponse;
     lit+=skyRadiance(reflect(-view,coatNormal))*coatF*(1.0-.55*coatRough)*environmentResponse;
     float3 emitted=emission.rgb*(1.0-pane);
-    if (any(emitted>0)) {
+    if (emission.w>=0.0 && any(emitted>0)) {
         float footprint=emission.w>0.5?distantEmissionScale(dot(fromEye,fromEye),
             max(length(ddx(input.world)),length(ddy(input.world))),viewport.w):1.0;
         if (footprint>1.0) {
@@ -324,6 +324,7 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
             float lod=log2(max(.001,footprint*sqrt(max(dot(dx,dx),dot(dy,dy)))));
             emitted*=emissiveMap.SampleLevel(materialSampler,uv,lod).rgb;
         } else emitted*=emissiveMap.SampleGrad(materialSampler,uv,du,dv).rgb;
+        emitted*=displayTransmission(dot(geometric,view),emission.w>0.5?1.0:0.0);
     }
     if (weather.z>.5) {
     float3 inkBase=color;

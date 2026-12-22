@@ -490,7 +490,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         const float sprite=id==particlesMesh?1.f:id==glowsMesh?2.f:0.f;
         const auto normals=(!casting && !cameraDepth) || (cutout && m.projection==TextureProjection::Triplanar)?
             normalMatrix(model):Mat4{};
-        const Instance instance{model,normals,rgba(m.albedo),rgba(m.emissive,m.filterDistantEmission?1.f:0.f),
+        const Instance instance{model,normals,rgba(m.albedo),rgba(m.emissive,!m.emissiveTexture.value?-1.f:m.filterDistantEmission?1.f:0.f),
             {m.roughness,m.metallic,m.wetness,m.diffuseWrap},
             {float(item.draw->fragmentMode()),m.receiveShadow?1.f:0.f,m.alphaCutoff,!casting && !cameraDepth && boundNormal->normalXY?1.f:0.f},
             {m.textureScale,m.depthBias,m.normalTexture.value?m.normalScale:0.f,float(m.projection)},

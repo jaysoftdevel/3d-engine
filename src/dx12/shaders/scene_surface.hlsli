@@ -409,7 +409,8 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float pane = d.modes.x == 0 && d.images.z != noImage ?
         max(0.0, d.glass.y - 0.04) * orm.a * (1.0 - metallic) : 0.0;
     float facing = saturate(dot(view, normal));
-    float3 baseLinear = max(base.rgb, 0) * (roomGlow * glazingTransmission(pane, facing));
+    float3 baseLinear = layeredPigment(max(base.rgb, 0), metallic, min(coat, d.coating.x), rough, facing)
+        * (roomGlow * glazingTransmission(pane, facing));
     float diffuse = (1.0 - metallic) * skyAmbient.a * occlusion;
     float3 ambient = hemisphereLight(normal, sunDirection.xyz, sunColorIntensity.rgb,
         sunColorIntensity.a, groundFog.rgb, skyAmbient.rgb);
@@ -568,6 +569,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         float footprint = d.emission.w > 0.5 ?
             distantEmissionScale(dot(delta, delta), max(length(surfaceX), length(surfaceY)), upVector.w) : 1.0;
         emitted *= sampleMapFiltered(image, input, d, geometricNormal, uv, footprint).rgb;
+        emitted *= displayTransmission(dot(geometricNormal, view), d.emission.w > 0.5 ? 1.0 : 0.0);
     }
     if ((d.modes.w & 8192u) != 0u) {
     float3 inkBase=baseLinear;

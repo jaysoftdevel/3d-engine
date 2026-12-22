@@ -1,4 +1,16 @@
 JSD_WEATHER_TEXT(
+// Metallic pigment under clear resin has a bright face and deeper colour at
+// grazing angles. Change the substrate only, leaving reflected lights neutral.
+// Use authored coating to exclude rain films on bare concrete and asphalt.
+JSD_WEATHER_VECTOR layeredPigment(JSD_WEATHER_VECTOR pigment, float metal, float resin,
+                                   float rough, float facing) {
+    float weight = clamp(metal * resin, 0.0, 1.0) * (1.0 - smoothstep(0.30, 0.63, rough));
+    float face = clamp(facing, 0.0, 1.0);
+    float path = (1.0 - face) * (1.0 - face);
+    JSD_WEATHER_VECTOR loss = (1.0 - min(pigment, JSD_WEATHER_VECTOR(1.0, 1.0, 1.0))) * 0.32;
+    return pigment * (1.0 + weight * (0.13 * face * face - path * (0.24 + loss)));
+}
+
 // Fixed in metres, independent of mesh topology, mip residency and frame time.
 // Each lattice point supplies three independent channels in a single hash.
 JSD_WEATHER_VECTOR pavementKnot(float x, float z) {

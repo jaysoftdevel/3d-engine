@@ -1,4 +1,11 @@
 JSD_EMISSION_TEXT(
+// A light behind a glazed facade or a louvred display is masked at a
+// grazing angle. Filter AFTER texture integration to keep subpixel text steady.
+float displayTransmission(float facing, float room) {
+    float edge = 1.0 - clamp(abs(facing), 0.0, 1.0);
+    return 1.0 - edge * edge * (0.26 + 0.36 * room);
+}
+
 float distantEmissionScale(float distanceSquared, float metresPerPixel, float presentationScale) {
     // Gradient sampling already integrates the projected footprint. A second
     // distance-driven mip ramp was averaging multiple floors together even
