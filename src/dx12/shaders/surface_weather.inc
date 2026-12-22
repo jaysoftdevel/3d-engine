@@ -23,15 +23,23 @@ struct PavingField {
 // Only the small mineral grains reuse a source map. The larger patches and
 // offsets have no tile boundary. Smooth derivatives also keep the normal
 // basis and the mip footprint continuous across independently streamed roads.
-PavingField pavingField(JSD_WEATHER_VECTOR p, float u, float v, bool asphalt) {
+PavingField pavingField(JSD_WEATHER_VECTOR p, float u, float v, bool asphalt, float footprint) {
+    // Integrate unresolved spatial bands toward their zero mean. Filtering
+    // starts before a full lattice cell fits inside a pixel, also under motion.
     float x = 0.917 * p.x + 0.399 * p.z;
     float z = 0.917 * p.z - 0.399 * p.x;
     float height = asphalt ? 0.0 : p.y;
-    JSD_WEATHER_VECTOR bed = pavementNoise(x*0.109 + z*0.028 + height*0.051,
+    JSD_WEATHER_VECTOR bed = JSD_WEATHER_VECTOR(0.0,0.0,0.0);
+    if (footprint < 6.0)
+        bed = (1.0 - smoothstep(1.9, 6.0, footprint)) *
+            pavementNoise(x*0.109 + z*0.028 + height*0.051,
                                           z*0.142 - x*0.041 + height*0.183);
     x += bed.x * 1.38;
     z += bed.y * 1.28;
-    JSD_WEATHER_VECTOR fine = pavementNoise(0.52*x - 0.243*z + height*0.119,
+    JSD_WEATHER_VECTOR fine = JSD_WEATHER_VECTOR(0.0,0.0,0.0);
+    if (footprint < 1.42)
+        fine = (1.0 - smoothstep(0.37, 1.42, footprint)) *
+            pavementNoise(0.52*x - 0.243*z + height*0.119,
                                             0.291*x + 0.62*z - height*0.324);
     float fresh = smoothstep(0.18, 0.35, bed.z + 0.31*fine.z + 0.12*fine.y);
     PavingField field;
@@ -43,7 +51,10 @@ PavingField pavingField(JSD_WEATHER_VECTOR p, float u, float v, bool asphalt) {
     // so the aggregate has consistent size across a wet/dry boundary.
     float rut = 0.0, polish = 0.0, shoulder = 0.0, breakUp = 0.0;
     if (asphalt) {
-        JSD_WEATHER_VECTOR bank = pavementNoise(x*3.23 + z*1.72 + fine.y,
+        JSD_WEATHER_VECTOR bank = JSD_WEATHER_VECTOR(0.0,0.0,0.0);
+        if (footprint < 0.29)
+            bank = (1.0 - smoothstep(0.073, 0.29, footprint)) *
+                pavementNoise(x*3.23 + z*1.72 + fine.y,
                                                 z*2.7 - x*1.44 + fine.z);
         breakUp = 0.20*bank.x + 0.17*bank.y - 0.11*abs(bank.z);
         // See deckLaneCoordinates. U remains linear through the centre
@@ -57,7 +68,7 @@ PavingField pavingField(JSD_WEATHER_VECTOR p, float u, float v, bool asphalt) {
             float path = lane + 0.048*bed.x + 0.009*fine.z;
             float across = abs(path - floor(path) - 0.5);
             float lateral = abs(across - 0.20 - 0.021*bed.z);
-            float used = activeLane * (1.0 - fresh*0.62);
+            float used = activeLane * (1.0 - fresh*0.62) * (1.0 - smoothstep(0.25, 1.15, footprint));
             float shoulderDust = 1.0 - smoothstep(-0.43, 0.06, edge);
             shoulder = shoulderDust * (0.69 + 0.25*fine.z + 0.30*bed.y);
             // A broad burnished band, two uneven rut bottoms and a
@@ -72,9 +83,9 @@ PavingField pavingField(JSD_WEATHER_VECTOR p, float u, float v, bool asphalt) {
     // binder, smoother tracks and local drainage describe the same road.
     // Retain broad weathering even where the fine aggregate map is absent.
     // Fresh binder masks most of the older surface, including its sun fade.
-    float weathering = (1.0 - fresh) * (0.16*bed.y + 0.20*fine.z + 0.08*fine.x);
+    float weathering = (1.0 - fresh) * (0.16*bed.y + 0.16*fine.z + 0.062*fine.x);
     field.tone = asphalt ? 1.0 + 0.115*bed.y + 0.068*fine.z - 0.135*fresh +
-        weathering - 0.217*polish + 0.075*shoulder : 1.0 + 0.156*bed.y + 0.095*fine.z - 0.098*fresh;
+        weathering - 0.185*polish + 0.093*shoulder : 1.0 + 0.156*bed.y + 0.095*fine.z - 0.098*fresh;
     field.retention = 0.24*bed.x + 0.175*fine.y - 0.10*fresh +
         0.147*polish + 0.21*breakUp - 0.07*shoulder;
     field.depression = clamp(0.50 + 0.49*fine.x + 0.36*bed.y + 0.16*fine.z -

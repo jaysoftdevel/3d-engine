@@ -372,7 +372,7 @@ void main(){
  vec4 base=tint;
  float retained=0.,depression=-1.;
  if(textureProjection>=2){
-  PavingField paving=pavingField(P,texcoord.x,texcoord.y,textureProjection==2);
+  PavingField paving=pavingField(P,texcoord.x,texcoord.y,textureProjection==2,max(length(dFdx(P)),length(dFdy(P))));
   uv=vec2(paving.u,paving.v)*textureScale;
   base.rgb*=paving.tone;
   retained=paving.retention;
@@ -508,7 +508,12 @@ layout(location=0)out vec4 color;layout(location=1)out vec4 normal;layout(locati
 vec3 safeNormal(vec3 a,vec3 fallback){float len=dot(a,a);return len>1e-12?a*inversesqrt(len):fallback;}
 vec3 brdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal){vec3 h=safeNormal(v+l,n);float nl=clamp(dot(n,l),0.,1.),nv=clamp(dot(n,v),.001,1.),nh=clamp(dot(n,h),0.,1.),vh=clamp(dot(v,h),0.,1.);float a=r*r,a2=a*a,d=nh*nh*(a2-1.)+1.,D=a2/max(3.14159265*d*d,1.e-10),k=(r+1.)*(r+1.)/8.;float G=nv/(nv*(1.-k)+k)*nl/max(nl*(1.-k)+k,.001);vec3 f0=mix(vec3(.04),base,metal),F=f0+(1.-f0)*pow(1.-vh,5.);return ((1.-F)*(1.-metal)*base/3.14159265+D*G*F/max(4.*nv*nl,.001))*nl;}
 vec3 environmentDirection(vec3 d){float c=cos(-environmentRotation),s=sin(-environmentRotation);return vec3(c*d.x+s*d.z,d.y,-s*d.x+c*d.z);}
-vec3 weights(vec3 n){vec3 w=pow(abs(n),vec3(5));return w/max(dot(w,vec3(1)),.001);}
+vec3 weights(vec3 n){
+ vec3 w=pow(abs(n),vec3(5));
+ // Fade sub-percent planes before skipping both color and normal taps.
+ w=max(w-vec3(.0015),vec3(0));
+ return w/max(dot(w,vec3(1)),.001);
+}
 vec2 roomUV,materialUV;
 uniform float travelBlur;
 float travelFootprint;
@@ -590,9 +595,11 @@ vec4 mappedFiltered(sampler2D map,float footprint){
   if(w.x>=w.z)return footprintSample(map,p.zy,dx.zy,dy.zy,footprint);
   return footprintSample(map,p.xy,dx.xy,dy.xy,footprint);
  }
- return footprintSample(map,p.zy,dx.zy,dy.zy,footprint)*w.x+
-        footprintSample(map,p.xz,dx.xz,dy.xz,footprint)*w.y+
-        footprintSample(map,p.xy,dx.xy,dy.xy,footprint)*w.z;
+ vec4 sampleSum=vec4(0);
+ if(w.x>0.)sampleSum+=footprintSample(map,p.zy,dx.zy,dy.zy,footprint)*w.x;
+ if(w.y>0.)sampleSum+=footprintSample(map,p.xz,dx.xz,dy.xz,footprint)*w.y;
+ if(w.z>0.)sampleSum+=footprintSample(map,p.xy,dx.xy,dy.xy,footprint)*w.z;
+ return sampleSum;
 }
 vec4 mapped(sampler2D map){return mappedFiltered(map,1.);}
 )GLSL" + virtualTextureCode + proceduralSurfaceCode + lighting::shadows + lighting::probes + lighting::ambient + lighting::surfaceFlags + lighting::reflectance + lighting::layers + lighting::emitterShape + lighting::lightClusters + lighting::direct + panelScratches + R"GLSL(
@@ -652,7 +659,7 @@ void applyMicroDetail(inout vec3 base,inout vec3 n,inout float rough){
  vec3 point=surfaceUV!=0?vec3(materialUV,0):surfaceWorld!=0?P:L;
  vec3 dx=dFdx(point),dy=dFdy(point);
  vec3 px=dFdx(P),py=dFdy(P);
- float coverage=1.-smoothstep(.28,.9,detailCellsPerMetre*max(length(dx),length(dy)));
+ float coverage=1.-smoothstep(.28,.9,detailCellsPerMetre*max(length(dx),length(dy))*shadingFootprint*travelFootprint);
  if(coverage<=0.)return;
  float frequency=detailCellsPerMetre/32.;
  vec4 grain=textureGrad(materialNoise,point*frequency+.231,dx*frequency,dy*frequency)-.5;
@@ -685,7 +692,8 @@ void main(){
  materialUV=texcoord;
  float pavingTone=1.,retained=0.,depression=-1.;
  if(textureProjection>=2){
-  PavingField paving=pavingField(P,texcoord.x,texcoord.y,textureProjection==2);
+  PavingField paving=pavingField(P,texcoord.x,texcoord.y,textureProjection==2,
+      max(length(dFdx(P)),length(dFdy(P)))*shadingFootprint*travelFootprint);
   materialUV=vec2(paving.u,paving.v);
   pavingTone=paving.tone;
   retained=paving.retention;
@@ -722,9 +730,9 @@ if(hasNormal!=0){
 #else
   vec3 w=weights(n),p=P*textureScale;
   vec3 dx=dFdx(p)*travelFootprint,dy=dFdy(p)*travelFootprint;
-  vec3 nx=decodeMappedNormal(textureGrad(normalMap,p.zy,dx.zy,dy.zy)),
-       ny=decodeMappedNormal(textureGrad(normalMap,p.xz,dx.xz,dy.xz)),
-       nz=decodeMappedNormal(textureGrad(normalMap,p.xy,dx.xy,dy.xy));
+  vec3 nx=w.x>0.?decodeMappedNormal(textureGrad(normalMap,p.zy,dx.zy,dy.zy)):vec3(0,0,1),
+       ny=w.y>0.?decodeMappedNormal(textureGrad(normalMap,p.xz,dx.xz,dy.xz)):vec3(0,0,1),
+       nz=w.z>0.?decodeMappedNormal(textureGrad(normalMap,p.xy,dx.xy,dy.xy)):vec3(0,0,1);
 #endif
   variance=max(0.,1.-dot(w,vec3(length(nx),length(ny),length(nz))));
   vec3 relief=vec3(0,nx.y,nx.x)*w.x+vec3(ny.x,0,ny.y)*w.y+vec3(nz.x,nz.y,0)*w.z;

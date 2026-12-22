@@ -237,9 +237,10 @@ SettingsReport resolveSettings(GraphicsSettings requested, const Capabilities &c
     number(s.motionBlurStrength, 0, 2, .5f);
     number(s.fogDensity, 0, .2f, .015f);
     number(s.fogHeightFalloff, 0, 2, .12f);
-    // Allow a sub-50% internal viewport for the low-end frame budget.
-    // Custom settings and other quality tiers retain their previous floor.
-    const bool adaptiveLow=s.textureQuality==TextureQuality::Lowest && s.gpuTargetHz==30;
+    // A fixed-resolution trace intentionally disables GPU feedback. Keep
+    // the same low-end viewport range as the interactive 30 Hz budget.
+    const bool adaptiveLow=s.textureQuality==TextureQuality::Lowest &&
+        (s.gpuTargetHz==30 || (s.gpuTargetHz==0 && s.gpuProfiling));
     number(s.renderScale,adaptiveLow?.20f:.50f,2,1);
     number(s.sharpening, 0, 1, .15f);
     number(s.temporalWeight, 0, .97f, .9f);

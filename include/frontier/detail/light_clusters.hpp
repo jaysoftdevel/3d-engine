@@ -13,6 +13,8 @@ struct ProjectedLight {
     std::array<float,4> screen;
     float nearDepth, farDepth;
     std::optional<std::array<float,4>> viewEdges{};
+    V3 origin{};
+    float radius{};
 };
 
 inline std::array<float,4> projectLightRectangle(const std::array<float,4>& edges,const Mat4& projection,
@@ -36,14 +38,14 @@ inline bool visibleLightRectangle(const std::array<float,4>& rectangle) {
 }
 
 inline std::optional<ProjectedLight> projectLightVolume(unsigned index,const VisibilityBounds& volume,
-    const Mat4& projection,float nearPlane,float farPlane) {
+    const Mat4& projection,float nearPlane,float farPlane,V3 origin={},float radius=0.f) {
     const auto low=volume.center-volume.halfExtent,high=volume.center+volume.halfExtent;
     const float front=std::max(nearPlane,-high.z),back=std::min(farPlane,-low.z);
     if (front>back) return {};
     const std::array edges{low.x,low.y,high.x,high.y};
     const auto rectangle=projectLightRectangle(edges,projection,front,back);
     if (!visibleLightRectangle(rectangle)) return {};
-    return ProjectedLight{index,rectangle,front,back,edges};
+    return ProjectedLight{index,rectangle,front,back,edges,origin,radius};
 }
 
 struct LightGrid {
@@ -81,7 +83,7 @@ inline LightGrid buildLightGrid(std::span<const ProjectedLight> lights,unsigned 
         constexpr float depthSlack=2.e-6f;
         const unsigned z0=lightDepthSlice(light.nearDepth*(1.f-depthSlack),slices);
         const unsigned z1=lightDepthSlice(light.farDepth*(1.f+depthSlack),slices);
-        if (!tighten || z0==z1) {
+        if (!tighten || (z0==z1 && light.radius<=0.f)) {
             append(light.index,light.screen,z0,z1);
             continue;
         }
@@ -89,7 +91,22 @@ inline LightGrid buildLightGrid(std::span<const ProjectedLight> lights,unsigned 
             const float sliceFront=z?std::max(light.nearDepth,std::ldexp(1.f,int(z))*(1.f-depthSlack)):light.nearDepth;
             const float sliceBack=z+1u<slices?std::min(light.farDepth,std::ldexp(1.f,int(z+1u))*(1.f+depthSlack)):light.farDepth;
             if (sliceFront>sliceBack) continue;
-            const auto screen=projectLightRectangle(*light.viewEdges,*projection,sliceFront,sliceBack);
+            auto edges=*light.viewEdges;
+            // Each depth slab intersects a smaller disk near the ends
+            // of a lamp's range. Clip the cone AABB to the largest such
+            // disk in the slab, preserving every fragment inside the light.
+            if (light.radius>0.f) {
+                const auto p=light.origin;
+                const float dz=p.z+std::clamp(-p.z,sliceFront,sliceBack);
+                const float r=light.radius+.005f+light.radius*depthSlack;
+                const float reach=std::sqrt(std::max(0.f,r*r-dz*dz));
+                edges[0]=std::max(edges[0],p.x-reach);
+                edges[1]=std::max(edges[1],p.y-reach);
+                edges[2]=std::min(edges[2],p.x+reach);
+                edges[3]=std::min(edges[3],p.y+reach);
+                if (edges[0]>edges[2] || edges[1]>edges[3]) continue;
+            }
+            const auto screen=projectLightRectangle(edges,*projection,sliceFront,sliceBack);
             if (visibleLightRectangle(screen)) append(light.index,screen,z,z);
         }
     }

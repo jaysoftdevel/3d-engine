@@ -466,6 +466,14 @@ int main(int argc, char **argv) {
                 std::filesystem::remove_all(dir);
             }
             Renderer renderer(platform, GraphicsSettings::legacy());
+            // Maps may be the first captured frame, before any 3D targets exist.
+            renderer.beginUi({.08f,.18f,.31f,1});
+            renderer.end();
+            renderer.validateFrame();
+            const auto mapFrame=renderer.captureRgba();
+            test(mapFrame.width>0 && mapFrame.height>0 && mapFrame.rgba.size()>=4 &&
+                 mapFrame.rgba[2]>mapFrame.rgba[0] && renderer.statistics().postPasses==0,
+                 "standalone map capture validates without a scene render");
             textureMipRevealTest(renderer,test);
             packedBc7UploadTest(renderer,test);
             textureReadAheadTest(renderer,test);

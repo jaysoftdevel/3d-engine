@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include <cstring>
 #include "frontier/detail/light_shape.hpp"
 namespace rf::gfx {
 void Renderer::Impl::uploadLights() {
@@ -7,7 +8,7 @@ void Renderer::Impl::uploadLights() {
     auto &data = lightUpload;
     constexpr unsigned lightTexels=6;
     data.reserve(lights.size()*lightTexels);
-    const float far=camera.farPlane>0?camera.farPlane:settings().viewDistance;
+    const float lightFar=camera.farPlane>0?camera.farPlane:settings().viewDistance;
     for (size_t i = 0; i < lights.size(); i++) {
         auto &l = lights[i];
         auto d = normalized(l.direction);
@@ -22,7 +23,7 @@ void Renderer::Impl::uploadLights() {
         const auto volume=l.type==LightType::Spot?
             detail::spotlightBounds(position,transformVector(view,d),l.radius,l.outerCone):
             VisibilityBounds{position,{l.radius,l.radius,l.radius}};
-        if (const auto bounds=detail::projectLightVolume(unsigned(i),volume,projection,camera.nearPlane,far))
+        if (const auto bounds=detail::projectLightVolume(unsigned(i),volume,projection,camera.nearPlane,lightFar,position,l.radius))
             lightRects.push_back(*bounds);
     }
 
@@ -70,15 +71,50 @@ void Renderer::Impl::uploadLights() {
     auto &indices = lightIndices;
     if (data.empty())
         data.resize(lightTexels);
-    auto upload = [&](unsigned buffer, unsigned texture, unsigned format, const void *p, size_t size) {
-        gl.BindBuffer(0x8C2A, buffer);
-        gl.BufferData(0x8C2A, size, p, vl::GL_STREAM_DRAW);
-        gl.BindTexture(0x8C2A, texture);
-        gl.TexBuffer(0x8C2A, format, buffer);
+    auto& slot=lightStreams[probeCapture?3u:frameIndex%3u];
+    bool discard=slot.busy;
+    if (slot.fence) {
+        const auto status=gl.ClientWaitSync(slot.fence,0,0);
+        // Never block the context thread waiting for the previous contents.
+        discard=status!=0x911A && status!=0x911C;
+        gl.DeleteSync(slot.fence);
+        slot.fence=nullptr;
+    }
+    slot.busy=true;
+    const auto upload=[&](unsigned channel,unsigned format,const void *p,std::size_t size) {
+        gl.BindBuffer(0x8C2A,slot.buffers[channel]);
+        auto& capacity=slot.capacity[channel];
+        // Keep the high-water mark in small pages. Avoid keeping an unusually
+        // large grid resident after returning to a much smaller view.
+        constexpr std::size_t page=16384;
+        const auto needed=std::max(page,((size+page-1)/page)*page);
+        if (capacity<needed || (capacity>8*needed && capacity>1024*1024) || discard) {
+            capacity=needed;
+            gl.BufferData(0x8C2A,capacity,nullptr,vl::GL_STREAM_DRAW);
+            gl.BindTexture(0x8C2A,slot.textures[channel]);
+            gl.TexBuffer(0x8C2A,format,slot.buffers[channel]);
+        }
+        // This storage is new or its final consumer's fence has signalled.
+        // A regular sub-data update can still flush queued draws on some
+        // drivers. Stream directly into the unused store when possible.
+        if (size) {
+            constexpr unsigned write=0x0002,unsynchronized=0x0020;
+            void* mapped=caps.instanceStreaming ?
+                gl.MapBufferRange(0x8C2A,0,size,write|unsynchronized):nullptr;
+            if (mapped) {
+                std::memcpy(mapped,p,size);
+                if (!gl.UnmapBuffer(0x8C2A)) {
+                    // The driver invalidated this store. Recreate it before use.
+                    gl.BufferData(0x8C2A,capacity,nullptr,vl::GL_STREAM_DRAW);
+                    gl.BufferSubData(0x8C2A,0,size,p);
+                }
+            } else gl.BufferSubData(0x8C2A,0,size,p);
+        }
+        return slot.textures[channel];
     };
-    upload(lightDataBuffer, lightDataTexture, 0x8814, data.data(), data.size() * sizeof(data[0]));
-    upload(lightGridBuffer, lightGridTexture, 0x823C, ranges.data(), ranges.size() * sizeof(ranges[0]));
-    upload(lightIndexBuffer, lightIndexTexture, 0x8236, indices.data(), indices.size() * sizeof(indices[0]));
+    lightDataTexture=upload(0,0x8814,data.data(),data.size()*sizeof(data[0]));
+    lightGridTexture=upload(1,0x823C,ranges.data(),ranges.size()*sizeof(ranges[0]));
+    lightIndexTexture=upload(2,0x8236,indices.data(),indices.size()*sizeof(indices[0]));
     stats.localLights = static_cast<unsigned>(lights.size());
 }
 } // namespace rf::gfx

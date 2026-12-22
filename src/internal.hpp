@@ -407,8 +407,15 @@ struct Renderer::Impl {
     ShaderProgram skyProgram, fogProgram, motionProgram, reactiveProgram, taaProgram, bloomProgram,
         bloomBlurProgram, exposureProgram, exposureAdaptProgram, upscaleProgram, iblProgram, brdfProgram;
     unsigned iblFbo = 0;
-    unsigned lightDataBuffer = 0, lightGridBuffer = 0, lightIndexBuffer = 0, lightDataTexture = 0,
-             lightGridTexture = 0, lightIndexTexture = 0;
+    struct LightStream {
+        std::array<unsigned,3> buffers{},textures{};
+        std::array<std::size_t,3> capacity{};
+        vl::GLsync fence{};
+        bool busy{};
+    };
+    // Triple-buffer camera data. Probe faces use a separate orphaned scratch set.
+    std::array<LightStream,4> lightStreams{};
+    unsigned lightDataTexture=0,lightGridTexture=0,lightIndexTexture=0;
     struct DamageRange { unsigned first{}; float padding{}; uint64_t stamp{}; };
     unsigned surfaceDamageBuffer{}, surfaceDamageTexture{};
     std::vector<std::array<float,4>> surfaceDamageTexels;

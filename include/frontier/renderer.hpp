@@ -14,7 +14,7 @@
 namespace rf { class Jobs; }
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.154";
+inline constexpr const char *Version = "0.5.156";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -504,6 +504,7 @@ struct Statistics {
     double gpuQueueWaitMilliseconds = 0;
     double meshStreamingCpuMilliseconds = 0;
     double resourceStreamingCpuMilliseconds = 0, uploadFenceWaitMilliseconds = 0;
+    double lightGridCpuMilliseconds = 0, instanceStreamCpuMilliseconds = 0;
     std::uint64_t gpuMemoryUsageBytes = 0, gpuMemoryBudgetBytes = 0;
     bool temporalHistoryValid = false;
     bool speedEffectsApplied = false;

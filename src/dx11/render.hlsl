@@ -190,9 +190,10 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     if (!front) geometric=-geometric;
     float3 normal=geometric;
     float2 uv=coordinates(input,normal);
+    float wetFootprint=max(length(ddx(input.world)),length(ddy(input.world)))*viewport.w;
     float retained=0.0,depression=-1.0;
     [branch] if (options.w>1.5) {
-        PavingField paving=pavingField(input.world,input.uv.x,input.uv.y,options.w<2.5);
+        PavingField paving=pavingField(input.world,input.uv.x,input.uv.y,options.w<2.5,wetFootprint);
         uv=options.w<2.5?float2(paving.u,paving.v)*options.x:input.uv;
         input.color.rgb*=paving.tone;
         retained=paving.retention;
@@ -236,7 +237,6 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     WaterFilm film={0.0,wet*.20,max(optics.x,wet*.68),optics.y};
     bool pavedFilm=weather.x>.5 && finish.z>.001;
     bool detailedFilm=pavedFilm && weather.x>1.5;
-    float wetFootprint=max(length(ddx(input.world)),length(ddy(input.world)))*viewport.w;
     [branch] if (detailedFilm)
         film=detailedPavement(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y,wetFootprint,sun.y,depression);
     else if (pavedFilm) film=layeredWater(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y,depression);

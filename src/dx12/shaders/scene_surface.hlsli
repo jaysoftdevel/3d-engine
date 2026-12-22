@@ -256,9 +256,18 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     }
     float3 geometricNormal = normalizeOr(input.normal, float3(0, 1, 0));
     if (!frontFace && (d.modes.w & 1) != 0) geometricNormal = -geometricNormal;
+    float3 surfaceX = ddx(input.world), surfaceY = ddy(input.world);
+    float wetFootprint = max(length(surfaceX), length(surfaceY)) * upVector.w;
+    // SV_Position.w is reciprocal clip W. Keep alpha-tested silhouettes
+    // identical to the prepass and sign text in the driving corridor sharp.
+    float2 lens = input.position.xy * sourceSize.zw * 2.0 - 1.0;
+    float travelFootprint = 1.0 + ((!Cutout && d.modes.x == 0u) ? postMotion.w : 0.0) *
+        smoothstep(82.0, 265.0, rcp(max(0.00001, input.position.w))) *
+        smoothstep(0.0324, 0.70, dot(lens, lens));
     float retained = 0.0, depression = -1.0;
     [branch] if (d.modes.y >= 2u) {
-        PavingField paving = pavingField(input.world, input.uv.x, input.uv.y, d.modes.y == 2u);
+        PavingField paving = pavingField(input.world, input.uv.x, input.uv.y, d.modes.y == 2u,
+            wetFootprint * travelFootprint);
         input.uv = float2(paving.u, paving.v);
         input.color.rgb *= paving.tone;
         retained = paving.retention;
@@ -269,12 +278,6 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float roomGlow;
     sampledRoom(input, d, uv, roomGlow);
     float roadRelief = sampleRelief(input, geometricNormal, d.optics.x, d.mapping.x, uv);
-    // SV_Position.w is reciprocal clip W. Keep alpha-tested silhouettes
-    // identical to the prepass and sign text in the driving corridor sharp.
-    float2 lens = input.position.xy * sourceSize.zw * 2.0 - 1.0;
-    float travelFootprint = 1.0 + ((!Cutout && d.modes.x == 0u) ? postMotion.w : 0.0) *
-        smoothstep(82.0, 265.0, rcp(max(0.00001, input.position.w))) *
-        smoothstep(0.0324, 0.70, dot(lens, lens));
     float4 base = input.color;
     if (d.images.x != noImage) {
         Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(d.images.x)];
@@ -309,8 +312,6 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     bool pavedFilm = (d.modes.w & 2048) != 0 && d.coating.z > 0.001;
     WaterFilm film = {0.0, wet * 0.19, max(d.coating.x, wet * 0.68), d.coating.y};
     bool detailedFilm = pavedFilm && (d.modes.w & 4096u) != 0u;
-    float3 surfaceX = ddx(input.world), surfaceY = ddy(input.world);
-    float wetFootprint = max(length(surfaceX), length(surfaceY)) * upVector.w;
     [branch] if (detailedFilm)
         film = detailedPavement(input.world, d.coating.z, orm.a, geometricNormal.y, horizonLight.w,
             d.coating.x, d.coating.y, wetFootprint, sunDirection.y, depression);
@@ -327,7 +328,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float detailScale = max(0.01, d.detail.x);
     float3 dx = ddx(surfacePosition);
     float3 dy = ddy(surfacePosition);
-    float footprint = max(length(dx), length(dy)) * upVector.w;
+    float footprint = max(length(dx), length(dy)) * upVector.w * travelFootprint;
     float coverage = 1.0 - smoothstep(0.30, 0.92, detailScale * footprint);
     if (d.modes.z != 0 || d.mapping.y > 0 || d.detail.x > 0) {
         float macroStrength = d.mapping.y * 0.57 + (d.modes.z == 0 ? 0.0 : 0.14);
@@ -336,9 +337,11 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
             // Road and ground chunks share one continuous variation field.
             float seed = worldSurface ? 0.0 : 0.01 * d.damage.w;
             float3 offset = float3(seed, 0.31, 0.71);
-            float broad = (valueNoise(surfacePosition * 0.046 + offset) - 0.5) *
+            float broad = 0.0;
+            [branch] if (footprint * 0.046 < 0.92) broad = (valueNoise(surfacePosition * 0.046 + offset) - 0.5) *
                 (1.0 - smoothstep(0.30, 0.92, footprint * 0.046));
-            float patch = (valueNoise(surfacePosition * 0.18 + offset.zxy) - 0.5) *
+            float patch = 0.0;
+            [branch] if (footprint * 0.18 < 0.92) patch = (valueNoise(surfacePosition * 0.18 + offset.zxy) - 0.5) *
                 (1.0 - smoothstep(0.30, 0.92, footprint * 0.18));
             variation = 0.68 * broad + 0.52 * patch;
         }

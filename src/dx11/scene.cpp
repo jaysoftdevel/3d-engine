@@ -189,7 +189,7 @@ void Scene::lights(Frame& constants,std::span<const Light> sources,const Mat4& v
             detail::spotlightBounds(p,transformVector(view,direction),source.radius,source.outerCone):
             VisibilityBounds{p,{source.radius,source.radius,source.radius}};
         const auto screen=detail::projectLightVolume(unsigned(lamps.size()),box,projection,constants.depthRange[0],
-            constants.depthRange[1]);
+            constants.depthRange[1],p,source.radius);
         if (!screen) continue;
         const unsigned shape=source.type!=LightType::Spot?0u:1u | (unsigned(source.spotPattern)<<2u);
         lamps.push_back({vector(source.position,source.radius),rgba(source.color,source.intensity),

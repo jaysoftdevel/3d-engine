@@ -95,6 +95,12 @@ void Renderer::captureBuffers(const std::filesystem::path &directory) {
 
 void Renderer::validateFrame() {
     auto &i = *impl;
+    // A standalone map or menu targets the output directly. Its scene
+    // attachments are either unallocated or belong to an earlier drive.
+    if (i.uiBackground) {
+        check();
+        return;
+    }
     i.gl.Finish();
     std::vector<float> pixels(size_t(i.width) * i.height * 4);
     for (int pass = 0; pass < 5; pass++) {

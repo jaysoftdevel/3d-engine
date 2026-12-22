@@ -103,7 +103,11 @@ void Renderer::Impl::pipeline() {
     stats.sceneColorAttachments=unsigned(colorCount);
     const auto mirror=planarView(farDistance);
     prepareCommands(mirror);
+    const auto instanceStart=std::chrono::steady_clock::now();
     uploadPreparedInstances();
+    stats.instanceStreamCpuMilliseconds=
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-instanceStart).count();
+    stats.lightGridCpuMilliseconds=0.;
     if (!surfaceDamageTexels.empty()) {
         gl.BindBuffer(0x8C2A,surfaceDamageBuffer);
         gl.BufferData(0x8C2A,surfaceDamageTexels.size()*sizeof(surfaceDamageTexels.front()),
@@ -144,7 +148,14 @@ void Renderer::Impl::pipeline() {
             finishProfile(ProfilePass::Probe,timed);
             break;
         }
-        case I::Opaque: uploadLights(); drawOpaqueScene(farDistance); break;
+        case I::Opaque: {
+            const auto start=std::chrono::steady_clock::now();
+            uploadLights();
+            stats.lightGridCpuMilliseconds=
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            drawOpaqueScene(farDistance);
+            break;
+        }
         case I::Lit: color=lightOpaqueScene(); break;
         case I::Atmosphere: {
             const bool timed=beginProfile(ProfilePass::Fog);
@@ -168,6 +179,8 @@ void Renderer::Impl::pipeline() {
         default: throw std::logic_error("Invalid OpenGL scene pass");
         }
     });
+    auto& lightsUsed=lightStreams[frameIndex%3u];
+    if (lightsUsed.busy && !lightsUsed.fence) lightsUsed.fence=gl.FenceSync(0x9117,0);
     stats.graphPasses+=plan.size();
     // The synthesised frame must exclude UI, which is drawn after the scene and warped by nothing.
     captureFrame();

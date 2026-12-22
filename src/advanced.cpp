@@ -37,13 +37,11 @@ void Renderer::Impl::initializeAdvanced() {
     schedule(reactiveProgram,false,shader::meshVertex, shader::reactiveFragment);
     gl.GenQueries(3, gpuQueries.data());
     gl.GenFramebuffers(1, &iblFbo);
-    gl.GenBuffers(1, &lightDataBuffer);
-    gl.GenBuffers(1, &lightGridBuffer);
+    for (auto& slot:lightStreams) {
+        gl.GenBuffers(3,slot.buffers.data());
+        gl.GenTextures(3,slot.textures.data());
+    }
     gl.GetIntegerv(0x8C2B,&maxLightListTexels); // GL_MAX_TEXTURE_BUFFER_SIZE, in texels.
-    gl.GenBuffers(1, &lightIndexBuffer);
-    gl.GenTextures(1, &lightDataTexture);
-    gl.GenTextures(1, &lightGridTexture);
-    gl.GenTextures(1, &lightIndexTexture);
     gl.GenBuffers(1,&surfaceDamageBuffer);
     gl.GenTextures(1,&surfaceDamageTexture);
     const std::array<float,4> empty{};
@@ -55,10 +53,14 @@ void Renderer::Impl::initializeAdvanced() {
 void Renderer::Impl::releaseAdvanced() {
     gl.DeleteQueries(3, gpuQueries.data());
     gl.DeleteFramebuffers(1, &iblFbo);
-    for (unsigned b : {lightDataBuffer, lightGridBuffer, lightIndexBuffer, surfaceDamageBuffer})
-        gl.DeleteBuffers(1, &b);
-    for (unsigned t : {lightDataTexture, lightGridTexture, lightIndexTexture, surfaceDamageTexture})
-        gl.DeleteTextures(1, &t);
+    for (auto& slot:lightStreams) {
+        if (slot.fence) gl.DeleteSync(slot.fence);
+        gl.DeleteBuffers(3,slot.buffers.data());
+        gl.DeleteTextures(3,slot.textures.data());
+        slot={};
+    }
+    gl.DeleteBuffers(1,&surfaceDamageBuffer);
+    gl.DeleteTextures(1,&surfaceDamageTexture);
     for (auto &[id, e] : environments) {
         (void)id;
         for (auto t : {e.specular, e.irradiance, e.brdf, e.source})

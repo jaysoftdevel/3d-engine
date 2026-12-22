@@ -24,7 +24,7 @@ void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights
             detail::spotlightBounds(position,transformVector(view,direction),light.radius,light.outerCone):
             VisibilityBounds{position,{light.radius,light.radius,light.radius}};
         const auto index=static_cast<unsigned>(queue.lights.size());
-        const auto projected=detail::projectLightVolume(index,volume,projection,nearPlane,farPlane);
+        const auto projected=detail::projectLightVolume(index,volume,projection,nearPlane,farPlane,position,light.radius);
         if (!projected) continue;
         bounds.push_back(*projected);
         queue.contactLight|=light.contactShadowReach>=.08f;
