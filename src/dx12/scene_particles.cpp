@@ -1,4 +1,5 @@
 #include "scene_state.hpp"
+#include "vapour_budget.hpp"
 #include "../particle_sample.hpp"
 
 #include <algorithm>
@@ -56,9 +57,15 @@ void addSprites(FrameScratch& scratch,std::span<const ParticleSprite> sprites,co
     auto& additive=scratch.additiveSprites;
     transparent.clear();
     additive.clear();
+    const float focal=1.f/std::tan(camera.fovDegrees*pi/360.f);
+    VapourBudget budget;
     for (const auto& source:sprites) {
         if (!(source.size>0.f && source.color.a>0.f)) continue;
         auto event=sampleSprite(source);
+        if (!filterVapour(event,camera,focal)) {
+            ++stats.culledSprites;
+            continue;
+        }
         if (event.style==ParticleStyle::Spark) projectSpark(event,camera,inverseProjectionHeight);
         if (event.ballistic && event.color.a<.001f) continue;
         const auto position=event.position;
@@ -79,11 +86,22 @@ void addSprites(FrameScratch& scratch,std::span<const ParticleSprite> sprites,co
                 ++stats.lightSprites;
                 stats.farthestLightSpriteMetres=std::max(stats.farthestLightSpriteMetres,distance(position,camera.position));
             }
-        } else transparent.emplace_back(dot(position-camera.position,camera.direction),sprite);
+        } else {
+            const float depth=dot(position-camera.position,camera.direction);
+            budget.include(event.style,event.size,extent,depth,focal);
+            transparent.emplace_back(depth,sprite);
+        }
     }
     std::ranges::sort(transparent,std::greater{},[](const auto& pair) { return pair.first; });
     queue.sprites.reserve(transparent.size()+additive.size());
-    for (const auto& [distance,sprite]:transparent) queue.sprites.push_back(sprite);
+    const float scale=budget.radiusScale();
+    for (const auto& item:transparent) {
+        auto sprite=item.second;
+        if (scale<1.f)
+            VapourBudget::apply(static_cast<ParticleStyle>(static_cast<unsigned>(sprite.shape[2])),
+                                scale,sprite.positionSize[3],sprite.color[3]);
+        queue.sprites.push_back(sprite);
+    }
     queue.lightSpriteStart=static_cast<unsigned>(queue.sprites.size());
     queue.sprites.insert(queue.sprites.end(),additive.begin(),additive.end());
     stats.particleSprites=static_cast<unsigned>(queue.sprites.size());

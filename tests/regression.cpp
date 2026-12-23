@@ -278,6 +278,21 @@ int main(int argc, char **argv) {
                  pose.velocity.y==0.f && std::abs(pose.size-4.475f)<.0001f &&
                  std::abs(pose.color.a-.0625f)<.0001f && drop.color.a==1.f && drop.position.x==0.f,
                  "mist expands and fades at the road without advancing the source twice");
+            Camera camera;
+            camera.position={};
+            camera.direction={0,0,1};
+            auto cloud=pose;
+            cloud.position={0,0,10};
+            cloud.size=1.f;
+            test(filterVapour(cloud,camera,1.f) && cloud.size==1.f && cloud.color.a==pose.color.a,
+                 "distant wheel spray retains simulation size and opacity");
+            cloud.position.z=2.f;
+            test(filterVapour(cloud,camera,1.f) && cloud.size/2.f<.22f && cloud.color.a<pose.color.a,
+                 "large spray quad has bounded projected area and soft fade");
+            cloud.position.z=.1f;
+            test(!filterVapour(cloud,camera,1.f),"camera inside a plume skips the full-screen quad");
+            cloud.style=ParticleStyle::Light;
+            test(filterVapour(cloud,camera,1.f),"vapour filter must leave lights alone");
             drop.flight=ParticleFlight{{2,0,0},{},.5f,0.f,2.f,0.f};
             const auto drag=sampleSprite(drop);
             test(std::abs(drag.position.x-(2.f-std::exp(-1.f)))<.00001f &&

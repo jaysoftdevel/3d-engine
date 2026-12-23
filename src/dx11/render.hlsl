@@ -460,16 +460,28 @@ float3 resolveFocus(float2 uv,float3 center) {
 float4 resolvePs(Screen input) : SV_Target {
     float2 uv=input.uv;
     float3 center=resolveFocus(uv,radiance(uv));
-    float2 radial=uv-float2(.5,.53);
-    float amount=speedOptions.x*smoothstep(.20,.64,length(radial));
-    if (protectedSubject.z>0 && protectedSubject.w>0) {
-        float ellipse=length((uv-protectedSubject.xy)/protectedSubject.zw);
-        amount*=smoothstep(.85,1.34,ellipse);
-    }
-    if (amount>.001) {
-        float shift=.054*amount;
-        center=(center*2.0+radiance(uv-radial*shift)+radiance(uv-radial*shift*2.0)+
-            radiance(uv-radial*shift*3.0))*.2;
+    float2 radial=uv-.5;
+    float2 p=radial*float2(2.0,1.72);
+    float edge=smoothstep(.06,1.06,dot(p,p));
+    bool protect=protectedSubject.z>0 && protectedSubject.w>0;
+    float2 invRadius=rcp(max(protectedSubject.zw,.01));
+    float amount=speedOptions.x*edge;
+    if (protect) amount*=smoothstep(1.0,1.24,length((uv-protectedSubject.xy)*invRadius));
+    [branch] if (amount>.001) {
+        // This backend has no motion vectors. Trace towards the focus
+        // inside the display resolve and reject taps on the bodywork.
+        float2 span=radial*(.105*amount);
+        float3 sum=center;
+        float weight=1.0;
+        [unroll] for (int i=1;i<=8;++i) {
+            float t=(float(i)-.28)/8.0;
+            float2 tap=uv-span*t;
+            float2 q=(tap-protectedSubject.xy)*invRadius;
+            float w=(1.0-.65*t)*(protect?smoothstep(1.0,1.54,dot(q,q)):1.0);
+            sum+=radiance(tap)*w;
+            weight+=w;
+        }
+        center=lerp(center,sum/weight,smoothstep(.0,.28,amount));
     }
     if (tone.w>0.0) {
         float3 bloom=bloomHighlight(center,tone.x,tone.z)*.30;

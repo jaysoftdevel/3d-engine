@@ -84,7 +84,11 @@ ParticleVertex particleVs(uint vertex : SV_VertexID, uint instanceID : SV_Instan
         float3 reference = abs(dot(alongView, upVector.xyz)) > 0.99 ? rightVector.xyz : upVector.xyz;
         float3 along = normalizeOr(cross(alongView, reference),rightVector.xyz);
         float3 across = cross(along, alongView);
-        output.world = eyeTime.xyz + mid + (along * corners[vertex].x + across * corners[vertex].y - alongView) * bound;
+        // Tangent rays to the bounding sphere intersect its front plane
+        // at R*sqrt((d-R)/(d+R)). Keep full shaft coverage at grazing angles.
+        float extent = bound * sqrt(saturate((d - bound) / max(0.001, d + bound)));
+        output.world = eyeTime.xyz + mid - alongView * bound +
+                       (along * corners[vertex].x + across * corners[vertex].y) * extent;
         output.color.a *= smoothstep(bound+0.35, bound+2.0, d);
     }
     // Reject a shaft whose proxy has reached the camera before it can
@@ -199,6 +203,9 @@ float4 particlePs(ParticleVertex input) : SV_Target {
     bool vapour = smoke || input.style == 1 || input.style == 7;
     // Keep fine noise anchored to each sprite as it expands and advects.
     if (vapour) {
+        // Turbulence and depth can only reduce the alpha bound below.
+        // Smoke has an additional optical density gain of at most 1.52.
+        if (opacity * input.color.a * (smoke ? 1.52 : 1.0) < 0.001) discard;
         float3 noisePoint = float3(input.texturePosition * (smoke ? 2.2 : 1.5),
             input.phase + input.age * 0.25);
         float turbulence = 0.69 * valueNoise(noisePoint) + 0.31 * valueNoise(noisePoint * 2.3 + 0.4);
@@ -233,7 +240,8 @@ float4 particlePs(ParticleVertex input) : SV_Target {
                 nearby = min(3.0, fogLocalLights(lights, input.world, ray, 0.38) * 0.35) *
                     (1.0 - smoothstep(27.0, 42.0, distanceMetres));
             } else {
-                if (input.style == 6) lights.y = min(lights.y,8u);
+                // Bound light work in dense tiles even for overlapping spray.
+                lights.y = min(lights.y, input.style == 6 ? 8u : 12u);
                 float gain = input.style == 7 ? 0.29 : input.style == 6 ? 0.145 : 0.205;
                 nearby = min(2.35, fogLocalLights(lights, input.world, ray, input.style == 7 ? 0.33 : 0.23) * gain);
             }

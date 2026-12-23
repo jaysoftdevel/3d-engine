@@ -126,9 +126,15 @@ void Renderer::Impl::prepareParticles() {
     auto& gpu=particleInstances;
     gpu.clear();
     gpu.reserve(order.size());
-    for (const auto& item:order) {
-        const auto index=item.second;
+    for (std::size_t n=0;n<order.size();++n) {
+        const auto index=order[n].second;
         auto p = particleCommands[index];
+        if (!filterVapour(p,camera,projection.m[5])) {
+            ++stats.culledSprites;
+            continue;
+        }
+        // Transparent glass interleaves draws by this same depth order.
+        if (gpu.size()!=n) order[gpu.size()]=order[n];
         if (p.style==ParticleStyle::Spark) projectSpark(p,camera,inverseProjectionHeight);
         gpu.push_back({p.position.x, p.position.y, p.position.z, p.size, p.velocity.x, p.velocity.y,
                        p.velocity.z, p.stretch, p.color.r, p.color.g, p.color.b, p.color.a, p.rotation,
@@ -139,6 +145,8 @@ void Renderer::Impl::prepareParticles() {
             stats.farthestLightSpriteMetres=std::max(stats.farthestLightSpriteMetres,distance(camera.position,p.position));
         }
     }
+    order.resize(gpu.size());
+    if (order.empty()) return;
     gl.UseProgram(particleProgram);
     matrix(particleProgram, "vp", vp);
     matrix(particleProgram, "view", view);

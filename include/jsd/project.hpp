@@ -79,6 +79,7 @@ void atomicWrite(const std::filesystem::path &,std::string_view);
 struct ImportResult {std::vector<Id> ids;std::vector<std::string> warnings;};
 ImportResult importModel(Document &,const std::filesystem::path &,const std::filesystem::path &cache);
 void exportModel(const Document &,const std::filesystem::path &,std::span<const Id> selected={},bool modifiers=true);
+void writeJpeg(const Image &,const std::filesystem::path &,unsigned quality=94);
 void writePng(const Image &,const std::filesystem::path &);std::vector<unsigned char> png(const Image &);
 struct History {
  std::vector<std::string> undoStack,redoStack;std::string before,label;

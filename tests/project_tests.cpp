@@ -6,7 +6,30 @@ using namespace jsd;using namespace jsd::project;
 int main(){unsigned count=0;auto check=[&](bool ok,const char*name){if(!ok)throw std::runtime_error(name);++count;std::cout<<"PASS "<<name<<'\n';};auto temp=std::filesystem::temp_directory_path()/("jsd-project-tests-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));try{
  check(std::abs(scalarKeys(Json::array({{0,0,"smooth"},{1,1}}),.25f,-1)-.15625f)<1e-6f,"smooth environment property interpolation");
  check(scalarKeys(Json::array({{0,2,"step"},{1,7}}),.9f,-1)==2&&std::abs(scalarKeys(Json::array({{0,0},{1,1}}),.25f,-1)-.25f)<1e-6f,"step and linear environment property interpolation");
- std::filesystem::create_directories(temp);auto d=Document::example();auto box=d.objects.front().id;
+ std::filesystem::create_directories(temp);
+ {
+     Image source{19,13,4,{}};
+     for (int y=0;y<source.height;++y) for (int x=0;x<source.width;++x) {
+         source.rgba.push_back(static_cast<unsigned char>(x*14));
+         source.rgba.push_back(static_cast<unsigned char>(y*21));
+         source.rgba.push_back(static_cast<unsigned char>((18-x)*14));
+         source.rgba.push_back(0);
+     }
+     writeJpeg(source,temp/"capture.jpg");
+     auto jpg=jsd::loadImage(temp/"capture.jpg");
+     check(jpg.width==source.width && jpg.height==source.height,"JPEG odd-sized edge blocks");
+     int error=0;
+     for (std::size_t i=0;i<source.rgba.size();++i)
+         error+=i%4==3?255-jpg.rgba[i]:std::abs(int(jpg.rgba[i])-source.rgba[i]);
+     check(error<4*source.width*source.height*3,"JPEG channels, row order and opaque RGB");
+     bool invalid=false;
+     try { writeJpeg({2,1,4,{}},temp/"invalid.jpg"); }
+     catch (const std::invalid_argument&) { invalid=true; }
+     check(invalid && !std::filesystem::exists(temp/"invalid.jpg"),"Incomplete JPEG rejected before writing");
+     writeJpeg({1,1,4,{255,0,0,0}},temp/"single.jpg",100);
+     check(jsd::loadImage(temp/"single.jpg").rgba[0]>248,"Single pixel JPEG");
+ }
+ auto d=Document::example();auto box=d.objects.front().id;
  d.terrain.enabled=true;d.terrain.generator="waves";auto base=d.terrain.height(7,8);d.terrain.brush(7,8,12,4,0);check(d.terrain.height(7,8)>base+3,"sculpt raises procedural terrain");auto raised=d.terrain.height(7,8);d.terrain.brush(7,8,12,2,1);check(d.terrain.height(7,8)<raised,"lower brush lowers terrain");d.terrain.brush(7,8,12,1,3,12);check(std::abs(d.terrain.height(7,8)-12)<1,"flatten targets world height");d.terrain.brush(7,8,12,.7f,4,0,{.3,.4,.5,1});check(d.terrain.color(7,8).r<.6f,"paint stores terrain tint");auto t=d.terrain;auto rev=t.revision;t.resize(257);check(std::abs(t.height(7,8)-d.terrain.height(7,8))<.5f&&t.revision!=rev,"grid resize resamples sculpt and invalidates cache");auto loadedTerrain=TerrainData::fromJson(t.json());check(loadedTerrain.json()==t.json()&&loadedTerrain.revision!=t.revision,"lossless terrain data and fresh runtime revision");
  History history;history.begin(d,"Sculpt");auto original=d.terrain.json();d.terrain.brush(5,5,10,2,0);history.commit(d);check(history.undo(d)&&d.terrain.json()==original,"terrain stroke undo");check(history.redo(d)&&d.terrain.json()!=original,"terrain stroke redo");
  writeMesh(primitive(0),temp/"shared.jsdmesh");d.meshAssets["box"]=(temp/"shared.jsdmesh").string();auto id=d.add(Kind::Mesh,"Shared");auto*o=d.find(id);o->mesh={};o->meshRef="box";o->sharedMesh=readMesh(d.meshAssets.at("box"));o->materialOverride=0;check(o->sharedMesh==readMesh(d.meshAssets.at("box")),"immutable mesh resource cache");Object unique=*o;makeUnique(unique);unique.mesh.vertices[0].position.x+=2;check(!unique.sharedMesh&&geometry(unique).vertices[0].position.x!=geometry(*o).vertices[0].position.x,"instance geometry uses copy on edit");

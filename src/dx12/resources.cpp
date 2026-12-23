@@ -61,9 +61,13 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     bool immediate=false;
     for (const auto& draw:draws)
         if (const auto found=a.meshes.find(draw.mesh.value);found!=a.meshes.end()) {
-            found->second.drawFrame=a.frame;
-            if (meshes.contains(draw.mesh.value)) found->second.requestedFrame=a.frame;
-            else immediate=true;
+            auto& source=found->second;
+            source.drawFrame=a.frame;
+            if (!source.residency.id) immediate=true;
+            else if (source.requestedFrame!=a.frame) {
+                source.requestedFrame=a.frame;
+                a.residentMeshes.use(source.residency,draw.mesh.value,a.frame,source.bytes());
+            }
         }
     const float uploadInterval=copyPressure || policy.pressure?1.f/60.f:environment.deltaSeconds;
     const bool minimal=report.effective.textureQuality==TextureQuality::Lowest;
@@ -72,10 +76,6 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     const auto uploadBudget=preloadMeshes?meshLimit:preloadView?std::min(meshBudget*3u,24u*detail::streamMiB):
         detail::uploadBudgetForFrame(meshBudget,uploadInterval);
     auto& meshBytes=a.residentMeshBytes;
-    auto& disposableMeshes=a.disposableMeshes;
-    disposableMeshes.clear();
-    std::size_t disposableMeshBytes=0;
-    bool meshVictimsSorted=false;
     const auto releaseMesh=[&](unsigned id) {
         auto it=meshes.find(id);
         retireMesh(gpu,geometryPages,it->second);
@@ -84,33 +84,18 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     const auto evictions=evictionAllowance(driving,policy.pressure,immediate);
     unsigned meshEvictions=evictions.meshes;
     const auto makeMeshRoom=[&](std::size_t bytes) {
-        // A frame that fits the cache needs no scan of resident geometry.
-        // Once space runs out, collect only unrequested victims and retain
-        // all sources protected by the current draw and read-ahead lists.
-        if (meshBytes+bytes>meshLimit && !meshVictimsSorted) {
-            for (const auto candidate:a.residentMeshes) {
-                const auto& cached=a.meshes.at(candidate);
-                if (cached.requestedFrame==a.frame) continue;
-                disposableMeshes.push_back(candidate);
-                disposableMeshBytes+=cached.bytes();
-            }
-            orderForEviction(disposableMeshes,meshEvictions,[&](unsigned x,unsigned y) {
-                const auto& left=a.meshes.at(x);const auto& right=a.meshes.at(y);
-                if (left.requestedFrame!=right.requestedFrame) return left.requestedFrame>right.requestedFrame;
-                return left.distance!=right.distance?left.distance<right.distance:x<y;
-            });
-            meshVictimsSorted=true;
-        }
-        if (meshBytes+bytes>meshLimit+disposableMeshBytes && bytes) return false;
-        while (meshBytes+bytes>meshLimit && !disposableMeshes.empty() && meshEvictions) {
+        // No victim collection or comparison sort. The current frame's
+        // draw and read-ahead requests occupy the protected end of the list.
+        if (bytes && bytes>remainingBytes(meshLimit,a.residentMeshes.pinned(a.frame))) return false;
+        while (meshBytes+bytes>meshLimit && meshEvictions) {
+            const unsigned id=a.residentMeshes.victim(a.frame);
+            if (!id) break;
+            auto& victim=a.meshes.at(id);
+            const auto used=victim.bytes();
+            releaseMesh(id);
+            a.residentMeshes.remove(victim.residency,used);
+            meshBytes-=used;
             --meshEvictions;
-            const auto victim=disposableMeshes.back();
-            disposableMeshes.pop_back();
-            const auto victimBytes=a.meshes.at(victim).bytes();
-            meshBytes-=victimBytes;
-            disposableMeshBytes-=victimBytes;
-            releaseMesh(victim);
-            a.residentMeshes.erase(victim);
         }
         return meshBytes+bytes<=meshLimit;
     };
@@ -137,7 +122,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         if (driving && source.drawFrame!=a.frame && !a.meshArchive.ready(source.backing)) continue;
         if (!makeMeshRoom(bytes)) continue;
         meshes.emplace(id,uploadMesh(gpu,geometryPages,source,a.meshArchive));
-        a.residentMeshes.insert(id);
+        a.residentMeshes.use(source.residency,id,a.frame,bytes);
         meshBytes+=bytes;
         stats.meshUploadBytes+=bytes;
         ++uploadedMeshes;

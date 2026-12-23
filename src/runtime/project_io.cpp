@@ -1,6 +1,7 @@
 #include <array>
 #include <string>
 #include "jsd/project.hpp"
+#include "jpeg_encoder.hpp"
 #include <fstream>
 #include <cstring>
 #include <iomanip>
@@ -89,6 +90,9 @@ Bytes png(const Image& im) {
     be(out,crc(std::span(out).subspan(chunkBegin)));
     chunk(out,"IEND",{});
     return out;
+}
+void writeJpeg(const Image &im,const std::filesystem::path &path,unsigned quality) {
+    binaryWrite(path,jpeg_detail::Encoder{}.encode(im,quality));
 }
 void writePng(const Image &im,const std::filesystem::path &p){binaryWrite(p,png(im));}
 ImportResult importModel(Document &document,const std::filesystem::path &input,const std::filesystem::path &cache){

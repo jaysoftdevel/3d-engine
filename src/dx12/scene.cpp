@@ -392,7 +392,8 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
         frame.exposureResources[2]=(settings.autoExposure?1u:0u)|(settings.localExposure>0.f?2u:0u);
         frame.occlusionResources[0]=static_cast<unsigned>(settings.ambientOcclusion);
     }
-    if (!preview && !settings.wireframe && settings.depthOfField!=Quality::Off && settings.maximumBlur>.58f &&
+    const float defocus=camera.optics?camera.optics->defocusScale:1.f;
+    if (!preview && !settings.wireframe && settings.depthOfField!=Quality::Off && settings.maximumBlur*defocus>.58f &&
         (camera.optics || settings.aperture>0.f)) {
         const float farPlane=camera.farPlane>0.f?camera.farPlane:settings.viewDistance;
         const float nearPlane=camera.nearPlane;
@@ -404,9 +405,9 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
             circleScale=.5f*optics.focalLengthMetres*optics.focalLengthMetres /
                 (optics.fNumber*(focus-optics.focalLengthMetres)*optics.sensorHeightMetres);
         }
-        frame.postLens={focus,circleScale,settings.maximumBlur,nearPlane/farPlane};
+        frame.postLens={focus,circleScale*defocus,settings.maximumBlur*defocus,nearPlane/farPlane};
         frame.postLensRange={nearPlane,std::array{0.f,8.f,12.f,16.f,24.f}[int(settings.depthOfField)],
-            camera.optics?1.f:0.f,camera.optics?camera.optics->distanceBlurPixels:0.f};
+            camera.optics?1.f:0.f,camera.optics?camera.optics->distanceBlurPixels*defocus:0.f};
     }
     frame.bloomOptions={settings.bloomThreshold,settings.bloom==Quality::Off?0.f:settings.bloomStrength*env.bloomScale,
         settings.vignette,settings.sharpening};

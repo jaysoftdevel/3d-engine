@@ -81,7 +81,9 @@ void main(){
   vec3 alongView=mid/max(.001,d);
   along=normalize(cross(alongView,abs(dot(up,alongView))>.99?right:up));
   across=cross(along,alongView);
-  center=eye+mid-alongView*bound;size=bound;
+  // Project tangent rays onto the near face of the enclosing sphere.
+  center=eye+mid-alongView*bound;
+  size=bound*sqrt(max(0.,(d-bound)/max(.001,d+bound)));
   tint.a*=smoothstep(bound+.35,bound+2.,d);
  }else if(properties.w>3.5 && properties.w<4.5){
   // Resolve a lamp core and soft edge even when the fixture is smaller than one pixel.

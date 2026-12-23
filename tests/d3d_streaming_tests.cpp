@@ -2,6 +2,7 @@
 #include "../src/dx12/geometry_pages.hpp"
 #include "../src/dx12/geometry_writes.hpp"
 #include "../src/dx12/residency_budget.hpp"
+#include "../src/dx12/vapour_budget.hpp"
 #include "../src/dx12/upload_page_cache.hpp"
 
 #include <algorithm>
@@ -31,6 +32,53 @@ void firstRequest() {
         queue.clear();
         demand={};
     }
+}
+
+void plumeCoverage() {
+    dx12::VapourBudget plume;
+    plume.include(ParticleStyle::LightCone,4.f,20.f,1.f,1.f);
+    plume.include(ParticleStyle::Rain,1.f,30.f,1.f,1.f);
+    plume.include(ParticleStyle::Steam,1.f,1.f,-1.f,1.f);
+    plume.include(ParticleStyle::WaterMist,.2f,.25f,2.f,1.5f);
+    require(plume.radiusScale()==1.f && plume.area<.03f,"ordinary spray and other effects kept");
+    for (unsigned i=0;i<512;++i) {
+        plume.include(ParticleStyle::Smoke,.18f,.22f,2.f,1.5f);
+        const float gain=plume.radiusScale();
+        require(gain>0.f && gain<=1.f && gain*gain*plume.area<=1.40001f,"dense plume exceeds budget");
+    }
+    float size=.2f,alpha=.16f;
+    dx12::VapourBudget::apply(ParticleStyle::Light,plume.radiusScale(),size,alpha);
+    require(size==.2f && alpha==.16f,"light intensity or size changed");
+    dx12::VapourBudget::apply(ParticleStyle::WaterMist,plume.radiusScale(),size,alpha);
+    require(size<.2f && alpha>.16f && alpha<=.32f,"mist radius or depth compensation");
+}
+
+void meshRecency() {
+    using namespace dx12;
+    MeshRecency queue;
+    std::vector<MeshRecency::Link> links(65537);
+    for (unsigned i=1;i<links.size();++i) queue.use(links[i],i,1,128);
+    require(!queue.victim(1) && queue.size()==65536,"loaded meshes must be pinned");
+    for (unsigned i=1;i<=64000;++i) {
+        queue.use(links[i],i,2,128);
+        queue.use(links[i],i,2,128);
+    }
+    require(queue.pinned(2)==64000u*128 && queue.pinned(3)==0,"duplicate or stale pins");
+    for (unsigned i=64001;i<=65536;++i) {
+        require(queue.victim(2)==i,"evicted requested or out-of-order mesh");
+        queue.remove(links[i],128);
+    }
+    require(!queue.victim(2) && queue.victim(3)==1u,"read-ahead protection lost");
+    queue.remove(links[1],128);
+    queue.remove(links[57],128);
+    queue.remove(links[64000],128);
+    queue.use(links[1],1,3,1024);
+    require(queue.victim(3)==2 && queue.pinned(3)==1024 && queue.size()==63998,"recycle or unlink failed");
+    MeshRecency single;
+    MeshRecency::Link link;
+    single.use(link,3,1,16);
+    single.remove(link,16);
+    require(!single.size() && !single.pinned(1) && !single.victim(2),"last link not retired");
 }
 
 void localResidency() {
@@ -162,6 +210,8 @@ void pageCopies() {
 }
 int main() {
     firstRequest();
+    meshRecency();
+    plumeCoverage();
     localResidency();
     pageCopies();
     uploadLifetime();

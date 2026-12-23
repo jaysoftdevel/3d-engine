@@ -27,9 +27,10 @@ void main(){
  float middle=smoothstep(.14,.55,radius),outer=smoothstep(.45,1.10,radius);
  float blur=radialBlur*(.49*middle+.51*outer)*clear;
  if(blur>.002){
-  // Use a short zoom in the middle and a much longer shutter toward the corners.
-  vec2 offset=p*(radialBlur*(.145*middle+.52*outer));
-  int samples=outer>.32?18:9;
+  // A short optical pull on injection. The long exposure is already
+  // integrated along geometry motion, including when the camera turns.
+  vec2 offset=p*(radialBlur*(.035*middle+.096*outer));
+  int samples=outer>.32?12:6;
   vec3 filtered=scene*.46;
   float weights=.46;
   for(int i=1;i<=samples;++i){
@@ -85,17 +86,25 @@ void main() {
     vec4 surface=texelFetch(motionMap,pixel,0);
     float reactive=step(.5,texelFetch(surfaceMap,pixel,0).a);
     vec2 motion=shutterMotion(surface);
-    // Favour velocity at the periphery, with a shorter exposure near the
-    // vanishing point. Cover the car only while close to the camera.
-    float roadExposure=1.;
+    float roadExposure=1.,slope=0.,tail=0.;
     if (travel>0.) {
         vec2 delta=(texcoord-.5)*vec2(2.,1.72);
         vec2 offset=(texcoord-subject.xy)/max(vec2(.05),subject.zw);
-        float mask=subject.z>0.?(1.-smoothstep(.72,1.34,dot(offset,offset)))*
+        float mask=subject.z>0.?(1.-smoothstep(.82,1.36,dot(offset,offset)))*
             (1.-smoothstep(10.,17.,surface.w)):0.;
-        roadExposure=mix(1.,(.58+.94*smoothstep(.04,1.13,dot(delta,delta)))*(1.-mask),travel);
+        float flow=travel*(2.-travel);
+        float edge=smoothstep(.06,1.06,dot(delta,delta));
+        float nearField=1.-smoothstep(15.,85.,surface.w);
+        float sweep=.34+edge*(.68+nearField*.90);
+        roadExposure=mix(1.,sweep,flow)*(1.-mask);
         roadExposure=min(roadExposure,maxPixels/max(.001,length(motion)));
         motion*=roadExposure;
+        // Project each tap onto the local depth plane. A flat depth test
+        // truncates the streak on the road directly beside the camera.
+        vec2 grad=vec2(dFdx(surface.w),dFdy(surface.w));
+        float dz=dot(grad,motion)/max(.01,surface.w);
+        slope=abs(dz)<.46?dz*flow:0.;
+        tail=.36*flow*edge;
     }
     float span=length(motion);
     if (span<.75 || reactive>.5) return;
@@ -108,17 +117,20 @@ void main() {
     float revealedWeight=0.,shutterWeight=1.;
     for (int i=-radius;i<=radius;++i) {
         if(i==0) continue;
-        float offset=float(i)/float(2*radius);
+        float phase=float(i)/float(2*radius);
+        // Current minus previous in GL. Bias toward the previous sample.
+        float offset=phase-abs(phase)*tail;
         vec2 uv=texcoord+motion*offset/size;
         if(any(lessThan(uv,vec2(0))) || any(greaterThan(uv,vec2(1)))) continue;
         ivec2 samplePixel=pixelAt(uv);
         vec4 tap=texelFetch(motionMap,samplePixel,0);
-        float kernel=1.-2.4*offset*offset;
+        float kernel=(1.-2.4*phase*phase)*(1.-sign(phase)*tail);
         shutterWeight+=kernel;
         if (texelFetch(surfaceMap,samplePixel,0).a>=.5) continue;
-        float tolerance=max(.06,surface.w*(.011+.30*abs(offset)*span/size.y));
+        float expected=surface.w/(1.-slope*offset);
+        float tolerance=max(.06,expected*(.011+.30*abs(offset)*span/size.y));
         ivec2 sourcePixel=clamp(ivec2(floor(uv*size)),ivec2(0),ivec2(size)-1);
-        if (tap.w<=0. || tap.w>surface.w+tolerance*2.7) {
+        if (tap.w<=0. || tap.w>expected+tolerance*2.7) {
             // A moving foreground uncovers the scenery behind it during the shutter interval.
             // Bound this coverage separately, so a nearby foreground cannot bleed into a far surface.
             revealed+=texelFetch(source,sourcePixel,0).rgb*kernel;
@@ -129,7 +141,7 @@ void main() {
         vec2 tapMotion=shutterMotion(tap)*roadExposure;
         float difference=length(tapMotion-motion);
         float agreement=1.-smoothstep(max(1.25,span*.16),max(3.,span*.48),difference);
-        float depth=1.-smoothstep(tolerance,tolerance*2.7,abs(tap.w-surface.w));
+        float depth=1.-smoothstep(tolerance,tolerance*2.7,abs(tap.w-expected));
         float weight=depth*agreement*kernel;
         if(weight<.003) continue;
         // A small reconstruction footprint smooths the shutter without giving an adjacent surface the whole tap.

@@ -338,9 +338,15 @@ void Renderer::render() {
                     mistLights[slot]=&light;
                 }
             };
-            const float pixelAngle=2.f*std::tan(i.camera.fovDegrees*pi/360.f)/float(height);
+            const float halfView=std::tan(i.camera.fovDegrees*pi/360.f);
+            const float pixelAngle=2.f*halfView/float(height);
+            const float focal=1.f/halfView;
             for (const auto& source:i.sprites) {
                 auto sprite=sampleSprite(source);
+                if (!filterVapour(sprite,i.camera,focal)) {
+                    ++i.stats.culledSprites;
+                    continue;
+                }
                 const bool spark=sprite.style==ParticleStyle::Spark;
                 if (spark) projectSpark(sprite,i.camera,pixelAngle);
                 if (sprite.color.a<.001f) continue;

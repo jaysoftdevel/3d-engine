@@ -10,6 +10,9 @@ struct CameraOptics {
     std::optional<float> focusDistanceMetres{};
     // Optional atmospheric defocus, in output pixels at 1080p. Zero keeps a physical lens.
     float distanceBlurPixels{};
+    // Artistic radius multiplier. Applies to the circle, distance floor and cap
+    // together, without changing focus, shutter timing or physical exposure.
+    float defocusScale=1.f;
     void validate() const;
     float verticalFovDegrees() const;
     double ev100() const;

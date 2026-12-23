@@ -212,8 +212,10 @@ bool Renderer::requestMesh(MeshId id,float distanceMetres) {
         if (source.requestedFrame!=a.frame) {
             source.requestedFrame=a.frame;
             source.distance=distanceMetres;
-            if (!impl->meshes.contains(id.value)) a.meshRequests.push_back(id.value);
+            if (source.residency.id) a.residentMeshes.use(source.residency,id.value,a.frame,source.bytes());
+            else a.meshRequests.push_back(id.value);
         } else source.distance=std::min(source.distance,distanceMetres);
+        return source.residency.id!=0;
     }
     return impl->meshes.contains(id.value);
 }

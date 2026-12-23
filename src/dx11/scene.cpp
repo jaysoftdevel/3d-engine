@@ -624,8 +624,9 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             ctx.OMSetDepthStencilState(pass.off.Get(),0);
             place(float(x),float(y),unsigned(outputWidth),unsigned(outputHeight));
             const auto& subject=env.speedEffects.subject;
+            const float defocus=cam.optics?cam.optics->defocusScale:1.f;
             const bool lens=!preview && !settings.wireframe && settings.depthOfField!=Quality::Off &&
-                settings.maximumBlur>.58f && (cam.optics || settings.aperture>0.f);
+                settings.maximumBlur*defocus>.58f && (cam.optics || settings.aperture>0.f);
             float focus=settings.focusDistance,scalePixels=settings.maximumBlur*settings.aperture;
             if (lens && cam.optics) {
                 const auto& optics=*cam.optics;
@@ -640,8 +641,8 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
                 {settings.saturation,settings.contrast,settings.antiAliasing==AntiAliasing::FXAA?1.f:0.f,settings.vignette},
                 {env.speedEffects.radialBlur,env.speedEffects.vignette,settings.temperature,float(settings.bloom)},
                 {subject[0],1.f-subject[1],subject[2],subject[3]},
-                {focus,scalePixels,lens?settings.maximumBlur*scale:0.f,
-                    cam.optics?cam.optics->distanceBlurPixels*float(height)/1080.f:0.f},
+                {focus,scalePixels*defocus,lens?settings.maximumBlur*scale*defocus:0.f,
+                    cam.optics?cam.optics->distanceBlurPixels*defocus*float(height)/1080.f:0.f},
                 {reverse.m[10],reverse.m[14],0.f,0.f}
             }};
             ctx.UpdateSubresource(pass.presentation.Get(),0,nullptr,resolveOptions.data(),0,0);

@@ -170,7 +170,8 @@ void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
                 instance.model.m!=instance.previous.m;
         });
     }
-    const float limit=settings().maximumBlur*float(postHeight)/float(outputHeight);
+    const float limit=settings().maximumBlur*float(postHeight)/float(outputHeight)*
+        (camera.optics?camera.optics->defocusScale:1.f);
     const bool lens=settings().depthOfField!=Quality::Off && limit>.52f &&
         (camera.optics || settings().aperture>0.f);
     // With a known focus and no intervening filter we can gather just
@@ -257,11 +258,12 @@ unsigned Renderer::Impl::lensBlur(unsigned current,float farDistance,const Targe
         scalar(dofProgram, "lensFocalLength", camera.optics->focalLengthMetres);
         scalar(dofProgram, "lensFNumber", camera.optics->fNumber);
         scalar(dofProgram, "lensSensorHeight", camera.optics->sensorHeightMetres);
-        scalar(dofProgram, "imageHeight",float(postHeight));
+        scalar(dofProgram, "imageHeight",float(postHeight)*camera.optics->defocusScale);
     }
     scalar(dofProgram, "aperture", settings().aperture);
-    scalar(dofProgram,"distantBlur",camera.optics?camera.optics->distanceBlurPixels*float(postHeight)/1080.f:0.f);
-    scalar(dofProgram,"maxBlur",settings().maximumBlur*float(postHeight)/float(outputHeight));
+    const float radiusScale=camera.optics?camera.optics->defocusScale:1.f;
+    scalar(dofProgram,"distantBlur",camera.optics?camera.optics->distanceBlurPixels*radiusScale*float(postHeight)/1080.f:0.f);
+    scalar(dofProgram,"maxBlur",settings().maximumBlur*radiusScale*float(postHeight)/float(outputHeight));
     integer(dofProgram,"samples",effectSamples(std::array{0,8,16,24,32}[int(settings().depthOfField)],8));
     gl.Uniform2f(uniform(dofProgram,"pixel"),1.f/postWidth,1.f/postHeight);
     gl.Uniform2f(uniform(dofProgram,"sceneJitter"),jitter[0],jitter[1]);
@@ -277,10 +279,10 @@ void Renderer::Impl::mapDisplay(unsigned current,unsigned bloom,bool direct,bool
         const float f=optics.focalLengthMetres;
         const float scale=.5f*f*f*float(postHeight)/std::max(1.e-7f,
             optics.fNumber*(subject-f)*optics.sensorHeightMetres);
-        gl.Uniform2f(uniform(tonemapProgram,"fixedLens"),subject,scale);
+        gl.Uniform2f(uniform(tonemapProgram,"fixedLens"),subject,scale*optics.defocusScale);
         projectionTerms(tonemapProgram,false);
-        scalar(tonemapProgram,"distantBlur",optics.distanceBlurPixels*float(postHeight)/1080.f);
-        scalar(tonemapProgram,"maxBlur",settings().maximumBlur*float(postHeight)/float(outputHeight));
+        scalar(tonemapProgram,"distantBlur",optics.distanceBlurPixels*optics.defocusScale*float(postHeight)/1080.f);
+        scalar(tonemapProgram,"maxBlur",settings().maximumBlur*optics.defocusScale*float(postHeight)/float(outputHeight));
         integer(tonemapProgram,"samples",effectSamples(std::array{0,8,16,24,32}[int(settings().depthOfField)],8));
     } else gl.Uniform2f(uniform(tonemapProgram,"fixedLens"),0.f,0.f);
     const auto& rain=camera.windshield;

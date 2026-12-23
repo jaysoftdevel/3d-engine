@@ -9,6 +9,7 @@ constexpr double pi=std::numbers::pi;
 }
 void CameraOptics::validate()const{
     nonnegative(distanceBlurPixels);
+    nonnegative(defocusScale);
     positive(focalLengthMetres);positive(sensorHeightMetres);positive(fNumber);positive(shutterSeconds);positive(iso);
     if (focusDistanceMetres && (!std::isfinite(*focusDistanceMetres) || *focusDistanceMetres<=focalLengthMetres))
         throw std::invalid_argument("Focus must be beyond the focal length");
@@ -23,7 +24,7 @@ double CameraOptics::circleOfConfusionMetres(double distance,double focus)const{
     validate();positive(distance);positive(focus);if(focus<=focalLengthMetres)throw std::invalid_argument("Focus must be beyond focal length");
     return double(focalLengthMetres)*focalLengthMetres*std::abs(distance-focus)/(fNumber*distance*(focus-focalLengthMetres));
 }
-double CameraOptics::blurRadiusPixels(double distance,double focus,unsigned height)const{return .5*circleOfConfusionMetres(distance,focus)*height/sensorHeightMetres;}
+double CameraOptics::blurRadiusPixels(double distance,double focus,unsigned height)const{return .5*defocusScale*circleOfConfusionMetres(distance,focus)*height/sensorHeightMetres;}
 double pointCandela(double lumens){nonnegative(lumens);return lumens/(4*pi);}
 double spotCandela(double lumens,double inner,double outer){
     nonnegative(lumens);nonnegative(inner);positive(outer);if(inner>=outer||outer>=pi/2)throw std::invalid_argument("Spot angles require 0 <= inner < outer < pi/2");

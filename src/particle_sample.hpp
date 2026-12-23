@@ -51,6 +51,30 @@ inline SampledSprite sampleSprite(const ParticleSprite& source) {
     return out;
 }
 
+// Limit shaded area as the chase camera enters a plume. Apply this to
+// a sampled copy only. The physics and the next camera keep the full plume.
+// Projected area is expressed in squared viewport heights, so changing
+// render scale cannot switch a cloud on or off.
+inline bool filterVapour(SampledSprite& p,const Camera& camera,float focal) {
+    if (p.style!=ParticleStyle::WaterMist && p.style!=ParticleStyle::Smoke && p.style!=ParticleStyle::Steam)
+        return true;
+    const float depth=dot(p.position-camera.position,camera.direction);
+    if (depth<=camera.nearPlane || p.size<=0.f || p.color.a<.001f) return false;
+    const float diameter=p.size*focal/depth;
+    const float along=dot(p.velocity,camera.direction);
+    const float planar=std::sqrt(std::max(0.f,dot(p.velocity,p.velocity)-along*along));
+    const float area=diameter*diameter*(1.f+std::clamp(planar*p.stretch,0.f,32.f));
+    if (area<=.12f*.12f) return true;
+    if (area>=.80f*.80f) return false;
+    // Unit slope at 12%. The equivalent diameter approaches 22% smoothly.
+    const float span=std::sqrt(area);
+    const float excess=span-.12f;
+    p.size*=(.12f+excess/(1.f+10.f*excess))/span;
+    const float t=std::clamp((span-.25f)/.55f,0.f,1.f);
+    p.color.a*=1.f-t*t*(3.f-2.f*t);
+    return p.color.a>=.001f;
+}
+
 // Draw a streak from the particle's past position to its incandescent tip.
 // The perspective derivative cancels motion directly along the eye ray,
 // including at the edges of a wide-angle lens. Keep the final motion in

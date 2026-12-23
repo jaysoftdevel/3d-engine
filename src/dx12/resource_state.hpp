@@ -3,6 +3,7 @@
 #include "../mip_backing.hpp"
 
 #include "renderer_internal.hpp"
+#include "residency_budget.hpp"
 #include "texture_copy_queue.hpp"
 #include "../mip_reveal.hpp"
 #include "../texture_stream_order.hpp"
@@ -52,6 +53,7 @@ struct MeshSource {
     float distance{};
     MeshBounds bounds{};
     std::uint64_t drawFrame{};
+    MeshRecency::Link residency{};
     std::size_t bytes() const noexcept {
         return backing.bytes()+vertices.size()*sizeof(Vertex)+indices.size()*sizeof(unsigned);
     }
@@ -74,9 +76,9 @@ struct ResourceState {
     detail::MeshArchive meshArchive;
     detail::MipCache mipCache;
     std::unordered_map<unsigned,MeshSource> meshes;
-    std::unordered_set<unsigned> residentMeshes;
+    MeshRecency residentMeshes;
     std::unordered_map<unsigned,TextureMipSource> textures;
-    std::vector<unsigned> meshRequests,textureRequests,disposableMeshes,disposableTextures;
+    std::vector<unsigned> meshRequests,textureRequests,disposableTextures;
     std::vector<std::pair<float,unsigned>> meshRequestPriorities;
     detail::TextureQueues textureRequestQueues;
     detail::PreparedTextureCache<PreparedTextureUpload,128u*1024u*1024u,32u,96u> preparedTextures;
@@ -90,8 +92,14 @@ struct ResourceState {
     std::uint64_t frame=1;
 
     void forgetMesh(unsigned id) {
-        if (residentMeshes.erase(id)) residentMeshBytes-=meshes.at(id).bytes();
-        meshes.erase(id);
+        const auto entry=meshes.find(id);
+        if (entry==meshes.end()) return;
+        auto& part=entry->second;
+        if (part.residency.id) {
+            residentMeshes.remove(part.residency,part.bytes());
+            residentMeshBytes-=part.bytes();
+        }
+        meshes.erase(entry);
     }
 };
 

@@ -9,22 +9,26 @@ float3 speedResolve(Texture2D<float4> image, float2 uv, float3 color, out float 
     float2 delta = uv - center;
     float2 subjectRadius = max(speedSubject.zw, float2(0.05, 0.05));
     float ellipse = length(delta / subjectRadius);
-    edge = smoothstep(0.98, 3.45, ellipse);
+    edge = smoothstep(1.0, 1.24, ellipse);
     float radius = length((uv - 0.5) * float2(2.0, 1.72));
     float outer = smoothstep(0.42, 1.10, radius);
-    if (speedOptions.x > 0.0001 && edge > 0.004) {
-        float2 span = delta * (0.10 + 0.32 * outer + speedOptions.z * 0.036) * speedOptions.x * edge;
+    float middle = smoothstep(0.14, 0.55, radius);
+    float amount = speedOptions.x * edge * (0.49 * middle + 0.51 * outer);
+    if (amount > 0.002) {
+        // Keep the focus on the road even when the car is off centre.
+        float2 span = (uv - 0.5) * (0.035 * middle + 0.096 * outer) * speedOptions.x;
         float3 trail = color;
         float weights = 1.0;
-        [unroll] for (uint j = 1; j <= 5; ++j) {
-            float t = float(j) / 5.0;
+        uint samples = outer > 0.32 ? 12 : 6;
+        [loop] for (uint j = 1; j <= samples; ++j) {
+            float t = (float(j) - 0.34) / float(samples);
             float2 tap = uv - span * t;
             float2 offset = (tap - center) / subjectRadius;
             float weight = (1.0 - 0.55 * t) * smoothstep(1.0, 1.54, dot(offset, offset));
             trail += image.SampleLevel(clampSampler, tap, 0).rgb * weight;
             weights += weight;
         }
-        color = lerp(color, trail / weights, edge * speedOptions.x * (0.42 + 0.58 * outer));
+        color = lerp(color, trail / weights, amount);
     }
     if (speedOptions.y > 0.0001) {
         float sector = atan2(delta.y, delta.x * sourceSize.x / sourceSize.y + 1e-6) * (28.0 / (2.0 * pi));
@@ -75,16 +79,24 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
     const float alphaFloor = temporalResources.w != 0u ? 0.0 : 0.995;
     float4 surface = vectors.Load(int3(clamp(int2((uv + temporalOptions.xy) * dimensions), 0, dimensions - 1), 0));
     float2 motion = shutterMotion(surface);
-    float roadExposure = 1.0;
+    float roadExposure = 1.0, slope = 0.0, tail = 0.0;
     [branch] if (postMotion.w > 0.0) {
         float2 delta = (uv - 0.5) * float2(2.0, 1.72);
         float2 offset = (uv - speedSubject.xy) / max(0.05, speedSubject.zw);
-        float mask = (1.0 - smoothstep(0.72, 1.34, dot(offset, offset))) *
+        float mask = (1.0 - smoothstep(0.82, 1.36, dot(offset, offset))) *
                      (1.0 - smoothstep(10.0, 17.0, surface.w));
-        roadExposure = lerp(1.0, (0.58 + 0.94 * smoothstep(0.04, 1.13, dot(delta, delta))) *
-            (1.0 - mask), postMotion.w);
+        float flow = postMotion.w * (2.0 - postMotion.w);
+        float edge = smoothstep(0.06, 1.06, dot(delta, delta));
+        float nearField = 1.0 - smoothstep(15.0, 85.0, surface.w);
+        float sweep = 0.34 + edge * (0.68 + nearField * 0.90);
+        roadExposure = lerp(1.0, sweep, flow) * (1.0 - mask);
         roadExposure = min(roadExposure, postMotion.y * displaySize.y / (1080.0 * max(0.001, length(motion))));
         motion *= roadExposure;
+        // Project samples onto the local road plane. Reject discontinuities.
+        float2 grad = float2(ddx(surface.w), ddy(surface.w));
+        float dz = dot(grad, motion) / max(0.01, surface.w);
+        slope = abs(dz) < 0.46 ? dz * flow : 0.0;
+        tail = 0.36 * flow * edge;
     }
     float span = length(motion);
     [branch] if (span < 0.75 || center.a < alphaFloor) return center;
@@ -95,16 +107,19 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
     float revealedWeight = 0.0, shutterWeight = 1.0;
     [loop] for (int i = -count; i <= count; ++i) {
         if (i == 0) continue;
-        float offset = float(i) / float(2 * count);
+        float phase = float(i) / float(2 * count);
+        // Here motion points from the current pixel to its previous position.
+        float offset = phase + abs(phase) * tail;
         float2 tapUv = uv + motion * offset * displaySize.zw;
         if (any(tapUv < 0.0) || any(tapUv >= 1.0)) continue;
         int2 motionPixel = clamp(int2((tapUv + temporalOptions.xy) * dimensions), 0, dimensions - 1);
         float4 tap = vectors.Load(int3(motionPixel, 0));
-        float kernel = 1.0 - 2.4 * offset * offset;
+        float kernel = (1.0 - 2.4 * phase * phase) * (1.0 + sign(phase) * tail);
         shutterWeight += kernel;
-        float tolerance = max(0.06, surface.w * (0.011 + 0.30 * abs(offset) * span * displaySize.w));
+        float expected = surface.w / (1.0 - slope * offset);
+        float tolerance = max(0.06, expected * (0.011 + 0.30 * abs(offset) * span * displaySize.w));
         int2 pixel = clamp(int2(tapUv * sourceSize.xy), 0, int2(sourceSize.xy) - 1);
-        if (tap.w <= 0.0 || tap.w > surface.w + tolerance * 2.7) {
+        if (tap.w <= 0.0 || tap.w > expected + tolerance * 2.7) {
             // Integrate limited background coverage for the moving foreground silhouette only.
             float4 background = image.Load(int3(pixel, 0));
             if (background.a >= alphaFloor) {
@@ -116,7 +131,7 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
         if (tap.z <= 0.0) continue;
         float delta = length(shutterMotion(tap) * roadExposure - motion);
         float agreement = 1.0 - smoothstep(max(1.25, span * 0.16), max(3.0, span * 0.48), delta);
-        float depth = 1.0 - smoothstep(tolerance, tolerance * 2.7, abs(tap.w - surface.w));
+        float depth = 1.0 - smoothstep(tolerance, tolerance * 2.7, abs(tap.w - expected));
         float weight = depth * agreement * kernel;
         if (weight < 0.003) continue;
         // Filter coherent motion continuously. At depth boundaries never

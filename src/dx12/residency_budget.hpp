@@ -8,6 +8,53 @@ constexpr std::size_t remainingBytes(std::size_t limit,std::size_t used) {
     return limit-std::min(limit,used);
 }
 
+// Intrusive, frame-protected LRU. Links live in the staged mesh map whose
+// element addresses survive rehash. Only the render thread mutates this list.
+// One splice per distinct mesh per frame replaces a scan and sort on overflow.
+class MeshRecency {
+public:
+    struct Link {
+        Link* older{};
+        Link* newer{};
+        std::uint64_t frame{};
+        unsigned id{};
+    };
+    void use(Link& link,unsigned id,std::uint64_t frame,std::size_t bytes) noexcept {
+        if (link.id && link.frame==frame) return;
+        if (frame!=epoch_) { epoch_=frame; pinned_=0; }
+        if (link.id) detach(link);
+        else ++count_;
+        link={last_,nullptr,frame,id};
+        if (last_) last_->newer=&link;
+        else first_=&link;
+        last_=&link;
+        pinned_+=bytes;
+    }
+    void remove(Link& link,std::size_t bytes) noexcept {
+        if (!link.id) return;
+        if (link.frame==epoch_) pinned_-=bytes;
+        detach(link);
+        link={};
+        --count_;
+    }
+    unsigned victim(std::uint64_t frame) const noexcept {
+        return first_ && first_->frame!=frame?first_->id:0u;
+    }
+    std::size_t pinned(std::uint64_t frame) const noexcept { return frame==epoch_?pinned_:0u; }
+    std::size_t size() const noexcept { return count_; }
+private:
+    void detach(Link& link) noexcept {
+        if (link.older) link.older->newer=link.newer;
+        else first_=link.newer;
+        if (link.newer) link.newer->older=link.older;
+        else last_=link.older;
+    }
+    Link* first_{};
+    Link* last_{};
+    std::uint64_t epoch_{};
+    std::size_t pinned_{},count_{};
+};
+
 struct ResidencyBudget {
     detail::StreamingBudget limits{};
     bool pressure{};
@@ -34,7 +81,12 @@ constexpr ResidencyBudget residencyBudget(std::uint64_t dedicated,std::uint64_t 
             return std::max(floor,static_cast<std::size_t>(std::min<std::uint64_t>(
                 std::min<std::uint64_t>(resident,cap)+growth,cap)));
         };
-        limits.meshes=grant(meshes,room/4u,std::min<std::uint64_t>(capacity/12u,1024u*streamMiB),
+        // The long drive exhausted a 945 MiB mesh cache on a 12 GiB card
+        // while 4 GiB of local budget was still free. Only grow out of the
+        // existing guarded DXGI grant. Pressure and trim rules still apply.
+        const auto meshCap=capacity>=10u*gib?std::min<std::uint64_t>(capacity/7u,1536u*streamMiB):
+            std::min<std::uint64_t>(capacity/12u,1024u*streamMiB);
+        limits.meshes=grant(meshes,room/4u,meshCap,
             detail::StreamingBudget{}.meshes);
         limits.textureDetail=grant(mips,room/8u*5u,std::min<std::uint64_t>(capacity/5u,3072u*streamMiB),
             detail::StreamingBudget{}.textureDetail);
