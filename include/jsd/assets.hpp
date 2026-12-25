@@ -64,6 +64,8 @@ struct SceneAsset {
 };
 SceneAsset loadGltf(const std::filesystem::path &, const std::filesystem::path &allowedRoot = {});
 enum class MeshStorage { Expanded, Indexed };
+enum class GltfBudget { Standard, LargeIndexedGlb };
+SceneAsset loadGltf(const std::filesystem::path &, const std::filesystem::path &allowedRoot, MeshStorage, GltfBudget);
 SceneAsset loadGltf(const std::filesystem::path &, const std::filesystem::path &allowedRoot, MeshStorage);
 std::vector<Mat4> sampleAnimation(const SceneAsset &, int clip, float seconds, bool loop = true);
 std::vector<gfx::Vertex> skinMesh(const MeshAsset &, std::span<const Mat4> palette);

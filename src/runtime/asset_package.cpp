@@ -15,7 +15,6 @@
 namespace jsd {
 namespace {
 constexpr std::uint64_t headerSize=24, recordSize=32;
-constexpr std::uint32_t itemLimit=128u*1024u*1024u;
 
 struct Member {
     std::filesystem::path package;
@@ -84,6 +83,10 @@ void indexPackage(Root& root,const std::filesystem::path& package,AssetPackageTa
         Member asset{package,little(data.subspan(8,8)),std::uint32_t(little(data.subspan(16,4))),
             std::uint32_t(little(data.subspan(20,4))),std::uint32_t(little(data.subspan(24,4))),
             std::uint32_t(little(data.subspan(28,4)))};
+        // The index contains hashes, not paths. Accept large raw records here,
+        // then require an explicit larger budget before readRaw allocates.
+        // Compressed entries keep the original limit on both buffers.
+        const auto itemLimit=asset.method==0 ? largeGlbBytes : defaultAssetBytes;
         if (asset.offset<headerSize || asset.offset>index || asset.stored>index-asset.offset ||
             asset.size==0 || asset.size>itemLimit || asset.stored==0 || asset.stored>itemLimit ||
             asset.method>1 || (asset.method==0 && asset.stored!=asset.size))

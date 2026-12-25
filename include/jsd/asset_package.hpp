@@ -7,6 +7,8 @@
 #include <vector>
 
 namespace jsd {
+inline constexpr std::size_t defaultAssetBytes=128u*1024u*1024u;
+inline constexpr std::size_t largeGlbBytes=256u*1024u*1024u;
 using AssetPackageTag=std::array<char,8>;
 
 struct AssetReadStatistics {
@@ -21,5 +23,5 @@ AssetReadStatistics* setAssetReadStatistics(AssetReadStatistics*) noexcept;
 void mountAssetPackages(const std::filesystem::path& assetRoot,
                         const std::vector<std::filesystem::path>& packages,AssetPackageTag);
 bool assetFileExists(const std::filesystem::path&);
-std::vector<unsigned char> readAssetFile(const std::filesystem::path&,std::size_t maximum=128u*1024u*1024u);
+std::vector<unsigned char> readAssetFile(const std::filesystem::path&,std::size_t maximum=defaultAssetBytes);
 }

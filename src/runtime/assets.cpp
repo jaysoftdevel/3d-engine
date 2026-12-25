@@ -155,6 +155,10 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
 }
 SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::path &allowedRoot,
                     MeshStorage storage) {
+    return loadGltf(path, allowedRoot, storage, GltfBudget::Standard);
+}
+SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::path &allowedRoot,
+                    MeshStorage storage, GltfBudget budget) {
     auto root = allowedRoot.empty() ? std::filesystem::absolute(path).parent_path()
                                     : std::filesystem::absolute(allowedRoot);
     auto full = safePath(std::filesystem::absolute(path), root);
@@ -182,7 +186,13 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
     // cgltf uses UTF-8 strings; filesystem paths are UTF-16 on Windows.
     const auto utf8 = full.u8string();
     const std::string gltfPath(utf8.begin(), utf8.end());
-    const auto encoded=readAssetFile(full);
+    // Only the main binary gets the larger budget. External buffers and
+    // image references still go through readAssetFile with the default bound.
+    const bool large = budget == GltfBudget::LargeIndexedGlb;
+    if (large && (storage != MeshStorage::Indexed || full.extension() != ".glb"))
+        throw std::invalid_argument("Large model budget requires an indexed .glb");
+    if (large) options.type = cgltf_file_type_glb;
+    const auto encoded=readAssetFile(full, large ? largeGlbBytes : defaultAssetBytes);
     cgltf_data *raw = nullptr;
     if (cgltf_parse(&options, encoded.data(), encoded.size(), &raw) != cgltf_result_success)
         throw std::runtime_error("cannot parse glTF");
@@ -209,7 +219,9 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
             auto *p = cgltf_buffer_view_data(image.buffer_view);
             if (!p)
                 throw std::runtime_error("missing image data");
-            data.assign(p, p + image.buffer_view->size);
+            // The encoded GLB and cgltf buffers outlive this synchronous decode.
+            out.images.push_back(decode({p, image.buffer_view->size}));
+            continue;
         } else
             throw std::runtime_error("empty glTF image");
         out.images.push_back(decode(data));
