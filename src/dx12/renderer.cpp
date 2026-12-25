@@ -121,7 +121,7 @@ void Renderer::observe(SceneObserver* observer) {
     observer->meshCreated(impl->primitives[2],makeCylinder());
 }
 
-void Renderer::begin(const Camera& camera,const Environment& environment) {
+void Renderer::beginScene(const Camera& camera,const Environment& environment) {
     auto& i=*impl;
     if (!finite(camera.position) || !finite(camera.direction) || length(camera.direction)<.001f ||
         !(camera.fovDegrees>=10.f && camera.fovDegrees<=150.f) || !(camera.nearPlane>0.f) ||
@@ -158,7 +158,7 @@ void Renderer::beginUi(Color background) {
     impl->uiOnly=true;
     impl->clearColor=background;
 }
-void Renderer::submit(const Draw& draw) {
+void Renderer::submitScene(const Draw& draw) {
     auto& i=*impl;
     if (!i.meshes.contains(draw.mesh.value) && !dx12::assets(i).meshes.contains(draw.mesh.value))
         throw std::invalid_argument("Unknown mesh handle");
@@ -178,6 +178,7 @@ void Renderer::submit(const Draw& draw) {
     i.rendered=false;
 }
 void Renderer::tireDecals(std::span<const TireDecal> marks) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     auto& i=*impl;
     if (marks.size()>2048 || i.rendered)
         throw std::invalid_argument("Invalid tire decal submission");
@@ -190,6 +191,7 @@ void Renderer::primitive(Primitive primitive,const Transform& transform,const Ma
     submit({impl->primitives[index],transform,material});
 }
 void Renderer::light(const Light& light) {
+    if (inspection_.stage<InspectionStage::Lighting) return;
     auto& i=*impl;
     if (!finite(light.position) || !finite(light.direction) || !(light.radius>0.f) ||
         !(light.intensity>=0.f) || !std::isfinite(light.radius+light.intensity) ||
@@ -205,6 +207,7 @@ void Renderer::light(const Light& light) {
 }
 void Renderer::reflectionProbe(const ReflectionProbe&) {}
 void Renderer::fogVolume(const FogVolume& fog) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     if (fog.density<=0.f || !finite(fog.position) || !finite(fog.halfExtent) ||
         !finite(fog.velocity) || !std::isfinite(fog.density+fog.noiseScale+fog.anisotropy+
             fog.albedo.r+fog.albedo.g+fog.albedo.b+fog.emission.r+fog.emission.g+fog.emission.b) ||
@@ -224,17 +227,18 @@ void Renderer::fogVolume(const FogVolume& fog) {
     }
 }
 void Renderer::particles(std::span<const ParticleSprite> sprites) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     auto& i=*impl;
     if (sprites.size()>100000 || i.sprites.size()+sprites.size()>100000)
         throw std::invalid_argument("Particle budget exceeded");
     i.sprites.insert(i.sprites.end(),sprites.begin(),sprites.end());
     i.rendered=false;
 }
-void Renderer::terrain(const Terrain& terrain) {
+void Renderer::terrainScene(const Terrain& terrain) {
     impl->ground=terrain.enabled?std::optional(terrain):std::nullopt;
     impl->rendered=false;
 }
-void Renderer::scatter(const ProceduralScatter& scatter) {
+void Renderer::scatterScene(const ProceduralScatter& scatter) {
     if (!scatter.height || scatter.count>32768 || !scatter.id ||
         !(scatter.minScale>0.f && scatter.maxScale>=scatter.minScale && scatter.maxSlope>=0.f) ||
         !(scatter.halfExtent.x>0.f && scatter.halfExtent.z>0.f) || !impl->meshes.contains(scatter.mesh.value))
@@ -274,6 +278,7 @@ void Renderer::scatter(const ProceduralScatter& scatter) {
     }
 }
 void Renderer::lines(std::span<const LineSegment> lines,const Mat4& transform) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     auto& list=impl->worldLines;
     if (lines.size()>131072 || list.size()+lines.size()>131072) throw std::invalid_argument("Line budget exceeded");
     for (auto line:lines) {
@@ -286,6 +291,7 @@ void Renderer::lines(std::span<const LineSegment> lines,const Mat4& transform) {
     impl->rendered=false;
 }
 void Renderer::hair(const HairStrands& hair,const Mat4& model,std::uint64_t objectId) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     (void)objectId;
     auto& i=*impl;
     if (hair.points.size()<2 || hair.points.size()>1048576 || hair.starts.empty() || hair.starts.front()!=0 ||

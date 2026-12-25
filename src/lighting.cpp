@@ -19,6 +19,7 @@ Mat4 cubeView(V3 p,int face){
 }
 }
 void Renderer::reflectionProbe(const ReflectionProbe&p){
+    if (inspection_.stage<InspectionStage::Lighting) return;
  if(!p.id||!finite(p.position)||!finite(p.halfExtent)||p.halfExtent.x<=0||p.halfExtent.y<=0||p.halfExtent.z<=0||
     !std::isfinite(p.blendDistance)||p.blendDistance<0||p.refreshFrames>1000000||
     !std::has_single_bit(p.resolution)||p.resolution<64||p.resolution>256)throw std::invalid_argument("Invalid reflection probe");
@@ -36,6 +37,7 @@ void Renderer::reflectionProbe(const ReflectionProbe&p){
  }
 }
 void Renderer::fogVolume(const FogVolume&v){
+    if (inspection_.stage<InspectionStage::Effects) return;
  if(!finite(v.position)||!finite(v.halfExtent)||!finite(v.velocity)||v.halfExtent.x<=0||v.halfExtent.y<=0||v.halfExtent.z<=0||
     !std::isfinite(v.density)||v.density<0||v.density>4||!std::isfinite(v.noiseScale)||v.noiseScale<=0||
     !std::isfinite(v.anisotropy)||std::abs(v.anisotropy)>.9f)throw std::invalid_argument("Invalid fog volume");

@@ -93,7 +93,7 @@ void Renderer::observe(SceneObserver* observer) {
     observer->meshCreated(impl->primitives[1],makeRock());
     observer->meshCreated(impl->primitives[2],makeCylinder());
 }
-void Renderer::begin(const Camera& camera,const Environment& environment) {
+void Renderer::beginScene(const Camera& camera,const Environment& environment) {
     const auto range=camera.farPlane>0?camera.farPlane:impl->report.effective.viewDistance;
     if (!finite(camera.position) || !finite(camera.direction) || length(camera.direction)<.001f ||
         !(camera.nearPlane>0.f && camera.nearPlane<range) || !std::isfinite(range) ||
@@ -128,7 +128,7 @@ void Renderer::beginUi(Color background) {
     impl->background=background;
     impl->uiOnly=true;
 }
-void Renderer::submit(const Draw& draw) {
+void Renderer::submitScene(const Draw& draw) {
     auto& i=*impl;
     if (!i.meshes.contains(draw.mesh.value) || draw.surfaceDamage.marks.value>i.damage.size())
         throw std::invalid_argument("Invalid Direct3D 11 draw");
@@ -140,6 +140,7 @@ void Renderer::primitive(Primitive type,const Transform& transform,const Materia
     submit({impl->primitives.at(unsigned(type)),transform,material});
 }
 void Renderer::light(const Light& light) {
+    if (inspection_.stage<InspectionStage::Lighting) return;
     if (!finite(light.position) || !finite(light.direction) || !(light.radius>0.f) ||
         !(light.intensity>=0.f) || !std::isfinite(light.radius+light.intensity))
         throw std::invalid_argument("Invalid Direct3D 11 light");
@@ -149,11 +150,12 @@ void Renderer::light(const Light& light) {
 }
 void Renderer::reflectionProbe(const ReflectionProbe&) {}
 void Renderer::setReflectionGeometry(std::span<const ReflectionBox>) {}
-void Renderer::terrain(const Terrain& ground) {
+void Renderer::terrainScene(const Terrain& ground) {
     impl->ground=ground.enabled?std::optional(ground):std::nullopt;
     impl->rendered=false;
 }
 void Renderer::fogVolume(const FogVolume& fog) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     if (!(fog.density>0 && finite(fog.position) && finite(fog.halfExtent))) return;
     const auto size=std::max({fog.halfExtent.x,fog.halfExtent.y,fog.halfExtent.z});
     if (size<=0) return;
@@ -162,7 +164,7 @@ void Renderer::fogVolume(const FogVolume& fog) {
         size,0.f,0.f,.8f,0.f,ParticleStyle::Steam,{}};
     particles(std::span(&mist,1));
 }
-void Renderer::scatter(const ProceduralScatter& scatter) {
+void Renderer::scatterScene(const ProceduralScatter& scatter) {
     if (!scatter.height || scatter.count>32768u || !scatter.id || !impl->meshes.contains(scatter.mesh.value))
         throw std::invalid_argument("Invalid Direct3D 11 scatter");
     for (unsigned n=0;n<scatter.count;++n) {
@@ -185,12 +187,14 @@ void Renderer::scatter(const ProceduralScatter& scatter) {
     }
 }
 void Renderer::particles(std::span<const ParticleSprite> sprites) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     if (sprites.size()>100000u || impl->sprites.size()+sprites.size()>100000u)
         throw std::invalid_argument("Particle budget exceeded");
     impl->sprites.insert(impl->sprites.end(),sprites.begin(),sprites.end());
     impl->rendered=false;
 }
 void Renderer::lines(std::span<const LineSegment> lines,const Mat4& basis) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     auto& i=*impl;
     if (lines.size()>131072) throw std::invalid_argument("Line budget exceeded");
     const auto height=std::max(1,i.platform.height);
@@ -206,6 +210,7 @@ void Renderer::lines(std::span<const LineSegment> lines,const Mat4& basis) {
     i.rendered=false;
 }
 void Renderer::hair(const HairStrands& hair,const Mat4& model,std::uint64_t) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     if (hair.starts.empty() || hair.starts.front()!=0u || hair.points.size()>1048576u)
         throw std::invalid_argument("Invalid hair strands");
     auto& i=*impl;
@@ -230,6 +235,7 @@ SurfaceDamageId Renderer::surfaceDamage(std::span<const SurfaceMark> marks) {
     return {unsigned(impl->damage.size())};
 }
 void Renderer::tireDecals(std::span<const TireDecal> marks) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     if (marks.size()>2048u) throw std::invalid_argument("Tire decal budget exceeded");
     impl->tireMarks.assign(marks.begin(),marks.end());
     impl->rendered=false;

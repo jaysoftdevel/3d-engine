@@ -26,6 +26,7 @@ void Renderer::Impl::releaseLines(){
     gl.DeleteBuffers(1,&lineVbo);gl.DeleteVertexArrays(1,&lineVao);
 }
 void Renderer::lines(std::span<const LineSegment> segments,const Mat4& transform){
+    if (inspection_.stage<InspectionStage::Effects) return;
     auto& i=*impl;
     if(segments.size()>2000000 || i.lineCommands.size()+segments.size()>2000000)throw std::invalid_argument("Too many guide segments");
     const auto first=i.lineCommands.size();i.lineCommands.resize(first+segments.size());

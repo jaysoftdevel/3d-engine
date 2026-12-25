@@ -613,9 +613,16 @@ public:
     explicit operator bool() const noexcept { return active_!=nullptr; }
 };
 
+#include "render_inspection.inl"
+
 class Renderer {
     struct Impl;
     std::unique_ptr<Impl> impl;
+    RenderInspection inspection_{};
+    void beginScene(const Camera&,const Environment&);
+    void submitScene(const Draw&);
+    void terrainScene(const Terrain&);
+    void scatterScene(const ProceduralScatter&);
 
   public:
     explicit Renderer(Platform &, GraphicsSettings settings = {}, RendererStartup startup = {});
@@ -631,6 +638,15 @@ class Renderer {
     void warmupDeferredShaders(const std::function<void(const ShaderBuildProgress&)>& progress={});
     const SettingsReport &settings() const;
     SettingsReport setSettings(GraphicsSettings);
+    // Between frames only. Recompute from the original settings on every
+    // change so switching back to Full restores the exact active preset.
+    void inspect(InspectionStage stage,const GraphicsSettings& original) {
+        if (inspection_.stage==stage) return;
+        RenderInspection next{stage};
+        setSettings(next.settings(original));
+        inspection_=next;
+        resetHistory(true);
+    }
     const Statistics &statistics() const;
     MeshId createMesh(std::span<const Vertex> vertices);
     // Retains source vertex sharing, split normals and material boundaries.
@@ -703,7 +719,11 @@ class Renderer {
     void setReflectionGeometry(std::span<const ReflectionBox>);
     void fogVolume(const FogVolume &);
     // Candidate placement, slope checks and wind run in the vertex shader.
-    void scatter(const ProceduralScatter &);
+    void scatter(const ProceduralScatter &source) {
+        if (inspection_.stage==InspectionStage::Full) return scatterScene(source);
+        auto copy=source;
+        if (inspection_.material(copy.material)) scatterScene(copy);
+    }
     // Opt-in resident scenery LODs using an estimated screen-space error.
     MeshId createLodMesh(std::span<const Vertex> vertices, float pixelError = 1.5f);
     // Instanced, depth-faded HDR billboards. Positions/sizes use world units; color is linear.
@@ -715,7 +735,10 @@ class Renderer {
     void resetHistory();
     void resetHistory(bool invalidateProbes);
     bool reloadMaterialShaders(const std::string &vertex, const std::string &fragment, std::string &error);
-    void begin(const Camera &, const Environment &environment = {});
+    void begin(const Camera &camera, const Environment &environment = {}) {
+        if (inspection_.stage==InspectionStage::Full) beginScene(camera,environment);
+        else beginScene(camera,inspection_.environment(environment));
+    }
     // Service the queued scene's visible mip and mesh requests in a loading
     // slice. Does not draw, present, or advance temporal rendering history.
     void preloadSceneResources();
@@ -723,10 +746,18 @@ class Renderer {
     void beginUi(Color background);
     // A requested staged mesh can be submitted before its upload. A draw
     // whose mesh is still absent after streaming is skipped for this frame.
-    void submit(const Draw &);
+    void submit(const Draw &draw) {
+        if (inspection_.stage==InspectionStage::Full) return submitScene(draw);
+        auto copy=draw;
+        if (inspection_.filter(copy)) submitScene(copy);
+    }
     void lines(std::span<const LineSegment> segments,const Mat4& transform=Mat4::identity());
     void primitive(Primitive, const Transform &, const Material &material = {});
-    void terrain(const Terrain &);
+    void terrain(const Terrain &source) {
+        if (inspection_.stage==InspectionStage::Full) return terrainScene(source);
+        auto copy=source;
+        if (inspection_.material(copy.material)) terrainScene(copy);
+    }
     void render();
     // Complete submitted scene work without presenting or painting the queued overlay.
     void waitForGpu();

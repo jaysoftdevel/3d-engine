@@ -456,6 +456,7 @@ void Renderer::resetHistory(bool invalidateProbes) {
     }
 }
 void Renderer::light(const Light &light) {
+    if (inspection_.stage<InspectionStage::Lighting) return;
     // Reservoir resampling does not scale with the lights in a tile, so it admits a larger scene.
     if (impl->lights.size() >= (impl->settings().reservoirLighting ? 8192u : 1024u))
         throw std::runtime_error("local light budget exceeded");

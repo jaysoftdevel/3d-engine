@@ -27,6 +27,7 @@ SurfaceDamageId Renderer::surfaceDamage(std::span<const SurfaceMark> marks) {
     return {unsigned(ranges.size())};
 }
 void Renderer::tireDecals(std::span<const TireDecal> marks) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     auto& i=*impl;
     if (marks.size()>2048 || i.rendered)
         throw std::invalid_argument("Invalid tire decal submission");
@@ -40,7 +41,7 @@ void Renderer::tireDecals(std::span<const TireDecal> marks) {
     for (const auto& words:packed)
         i.surfaceDamageTexels.insert(i.surfaceDamageTexels.end(),words.begin(),words.end());
 }
-void Renderer::submit(const Draw &draw) {
+void Renderer::submitScene(const Draw &draw) {
     auto &i = *impl;
     const auto staged=i.stagedMeshes.find(draw.mesh.value);
     if (!i.meshes.contains(draw.mesh.value) && staged==i.stagedMeshes.end())
@@ -154,7 +155,7 @@ void Renderer::primitive(Primitive primitive, const Transform &t, const Material
     draw.material = m;
     submit(draw);
 }
-void Renderer::terrain(const Terrain &t) {
+void Renderer::terrainScene(const Terrain &t) {
     impl->terrainSpec = t;
     impl->terrainRequested = t.enabled;
     impl->rendered = false;

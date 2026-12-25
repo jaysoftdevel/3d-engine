@@ -54,6 +54,7 @@ void Renderer::Impl::releaseCinematic() {
     gl.DeleteTextures(1, &noiseVolume);
 }
 void Renderer::particles(std::span<const ParticleSprite> particles) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     auto &i = *impl;
     if (i.particleCommands.size() + particles.size() > 131072)
         throw std::invalid_argument("particle sprite budget exceeded");

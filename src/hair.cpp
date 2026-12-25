@@ -7,6 +7,7 @@ namespace rf::gfx {
 using namespace vl;
 
 void Renderer::hair(const HairStrands &strands, const Mat4 &model, std::uint64_t objectId) {
+    if (inspection_.stage<InspectionStage::Effects) return;
     auto &i = *impl;
     const auto count = strands.points.size();
     if (count < 2 || count > 1048576 || strands.starts.empty() || strands.starts.size() > 262144 ||

@@ -58,7 +58,7 @@ SettingsReport Renderer::setSettings(GraphicsSettings s) {
     return next;
 }
 
-void Renderer::begin(const Camera &camera, const Environment &environment) {
+void Renderer::beginScene(const Camera &camera, const Environment &environment) {
     auto &i = *impl;
     for (float f : {camera.position.x,          camera.position.y,
                     camera.position.z,          camera.direction.x,

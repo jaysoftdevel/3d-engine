@@ -5,7 +5,7 @@ namespace rf::gfx {
 using namespace vl;
 namespace {uint32_t scatterHash(uint32_t x){x^=x>>16;x*=2146121005u;x^=x>>15;x*=2221713035u;return x^(x>>16);}
 float scatterRandom(uint32_t x){return float(scatterHash(x)>>8)*(1.f/16777216.f);}}
-void Renderer::scatter(const ProceduralScatter&s){
+void Renderer::scatterScene(const ProceduralScatter&s){
  auto&i=*impl;
  if(!s.id||!i.meshes.contains(s.mesh.value)||!s.height||s.count>32768||!std::isfinite(s.minScale+s.maxScale+s.maxSlope+s.heightOffset)||
     s.minScale<=0||s.maxScale<s.minScale||s.maxSlope<0||s.halfExtent.x<=0||s.halfExtent.z<=0||s.seed>2147483647u)
