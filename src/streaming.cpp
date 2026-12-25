@@ -13,7 +13,18 @@ void observeIndexedMesh(SceneObserver&,MeshId,std::span<const Vertex>,std::span<
 
 namespace {
 constexpr std::size_t meshBudget=3u*1024u*1024u;
-constexpr std::size_t meshLimit=96u*1024u*1024u;
+// Residency is a ceiling, not a reservation. Large cars need room for
+// all LOD0 batches together. Keep the minimal tier and frame budget intact.
+constexpr std::size_t geometryCacheLimit(TextureQuality tier) {
+    constexpr std::size_t MiB=1024u*1024u;
+    switch (tier) {
+    case TextureQuality::Ultra: return 768u*MiB;
+    case TextureQuality::High: return 512u*MiB;
+    case TextureQuality::Medium: return 384u*MiB;
+    case TextureQuality::Low: return 192u*MiB;
+    default: return 96u*MiB;
+    }
+}
 constexpr std::size_t mipBudget=512u*1024u;
 constexpr std::size_t idleTextureDetailLimit=96u*1024u*1024u;
 constexpr unsigned textureIdleFrames=160;
@@ -393,6 +404,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         const auto meshStarted=Clock::now();
         const auto meshDeadline=meshStarted+std::chrono::microseconds(2500);
         unsigned uploadedMeshes=0;
+        const auto meshLimit=geometryCacheLimit(settings().textureQuality);
         stats.streamMeshLimitBytes=meshLimit;
         const auto uploadBudget=preloadMeshes?meshLimit:preloadView?meshBudget*3u:
             detail::uploadBudgetForFrame(meshBudget,environment.deltaSeconds);

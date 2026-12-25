@@ -549,9 +549,9 @@ void Device::Impl::sampleMemory() {
         now-memorySampled<std::chrono::milliseconds(250)) return;
     memorySampled=now;
     ++memorySampleId;
-    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-    if (SUCCEEDED(memoryAdapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))
-        localMemory=info;
+    DXGI_QUERY_VIDEO_MEMORY_INFO memoryInfo{};
+    if (SUCCEEDED(memoryAdapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&memoryInfo)))
+        localMemory=memoryInfo;
     else localMemory={};
 }
 

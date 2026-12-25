@@ -1,5 +1,6 @@
 #include "jsd/filesystem.hpp"
 #include "jsd/assets.hpp"
+#include "jsd/rigid_batches.hpp"
 #include "jsd/asset_package.hpp"
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -203,6 +204,9 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
     if (raw->nodes_count > 100000 || raw->meshes_count > 10000 || raw->images_count > 1024)
         throw std::runtime_error("glTF limits exceeded");
     SceneAsset out;
+    // Accessors may reuse a buffer many times. Bound the total decoded
+    // geometry before reserving any new primitive, independently of file size.
+    std::size_t remainingGeometry = std::size_t{2} * 1024u * 1024u * 1024u;
     for (size_t i = 0; i < raw->images_count; i++) {
         auto &image = raw->images[i];
         std::vector<unsigned char> data;
@@ -297,14 +301,22 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
             if (!position)
                 throw std::runtime_error("glTF mesh has no position");
             size_t count = p.indices ? p.indices->count : position->count;
-            if (count % 3 || count > 3000000)
+            const bool indexed = storage == MeshStorage::Indexed && p.indices && normal;
+            const bool detailed = large && indexed;
+            if (count % 3 || count > (detailed ? 36000000u : 3000000u))
                 throw std::runtime_error("invalid triangle budget");
             MeshAsset mesh;
             mesh.material = p.material ? int(p.material - raw->materials) : -1;
-            const bool indexed = storage == MeshStorage::Indexed && p.indices && normal;
             const size_t vertexCount = indexed ? position->count : count;
-            if (indexed && vertexCount > 1000000)
+            if (indexed && vertexCount > (detailed ? 8000000u : 1000000u))
                 throw std::runtime_error("invalid indexed vertex budget");
+            if (large) {
+                const auto bytes = vertexCount * (sizeof(gfx::Vertex) +
+                    (joints && weights ? sizeof(SkinWeight) : 0u)) + (indexed ? count*sizeof(unsigned) : 0u);
+                if (bytes > remainingGeometry)
+                    throw std::length_error("Decoded vehicle geometry exceeds 2 GiB");
+                remainingGeometry -= bytes;
+            }
             mesh.vertices.reserve(vertexCount);
             if (indexed) {
                 mesh.indices.reserve(count);
@@ -586,29 +598,54 @@ GpuRigidModel::GpuRigidModel(gfx::Renderer &r,SceneAsset asset,std::string_view 
     if (!asset.skins.empty() || !asset.animations.empty())
         throw std::invalid_argument("Rigid glTF models require unskinned, unanimated nodes");
     const auto pose = sampleAnimation(asset, -1, 0.f);
-    meshes.resize(asset.meshes.size());
+    struct MeshRange { std::size_t first = 0, count = 0; };
+    std::vector<MeshRange> ranges(asset.meshes.size());
+    meshes.reserve(asset.meshes.size());
     std::vector<bool> deferred(asset.meshes.size(),!deferredNodePrefix.empty());
     for (const auto& node:asset.nodes)
         if (!node.name.starts_with(deferredNodePrefix))
             for (const auto meshIndex:node.meshes) deferred.at(meshIndex)=false;
     try {
         const auto materials = uploadMaterials(renderer,asset,textures,textureStorage);
+        asset.images.clear(); // Renderer now owns the texture data. Release CPU pixels before remapping.
         for (size_t i = 0; i < asset.nodes.size(); ++i) {
             for (const auto meshIndex : asset.nodes[i].meshes) {
                 auto &source = asset.meshes.at(meshIndex);
-                auto &mesh = meshes.at(meshIndex);
-                if (!mesh.value) {
-                    if (deferred.at(meshIndex))
-                        mesh = source.indices.empty() ? renderer.stageMesh(std::move(source.vertices))
-                            : renderer.stageIndexedMesh(std::move(source.vertices),std::move(source.indices));
-                    else
-                        mesh = source.indices.empty() ? renderer.createMesh(source.vertices)
-                            : renderer.createIndexedMesh(source.vertices,source.indices);
+                auto &range = ranges.at(meshIndex);
+                if (!range.count) {
+                    range.first = meshes.size();
+                    const bool staged = deferred.at(meshIndex);
+                    // Native, already-calibrated GLBs can also exceed the
+                    // immediate renderer's per-draw vertex or index limits.
+                    const bool splitResident = !source.indices.empty() &&
+                        (source.vertices.size() > 1000000u || source.indices.size() > 3000000u);
+                    if (staged || splitResident) {
+                        detail::stageRigidTriangles(source, [&](std::vector<gfx::Vertex>&& vertices,
+                                                                std::vector<unsigned>&& indices) {
+                            // Reserve the ownership slot before creating the GPU handle.
+                            auto& handle = meshes.emplace_back();
+                            if (!staged)
+                                handle = renderer.createIndexedMesh(vertices, indices);
+                            else
+                                handle = indices.empty() ? renderer.stageMesh(std::move(vertices))
+                                    : renderer.stageIndexedMesh(std::move(vertices), std::move(indices));
+                        });
+                    } else {
+                        auto& handle = meshes.emplace_back();
+                        handle = source.indices.empty() ? renderer.createMesh(source.vertices)
+                            : renderer.createIndexedMesh(source.vertices, source.indices);
+                    }
+                    range.count = meshes.size() - range.first;
+                    // Large split inputs are no longer needed, even for instanced nodes.
+                    source.vertices = std::vector<gfx::Vertex>{};
+                    source.indices = std::vector<unsigned>{};
                 }
                 const auto material = source.material;
-                parts_.push_back({asset.nodes[i].name,
-                                  material < 0 ? std::string{} : asset.materials.at(material).name,
-                                  mesh, material < 0 ? gfx::Material{} : materials.at(material), pose[i]});
+                for (std::size_t batch = 0; batch < range.count; ++batch)
+                    parts_.push_back({asset.nodes[i].name,
+                                      material < 0 ? std::string{} : asset.materials.at(material).name,
+                                      meshes[range.first + batch],
+                                      material < 0 ? gfx::Material{} : materials.at(material), pose[i], batch != 0});
             }
         }
     } catch (...) {

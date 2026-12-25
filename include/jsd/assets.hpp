@@ -75,6 +75,9 @@ struct RigidModelPart {
     gfx::MeshId mesh;
     gfx::Material material;
     Mat4 transform;
+    // Subsequent upload batches of the same original primitive are
+    // contiguous and share its transform, material and motion history.
+    bool continuation = false;
 };
 enum class RigidTextureStorage { Rgba, Compressed };
 

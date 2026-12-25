@@ -1,4 +1,4 @@
-# JSD Game Engine 0.5.157
+# JSD Game Engine 0.5.158
 
 The OpenGL frame coordinator lives in `src/pipeline.cpp`. Its render targets,
 draw preparation, scene passes, resolve and readback are in `src/gl`. The
@@ -122,6 +122,8 @@ Set `Environment::speedEffects` for radial zoom blur and animated peripheral str
 Version 0.5.76 resolves residual edges at display resolution after temporal accumulation so a settled camera retains edge smoothing. `Renderer::captureRgba()` reads the finished scene before queued UI when called between `render()` and `end()`.
 
 Version 0.5.74 holds temporal projection samples steady once the camera settles. Moving objects continue to use temporal reprojection. Virtual materials blend across mip boundaries when their fine pages are resident and retain the existing asynchronous feedback budget.
+
+JSD 0.5.158 splits oversized deferred rigid primitives at triangle boundaries before staging. Each upload fits 3 MiB including vertex and index data. Consecutive parts marked `continuation` share the preceding primitive's material, transform and motion identity. Request and draw every batch. The per-frame staging and residency budgets are unchanged.
 
 Rigid glTF models can defer a named detail level through the optional node prefix passed to `GpuRigidModel`. `Renderer::stageIndexedMesh` retains the shared vertex and triangle buffers and uploads both under the mesh streaming budget. Request the detail meshes before drawing, and submit a complete resident detail level while they upload. Primitives shared with resident nodes stay resident from model load.
 

@@ -8,7 +8,7 @@
 
 namespace jsd {
 inline constexpr std::size_t defaultAssetBytes=128u*1024u*1024u;
-inline constexpr std::size_t largeGlbBytes=256u*1024u*1024u;
+inline constexpr std::size_t largeGlbBytes=1024u*1024u*1024u;
 using AssetPackageTag=std::array<char,8>;
 
 struct AssetReadStatistics {
