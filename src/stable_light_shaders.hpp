@@ -78,25 +78,30 @@ uniform vec3 cameraEye;
 uniform float planeHeight;
 )GLSL")+lighting::surfaceFlags+R"GLSL(
 vec3 applyPlanar(vec3 fallback,float depth,float d,vec3 n,vec4 material,vec4 base,float coatRough){
- if(usePlanar==0||!unpackPlanar(material.a)||d>140.)return fallback;
+ if(usePlanar==0||!unpackPlanar(material.a)||d>180.)return fallback;
  vec4 point=sceneInvVP*vec4(texcoord*2.-1.,depth*2.-1.,1.);
  vec3 position=point.xyz/point.w;
  vec3 v=normalize(cameraEye-position);
- // At steep angles the waves move the reflection less than at grazing angles.
- vec2 displacement=n.xz*(.018*min(d,85.)+.04);
+ // Limit distortion in metres. Gradually return to the mean plane when
+ // small ripples become subpixel, keeping far silhouettes continuous.
+ float nv=clamp(dot(n,v),0.,1.);
+ float horizon=1.-nv;
+ float ripple=(.008+.017*horizon)*(1.-.78*smoothstep(29.,137.,d));
+ vec2 displacement=n.xz*(ripple*min(d,88.)+.032);
  vec4 mirror=planarVP*vec4(position.x+displacement.x,planeHeight,position.z+displacement.y,1.);
  if(mirror.w<=0.)return fallback;
  vec2 uv=mirror.xy/mirror.w*.5+.5;
  float edge=min(min(uv.x,uv.y),1.-max(uv.x,uv.y));
- float blend=smoothstep(.008,.079,edge)*(1.-smoothstep(90.,140.,d));
+ float blend=smoothstep(.012,.085,edge)*(1.-smoothstep(109.,180.,d));
  if(blend<=0.)return fallback;
- float grazing=pow(1.-clamp(dot(n,v),0.,1.),5.);
- vec3 f0=mix(vec3(.028),base.rgb,material.g);
- float coat=(.04+.96*grazing)*base.a;
+ float grazing=pow(horizon,5.);
+ vec3 f0=mix(vec3(.0204),base.rgb,material.g);
+ float coat=(.0204+.9796*grazing)*base.a;
  float rough=mix(material.r,coatRough,base.a*.72);
  // Convert the roughness footprint to an equivalent box width in texels.
  // Filtering successive levels avoids a repeated five-image ghost at glancing angles.
- float footprint=max(1.,2.4*(.32+rough*rough*7.));
+ float captureScale=clamp(float(textureSize(planarMap,0).y)/360.,.55,1.5);
+ float footprint=max(1.,captureScale*(.85+rough*rough*15.+.72*horizon*horizon));
  vec3 radiance=textureLod(planarMap,uv,log2(footprint)).rgb;
  vec3 reflected=radiance*mix(f0+(1.-f0)*grazing,vec3(1),coat);
  return mix(fallback,reflected*unpackIndirectSpecular(material.a),blend);

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #if defined(__SSE2__) || defined(_M_X64)
@@ -73,7 +74,7 @@ Instance packInstance(const auto& impl,const Candidate& candidate,std::span<cons
         (m.surfaceUV?8u:0u)|(m.interiorDepthMetres>0.f && !lowest?16u:0u)|(std::min(anisotropy,4u)<<5u)|
         (m.windWeightFromAlpha?1024u:0u)|(m.surfaceWaterFilm?2048u:0u)|
         (m.surfaceWaterFilm && settings.reflections==Quality::Ultra?4096u:0u)|(m.celShaded?8192u:0u)|
-        (m.probeReflectionsOnly?16384u:0u);
+        (m.probeReflectionsOnly?16384u:0u)|(m.planarReflection?32768u:0u);
     Uint4 damage{};
     if (draw.surfaceDamage.marks.value && draw.surfaceDamage.marks.value<=marks.size())
         damage=marks[draw.surfaceDamage.marks.value-1];
@@ -112,7 +113,8 @@ Instance packInstance(const auto& impl,const Candidate& candidate,std::span<cons
         tire,
         {(!lowest && m.alphaMode==AlphaMode::Opaque && m.projection==TextureProjection::UV &&
               m.interiorDepthMetres==0.f)?m.parallaxDepthMetres:0.f,
-            lowest?0.f:m.anisotropy,lowest?0.f:m.thinTransmission,m.subsurfaceRadius},
+            lowest?0.f:m.anisotropy,lowest?0.f:std::max(m.thinTransmission,
+                impl.report.requested.subsurfaceScattering==Quality::Off?0.f:m.subsurface),m.subsurfaceRadius},
         color4(m.subsurfaceColor,decals && m.receivesTireDecals && m.alphaMode==AlphaMode::Opaque?1.f:0.f),
         {textureIndex(sceneTexture(impl,m.albedoTexture)),textureIndex(normal),
             lowest?noIndex:textureIndex(sceneTexture(impl,m.ormTexture)),textureIndex(sceneTexture(impl,m.emissiveTexture))},
@@ -424,6 +426,13 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
         frame.sceneFeatures[1]=static_cast<unsigned>(settings.shadows);
     if (!preview && !settings.wireframe)
         frame.reflectionOptions[0]=static_cast<unsigned>(settings.reflections);
+    // The projected mirror uses spare frame constants. No per-water draw
+    // allocations or additional scene colour copies are required.
+    if (!preview && env.reflectionPlaneHeight && std::isfinite(*env.reflectionPlaneHeight) &&
+        camera.position.y>*env.reflectionPlaneHeight+.18f) {
+        frame.localReflectionHeight[1]=*env.reflectionPlaneHeight;
+        frame.localReflectionHeight[2]=1.f;
+    }
     if (frame.reflectionOptions[0]>=static_cast<unsigned>(Quality::Medium) && env.useReflectionGeometry) {
         const auto& local=impl.localReflections;
         if (const auto texture=impl.textures.find(local.image.value);texture!=impl.textures.end()) {

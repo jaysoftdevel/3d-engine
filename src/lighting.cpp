@@ -288,7 +288,10 @@ void Renderer::Impl::updateProbe(){
   auto cube=[&](int edge,int levels){unsigned t;gl.GenTextures(1,&t);gl.BindTexture(0x8513,t);
    for(int mip=0;mip<levels;mip++)for(int face=0;face<6;face++)gl.TexImage2D(0x8515+face,mip,GL_RGBA16F,std::max(1,edge>>mip),std::max(1,edge>>mip),0,GL_RGBA,GL_FLOAT,nullptr);
    gl.TexParameteri(0x8513,GL_TEXTURE_MIN_FILTER,levels>1?0x2703:GL_LINEAR);gl.TexParameteri(0x8513,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-   for(auto e:{0x2802,0x2803,0x8072})gl.TexParameteri(0x8513,e,GL_CLAMP_TO_EDGE);gl.TexParameteri(0x8513,0x813D,levels-1);return t;};
+   for(auto e:{0x2802,0x2803,0x8072}) gl.TexParameteri(0x8513,e,GL_CLAMP_TO_EDGE);
+   gl.TexParameteri(0x8513,0x813D,levels-1);
+   return t;
+  };
   p.raw=cube(size,mips);p.specular=cube(size,mips);p.irradiance=cube(16,1);p.pendingSpecular=cube(size,mips);p.pendingIrradiance=cube(16,1);
   gl.GenFramebuffers(1,&p.fbo);gl.GenRenderbuffers(1,&p.depth);gl.BindRenderbuffer(0x8D41,p.depth);gl.RenderbufferStorage(0x8D41,0x81A6,size,size);
  }
@@ -341,7 +344,7 @@ std::optional<Renderer::Impl::PlanarView> Renderer::Impl::planarView(float farDi
     const float moved=distance(camera.position,planar.camera.position);
     const float aligned=dot(camera.direction,planar.camera.direction);
     const float fovChange=std::abs(camera.fovDegrees-planar.camera.fovDegrees);
-    const bool reusable=planar.ready && planar.plane==plane && moved<5.f && aligned>.972f && fovChange<4.f;
+    const bool reusable=planar.ready && planar.plane==plane && moved<2.8f && aligned>.993f && fovChange<1.6f;
     if (reusable && (age<2u || (age<8u && moved<.25f && aligned>.9998f && fovChange<.16f))) {
         PlanarView cached{};
         cached.reuse=true;
@@ -351,7 +354,7 @@ std::optional<Renderer::Impl::PlanarView> Renderer::Impl::planarView(float farDi
     reflected.position.y=2.f*plane-camera.position.y;
     reflected.direction.y=-camera.direction.y;
     const auto mirrorView=lookAt(reflected.position,reflected.position+reflected.direction);
-    const float reach=std::min(farDistance,185.f);
+    const float reach=std::min(farDistance,220.f);
     if (reach<=camera.nearPlane) return {};
     auto mirrorProjection=perspective(camera.fovDegrees*pi/180.f,float(outputWidth)/outputHeight,
         camera.nearPlane,reach);

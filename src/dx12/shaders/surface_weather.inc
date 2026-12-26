@@ -113,6 +113,39 @@ struct WaterFilm {
 };
 
 // Alpha below unity on opaque road vertices stores local drainage and shelter.
+// An extra broad sky lobe on polished substrates. The fifth power is the
+// grazing part of Schlick, bounded by the authored coating and metal coverage.
+// Do not use weather-generated clearcoat here: a wet road is not lacquer.
+float skyRim(float cosine, float metal, float resin, float rough) {
+    float edge = 1.0 - clamp(cosine, 0.0, 1.0);
+    float edge2 = edge * edge;
+    float finishWeight = clamp(max(metal, resin), 0.0, 1.0);
+    return 0.125 * edge2 * edge2 * edge * finishWeight * (1.0 - smoothstep(0.18, 0.74, rough));
+}
+
+// Estimate the shallow receiver from the refracted sightline, then project
+// toward the refracted sun. A moving, warped interference pattern approximates
+// the concentrated light on that bed without a second geometry pass.
+// Returns a linear response to incident sunlight. Caller applies visibility.
+JSD_WEATHER_VECTOR shallowCaustic(JSD_WEATHER_VECTOR pos, JSD_WEATHER_VECTOR towardEye,
+    JSD_WEATHER_VECTOR toSun, float seconds, float pixelWidth, float waves) {
+    float visibility = smoothstep(0.05, 0.38, toSun.y) * smoothstep(0.035, 0.42, towardEye.y)
+        * smoothstep(0.02, 0.50, waves) * (1.0 - smoothstep(0.036, 0.145, pixelWidth));
+    if (visibility <= 0.0) return JSD_WEATHER_VECTOR(0.0, 0.0, 0.0);
+    // Snell horizontal displacement at 0.85 m depth, n_water = 1.333.
+    float eyeShift = 0.85 / sqrt(0.777 + towardEye.y * towardEye.y);
+    float sunShift = 0.85 / sqrt(0.777 + toSun.y * toSun.y);
+    float x = pos.x - towardEye.x * eyeShift + toSun.x * sunShift;
+    float z = pos.z - towardEye.z * eyeShift + toSun.z * sunShift;
+    JSD_WEATHER_VECTOR warp = pavementNoise(x * 0.88 + 0.12 * seconds, z * 0.88 - 0.09 * seconds);
+    float a = 4.7*x + 2.3*z + 1.75*warp.x + 0.74*seconds;
+    float b = 4.1*z - 3.2*x + 2.10*warp.y - 0.52*seconds;
+    float folds = abs(sin(a + 0.87*sin(b)) + 0.83*sin(b + 0.94*cos(a)) + 0.69*warp.z);
+    float width = 0.105 + 3.4*pixelWidth;
+    float focus = (1.0 - smoothstep(0.0, width, folds)) * (0.105 / width);
+    return JSD_WEATHER_VECTOR(0.045, 0.139, 0.122) * (visibility * focus * (0.79 + 0.4*warp.z));
+}
+
 float pavementRetention(float material, float collection) {
     float influence = 1.0 - smoothstep(0.975, 1.0, collection);
     float field = clamp(material*0.68 + collection*0.56 - 0.095, 0.0, 1.0);

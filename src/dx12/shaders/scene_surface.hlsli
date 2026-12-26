@@ -192,11 +192,13 @@ float3 surfaceReflectance(float3 n, float3 coatNormal, float3 uvTangent, float a
     return substrateDiffuse * diffuseTransmission + substrateSpecular * transmitted * transmitted + topSpecular;
 }
 
-float3 thinScatter(Instance d, float facing, float3 base) {
+float3 thinScatter(Instance d, float facing, float3 base, float backLight) {
     [branch] if (d.optics.z <= 0.0) return 0.0;
     float scatter = smoothstep(-0.50, 0.24, facing) * (1.0 - smoothstep(0.08, 0.70, facing));
     float path = 0.0032 / max(0.28, abs(facing));
-    float3 tint = d.transmission.rgb * exp(-path / (d.optics.w * float3(1.7, 0.84, 0.50)));
+    float through = saturate(0.2 - facing) * (0.48 + 0.52 * smoothstep(0.02, 0.92, backLight));
+    scatter += (1.0 - scatter) * through;
+    float3 tint = d.transmission.rgb * exp(-path / (max(0.0005, d.optics.w) * float3(1.7, 0.84, 0.50)));
     return tint * d.optics.z * scatter * (0.034 + 0.066 * sqrt(saturate(dot(base, float3(0.2126, 0.7152, 0.0722)))));
 }
 float treadDecal(SceneVertex input, float3 normal, float enabled) {
@@ -440,14 +442,26 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     if (detailedFilm) indirect *= pavementReflection(d.coating.z, film.pooling);
     else indirect *= 1.0 + 0.36 * max(metallic, coat);
     float3 reflected = 0;
-    float3 receiverNormal = normal;
+    // Stabilize the direction used by both the environment estimate and its
+    // screen/world ray correction. Preserve local wave normals for sun and lamps.
+    float3 reflectedBase = normal;
+    float3 reflectedCoat = coatNormal;
+    bool usePlane = (d.modes.w & 32768u) != 0u && localReflectionHeight.z > 0.5;
+    if (usePlane) {
+        float planarRange = length(delta);
+        float flatten = (0.25 + 0.60 * smoothstep(0.015, 0.15, wetFootprint))
+            * (1.0 - smoothstep(109.0, 180.0, planarRange));
+        reflectedBase = normalizeOr(lerp(normal, float3(0,1,0), flatten), normal);
+        reflectedCoat = normalizeOr(lerp(coatNormal, float3(0,1,0), flatten), coatNormal);
+    }
+    float3 receiverNormal = reflectedBase;
     float receiverRoughness = rough;
     float3 receiverResponse = 0.0;
     // Keep the environment lobe on probe-only materials. An empty packed
     // response also terminates the screen/ray correction before a trace.
     bool traceSurface = CaptureReflection && !Cutout && d.glass.w <= 0.0 && (d.modes.w & 16384u) == 0;
     [branch] if (glass || indirect != 0.0) {
-        ReflectionRay ray = reflectionRay(reflect(-view, normal));
+        ReflectionRay ray = reflectionRay(reflect(-view, reflectedBase));
         reflected = environmentReflection(ray, rough);
         [branch] if (!glass && indirect != 0.0) {
             float3 f0 = lerp(0.04, baseLinear, metallic);
@@ -461,7 +475,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
                 float coatF0 = lerp(0.04, 0.0204, film.pooling);
                 float coatF = coatF0 + (1.0 - coatF0) * pow(1.0 - coatFacing, 5.0);
                 float coatRoughness = max(sqrt(coatAlpha), rough * 0.35);
-                ReflectionRay coatRay = reflectionRay(reflect(-view, coatNormal));
+                ReflectionRay coatRay = reflectionRay(reflect(-view, reflectedCoat));
                 float coatWeight = coat * coatF;
                 float through = 1.0 - coatWeight;
                 if (!detailedFilm) through *= through;
@@ -472,12 +486,13 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
                     receiverResponse *= through;
                     float share = coatResponse / max(0.001, coatResponse +
                         dot(receiverResponse, float3(0.2126, 0.7152, 0.0722)));
-                    receiverNormal = normalizeOr(lerp(normal, coatNormal, share), normal);
+                    receiverNormal = normalizeOr(lerp(reflectedBase, reflectedCoat, share), reflectedBase);
                     receiverRoughness = lerp(rough, coatRoughness, share);
                     receiverResponse += coatResponse;
                 }
             }
-            irradiance += coatedReflection * indirect;
+            float rim = skyRim(facing, metallic, d.coating.x, rough);
+            irradiance += (coatedReflection + ambient * rim) * indirect;
         }
     }
     [branch] if (sunColorIntensity.a != 0.0 && (dot(normal, sunDirection.xyz) > -d.mapping.z * 0.6 || d.optics.z > 0.0)) {
@@ -503,7 +518,10 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
             coat, saturate(coatAlpha + sunVariance), d.mapping.z, pavementPool);
         sunResponse += solarGlint(normal, coatNormal, view, sunDirection.xyz, roughAlpha, metallic,
             coat, coatAlpha, glass ? 1.0 : pane, sunDirection.w);
-        sunResponse += thinScatter(d, dot(normal, sunDirection.xyz), baseLinear);
+        sunResponse += thinScatter(d, dot(normal, sunDirection.xyz), baseLinear,
+            dot(-sunDirection.xyz, view)) * (1.0 - metallic);
+        if (d.movement.z == 1.0)
+            sunResponse += shallowCaustic(input.world, view, sunDirection.xyz, eyeTime.w, wetFootprint, d.movement.y);
         irradiance += sunResponse * sunColorIntensity.rgb * sunColorIntensity.a * shadowFactor;
     }
     float2 lightPixel = input.position.xy - temporalOptions.xy * sourceSize.xy;
@@ -559,7 +577,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         float3 response = surfaceReflectance(normal, coatNormal, uvTangent, d.optics.y, view, towards, highlight,
             baseLinear, metallic, saturate(roughAlpha + sourceVariance), coat,
             saturate(coatAlpha + sourceVariance), d.mapping.z, pavementPool);
-        response += thinScatter(d, facing, baseLinear);
+        response += thinScatter(d, facing, baseLinear, dot(-towards, view)) * (1.0 - metallic);
         irradiance += response * light.colorIntensity.rgb * light.colorIntensity.a * weight;
     }
     float3 emitted = d.emission.rgb;
@@ -599,6 +617,8 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     }
     reflectionSurface = CaptureReflection ? packReflectionSurface(receiverNormal, receiverRoughness,
         receiverResponse * indirect) : uint2(0, 0);
+    // Each Fresnel channel uses 10 bits. Preserve zero as the no-trace sentinel.
+    if (CaptureReflection && usePlane && reflectionSurface.y != 0u) reflectionSurface.y |= 0x40000000u;
     return float4(applyFog(max(irradiance, 0), input.world, length(delta)), finalAlpha);
 }
 

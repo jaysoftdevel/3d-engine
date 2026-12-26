@@ -495,6 +495,13 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
         float light = dot(exposed, float3(.2126,.7152,.0722));
         float3 graded = max(0.0, lerp(light.xxx, exposed, outputOptions.z));
         graded *= pow(max(.001, light / .18), clamp(outputOptions.y - 1.0, -.35, .35));
+        if ((displayModes.x & 255u) == 0u) {
+            // Share the SDR ACES toe and chromatic reference. Normalize at
+            // diffuse white and retain linear headroom for PQ highlights.
+            float reference = acesReference(graded, dot(graded, float3(.2126,.7152,.0722)), outputOptions.z);
+            float shoulder = displayTone(reference, 0) / max(0.00001, reference * displayTone(1.0, 0));
+            graded *= lerp(1.0, shoulder, 0.26);
+        }
         float3 nits = graded * 255.0;
         float peak = max(nits.x, max(nits.y, nits.z));
         return float4(jsdPQ(nits / (1.0 + peak * .001)), 1.0);

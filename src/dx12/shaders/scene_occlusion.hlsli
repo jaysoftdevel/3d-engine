@@ -30,6 +30,9 @@ float4 occlusionSample(float2 uv, float2 position) {
     normal *= dot(normal, view) < 0.0 ? -1.0 : 1.0;
     float radius = lerp(0.85, 1.40, smoothstep(3.0, 35.0, metres));
     float pixels = clamp(radius / max(0.001, metres * rightVector.w), 2.0, 56.0);
+    // A fixed world offset floats contacts up close and self-occludes
+    // distant sloping surfaces. Follow the projected depth texel instead.
+    float aoBias = clamp(0.006 + 0.42 * metres * rightVector.w, 0.008, 0.032);
     // Opposed samples share a slice. Project the normal onto the view
     // slice and integrate cosine-weighted visibility between its horizons.
     uint slices = occlusionResources.x >= 3u ? 3u : 2u;
@@ -62,7 +65,7 @@ float4 occlusionSample(float2 uv, float2 position) {
                 int2 tap = reflectionTexel(q);
                 float z = depth.Load(int3(tap,0));
                 if (z<=0.0) continue;
-                float3 dp = aoPosition(tap,z)-world-normal*.017;
+                float3 dp = aoPosition(tap,z)-world-normal*aoBias;
                 if (dot(dp,normal) <= 0.0) continue;
                 float dist = length(dp);
                 float h = dot(dp,view)/max(.001,dist);
@@ -88,10 +91,13 @@ float4 occlusionSample(float2 uv, float2 position) {
         if (motion.z > 0.0 && reflectionBorder(previousUv) > 0.0) {
             Texture2D<float4> samples = ResourceDescriptorHeap[occlusionResources.z];
             float2 prior = samples.SampleLevel(clampSampler, previousUv, 0).rg;
-            float limit = 0.10 + 0.025 * motion.z;
+            // Moving silhouettes have poor depth history even when a nearby
+            // lane or wall passes the depth check. Fade trust in pixel units.
+            float moving = smoothstep(1.5, 18.0, length(motion.xy * sourceSize.xy));
+            float limit = (0.045 + 0.018 * motion.z) * lerp(1.0, 0.62, moving);
             float trust = 1.0 - smoothstep(limit * 0.58, limit, abs(prior.y - motion.z));
             float clipped = clamp(prior.x, ao - 0.075, ao + 0.075);
-            ao = lerp(ao, clipped, 0.76 * trust);
+            ao = lerp(ao, clipped, lerp(0.76, 0.42, moving) * trust);
         }
     }
     return float4(ao, metres, 0, 1);

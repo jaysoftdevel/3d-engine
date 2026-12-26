@@ -28,7 +28,7 @@ struct Frame {
 struct Instance {
     Mat4 model,normal;
     Float4 albedo,emission,finish,features,options,car,movement;
-    Float4 optics,weather;
+    Float4 optics,weather,scatterTint;
 };
 struct DamageMark { Float4 centerRadius,offsetAbrasion,travelCrumple; };
 struct Lamp { Float4 positionRadius,colorIntensity,directionCone,shape; };

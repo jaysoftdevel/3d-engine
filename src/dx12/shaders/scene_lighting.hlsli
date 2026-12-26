@@ -48,6 +48,8 @@ float contactSun(Texture2D<float> depth, float2 texels, float z, float2 gradient
             // to measure blocker distance and soften only separated edges.
             float4 gap = max(0.0, (reference - depths) / filter.z);
             float4 support = smoothstep(0.18, 0.46, gap) / (1.0 + gap * (0.18 * filter.w));
+            // Fade out blockers before the 4x4 gather footprint advances.
+            support *= 1.0 - smoothstep(1.0, 4.0, dx * dx + dy * dy);
             depthSum += dot(gap, support);
             blockers += dot(support, float4(1, 1, 1, 1));
         }
@@ -119,11 +121,11 @@ float sampleSunShadow(float3 world, float3 normal, float grazing, float4x4 proje
     // A tyre touching asphalt has no optical penumbra. A distant deck
     // casts a broader one determined by its actual separation from the road.
     float width = blockerTexels * tan(sunDirection.w);
-    [branch] if (penumbraQuality >= 3u && width > 0.38 && lit > 0.002 && lit < 0.998) {
+    [branch] if (penumbraQuality >= 3u && width > 0.30 && lit > 0.002 && lit < 0.998) {
         float radius = min(penumbraQuality >= 4u ? 4.0 : 3.0, sqrt(1.0 + width * width));
         float border = smoothstep(radius + 0.5, radius + 1.5, edge / filter.x);
-        float coverage = smoothstep(0.002, 0.20, min(lit, 1.0 - lit));
-        float blend = smoothstep(0.38, 2.08, width) * coverage * border;
+        float coverage = smoothstep(0.002, 0.08, min(lit, 1.0 - lit));
+        float blend = smoothstep(0.30, 1.78, width) * coverage * border;
         lit = lerp(lit, wideSunDisc(depth, uv, z, gradient, radius * filter.x), blend);
     }
     return lerp(1.0, lit, filter.y);

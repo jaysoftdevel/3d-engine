@@ -67,7 +67,61 @@ inline Color sampleRamp(Pair p){ return {p.x,p.y,.91f}; }
 #undef JSD_LENS_UV
 #undef JSD_LENS_COLOR
 
+// Exercise the actual transfer and bloom source with the same RGB helpers.
+inline Color clamp(Color c,float lo,float hi){ return {clamp(c.x,lo,hi),clamp(c.y,lo,hi),clamp(c.z,lo,hi)}; }
+inline Color step(float k,Color c){ return {float(c.x>=k),float(c.y>=k),float(c.z>=k)}; }
+inline Color pow(Color c,Color p){ return {std::pow(c.x,p.x),std::pow(c.y,p.y),std::pow(c.z,p.z)}; }
+#define r x
+#define g y
+#define b z
+#define JSD_DISPLAY_RGB Color
+#define JSD_DISPLAY_TEXT(...) __VA_ARGS__
+#include "../src/dx12/shaders/display_transfer.inc"
+#undef JSD_DISPLAY_TEXT
+#undef JSD_DISPLAY_RGB
+#define JSD_BLOOM_RGB Color
+#define JSD_BLOOM_TEXT(...) __VA_ARGS__
+#include "../src/dx12/shaders/bloom_threshold.inc"
+#undef JSD_BLOOM_TEXT
+#undef JSD_BLOOM_RGB
+#undef b
+#undef g
+#undef r
+
+inline bool checkDisplay(){
+    if(!(displayTone(0.f,0)==0.f && abs(displayTone(.18f,0)-.266899f)<1e-5f &&
+            abs(displayTone(1.f,0)-.803797f)<1e-5f)){
+        std::cerr<<"ACES black, middle grey or diffuse white changed\n";
+        return false;
+    }
+    float previous=0;
+    for(int i=-160;i<=160;++i){
+        const float input=std::exp2(i*.1f);
+        const auto gray=sceneToDisplay(Color(input),0,1,1,1,0,Color(0),0);
+        if(!(gray.x>=previous-1e-6f && gray.x<=1.f && abs(gray.z-gray.x)<1e-5f && abs(gray.y-gray.x)<1e-5f)){
+            std::cerr<<"Neutral ACES ramp failed at "<<input<<'\n';
+            return false;
+        }
+        previous=gray.x;
+        for(float threshold:{0.f,.1f,1.f,2.f}){
+            const auto halo=bloomHighlight(Color(input,input*.25f,0),1,threshold);
+            if(!(halo.x>=0 && halo.x<=input && abs(halo.y-halo.x*.25f)<1e-6f && halo.z==0)){
+                std::cerr<<"Bloom added energy or changed hue at "<<input<<'\n';
+                return false;
+            }
+        }
+    }
+    const auto lamp=sceneToDisplay(Color(32,0,0),0,1,1,1,0,Color(0),0);
+    if(!(lamp.x>lamp.y+.5f && bloomHighlight(Color(.6f,0,0),1,1).x>0 &&
+            bloomHighlight(Color(.6f),1,1).x==0)){
+        std::cerr<<"LED colour or selective bloom onset lost\n";
+        return false;
+    }
+    return true;
+}
+
 inline bool run() {
+    if(!checkDisplay())return false;
     for(int q=0;q<5;++q){
         const auto lit=lensDiffusion({.72f,.24f},{1.f/1280,1.f/720},float(q));
         if(!(abs(lit.x-.72f)<1e-6f && abs(lit.y-.24f)<1e-6f && abs(lit.z-.91f)<1e-6f)){

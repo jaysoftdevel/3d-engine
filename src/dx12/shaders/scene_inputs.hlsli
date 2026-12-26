@@ -87,7 +87,7 @@ cbuffer Frame : register(b0) {
     uint4 shadowResources;     // far sun SRV, near penumbra, driving budget tier, maximum SSR steps
     uint4 localReflectionResources; // atlas SRV and grid dimensions
     float4 localReflectionGrid;    // world XZ origin, spacing and minimum probe height
-    float4 localReflectionHeight;  // encoded height range
+    float4 localReflectionHeight;  // encoded height range, horizontal mirror height, mirror enabled
     float4 moonDirectionRadius;
     float4 celestialOptions;      // moon intensity, authored solar disc, star seed
     float4 starBasisX, starBasisY, starBasisZ;

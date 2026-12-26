@@ -336,6 +336,7 @@ const int alphaMode=0;
 uniform int alphaMode;
 #endif
 uniform int celShaded;
+uniform int waterMotion;uniform float waveStrength;
 uniform float compactClearcoat,wetness,indirectSpecular,clearcoatRoughness,rainIntensity,rainFilmTime;
 uniform samplerCube environmentMap;
 uniform int iblEnabled;
@@ -410,6 +411,9 @@ void main(){
  }
  base.rgb=layeredPigment(base.rgb,pm,min(coat,compactClearcoat),pr,dot(n,v));
  vec3 lit=base.rgb*hemiLight*(1.-.47*pm);
+ float waterPixel=max(length(dFdx(P)),length(dFdy(P)));
+ if(waterMotion==1 && sunIntensity>0.)
+  lit+=shallowCaustic(P,v,sunRay,rainFilmTime,waterPixel,waveStrength)*sunColor*sunIntensity;
  if(sunIntensity>0.)lit+=shade(base.rgb,n,v,sunRay,sunRay,pr,pm,diffuseWrap)*sunColor*sunIntensity;
 if(localLightCount>0){
  uvec2 range=clusterLights(1./gl_FragCoord.w);
@@ -463,7 +467,8 @@ if(alphaMode<2 && (coat>.001 || pm>.12)){
  float metal=pm*gloss*gloss;
  vec3 hemi=compactReflection(ray,mix(pr,coatRough,coat));
  float weight=clamp((coat*indirectSpecular)*fresnel+metal*(.18+.48*fresnel),0.,.83);
- lit=lit*(1.-weight)+hemi*weight;
+ float rim=skyRim(dot(n,v),pm,compactClearcoat,pr)*clamp(indirectSpecular,0.,1.);
+ lit=mix(lit,hemi,weight+(1.-weight)*rim);
 }
 if(celShaded!=0){
     vec3 inkBase=base.rgb;
@@ -605,6 +610,7 @@ vec4 mappedFiltered(sampler2D map,float footprint){
 }
 vec4 mapped(sampler2D map){return mappedFiltered(map,1.);}
 )GLSL" + virtualTextureCode + proceduralSurfaceCode + lighting::shadows + lighting::probes + lighting::ambient + lighting::surfaceFlags + lighting::reflectance + lighting::layers + lighting::emitterShape + lighting::lightClusters + lighting::direct + panelScratches + R"GLSL(
+uniform int waterMotion;uniform float waveStrength;
 uniform float subsurface,subsurfaceRadius;uniform vec3 subsurfaceColor;
 uniform int rtShadows;uniform sampler2D rtShadowMask;
 float treadDecal(vec3 n) {
@@ -813,6 +819,12 @@ base=layeredPigment(base,metal,min(clearcoat,coatAmount),r,dot(n,v));
 base*=glazingTransmission(pane,clamp(dot(reflectionNormal,v),0.,1.));
 vec3 lit=glass?base*mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.38:
  deferIndirect!=0?vec3(0):indirectLighting(base,reflectionNormal,v,r,metal,P,orm.r,coatAmount,coatRoughness,environmentResponse,false,probeReflectionsOnly!=0);
+// Evaluate derivatives before the material-dependent branch.
+float waterPixel=max(length(dFdx(P)),length(dFdy(P)))*shadingFootprint;
+if(!glass){
+ float rim=skyRim(dot(reflectionNormal,v),metal,clearcoat,r);
+ lit+=skyColor*ambientIntensity*(rim*clamp(indirectSpecular*orm.r,0.,1.)*clamp(.65+.35*reflectionNormal.y,0.,1.));
+}
 if(sunIntensity!=0.){
  vec3 l=normalize(sun);
  float sunVisibility=0.;
@@ -831,20 +843,25 @@ if(sunIntensity!=0.){
   float glint=solarGlint(n,coatNormal,v,l,r*r,metal,coatAmount,coatRoughness*coatRoughness,
                          glass?1.:pane,sunAngularRadius);
   lit+=(layeredBrdf(base,n,v,l,r,metal,diffuseWrap,.46*sunAngularRadius)+glint)*sunColor*sunIntensity*visibility;
+  if(waterMotion==1)
+   lit+=shallowCaustic(P,v,l,rainFilmTime,waterPixel,waveStrength)*sunColor*sunIntensity*visibility;
   sunVisibility=visibility;
  }
  if(subsurface>0.){
   float facing=dot(n,l);
   // Wrap energy past the Lambert cutoff takes on the scattering tint; shadowed parts keep their terminator.
   float wrapped=max(0.,(facing+.35)/1.35)-max(facing,0.);
-  vec3 scattered=subsurfaceColor*wrapped*max(sunVisibility,.15*step(.001,wrapped));
+  vec3 scattered=subsurfaceColor*wrapped*sunVisibility;
   // Light crossing a thin part leaves through the far side, attenuated more strongly in the shorter wavelengths.
   vec3 transmitted=vec3(0);
   if(facing<.2){
    float thickness=max(sunThickness(n),.004);
-   transmitted=subsurfaceColor*exp(-thickness/(subsurfaceRadius*vec3(1.6,.9,.55)))*clamp(.2-facing,0.,1.);
+   float backLight=smoothstep(.02,.92,dot(-l,v));
+   float opticalPath=thickness/max(.0005,subsurfaceRadius);
+   transmitted=subsurfaceColor*exp(-opticalPath/vec3(1.6,.9,.55))*clamp(.2-facing,0.,1.)*
+    (.48+.52*backLight);
   }
-  lit+=base/3.14159265*(scattered+transmitted)*sunColor*sunIntensity*subsurface;
+  lit+=base/3.14159265*(scattered+transmitted)*sunColor*sunIntensity*subsurface*(1.-metal);
  }
 }
 vec3 local=localLighting(base,n,v,r,metal);
@@ -935,7 +952,11 @@ void main(){
  float d=texelFetch(depthMap,pixel,0).r;
  if(d>=.999999){value=1.;return;}
  vec3 p=position(center,d),n=normalize(mat3(view)*(texelFetch(normalMap,pixel,0).xyz*2.-1.));
+ if(-p.z>=75.){value=1.;return;}
  vec2 footprint=.5*projectionXY.xy*(radius/max(-p.z,.65));
+ // Resolve tyre and sill contacts close up. Increase the normal offset
+ // with the projected footprint of a depth texel to reject distant acne.
+ float aoBias=clamp(.006+radius*.42/max(2.,footprint.y*float(size.y)),.008,.032);
  // GTAO integrates the visible cosine arc between two signed horizons.
  vec3 viewDir=normalize(-p);
  if(dot(n,viewDir)<0.)n=-n;
@@ -968,7 +989,7 @@ void main(){
     ivec2 tap=ivec2(uv*vec2(size));
     float sd=texelFetch(depthMap,tap,0).r;
     if(sd>=.999999)continue;
-    vec3 dp=position((vec2(tap)+.5)/vec2(size),sd)-p-n*.017;
+    vec3 dp=position((vec2(tap)+.5)/vec2(size),sd)-p-n*aoBias;
     if(dot(dp,n)<=0.)continue;
     float dist=length(dp);
     float h=dot(dp,viewDir)/max(.001,dist);
@@ -986,7 +1007,7 @@ void main(){
   // Subtract from the unobstructed arc of this same view slice.
   obscurity+=max(0.,ca+sa*tilt-.25*(arc.x+arc.y));
  }
- value=max(1.-1.18*obscurity/float(slices),.32);
+ value=1.-min(1.18*obscurity/float(slices),.62)*(1.-smoothstep(35.,75.,-p.z));
 })GLSL";
 inline const char *aoBlur = R"GLSL(#version 460 core
 in vec2 texcoord;out float value;uniform sampler2D source,depthMap,normalMap;uniform vec2 direction;uniform vec2 depthTerms;

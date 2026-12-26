@@ -406,8 +406,9 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     if (sampleDepth <= 0.0) return 0.0;
     float roughness = float(packed.x >> 24) / 255.0;
     float receiverDepth = reflectionDepthMetres(sampleDepth);
+    bool planar = (packed.y & 0x40000000u) != 0u;
     float fade = (1.0 - smoothstep(0.43, 0.64, roughness)) *
-        (1.0 - smoothstep(84.0, 140.0, receiverDepth));
+        (1.0 - (planar ? smoothstep(109.0, 180.0, receiverDepth) : smoothstep(84.0, 140.0, receiverDepth)));
     float3 response = reflectionResponse(packed.y);
     if (shadowResources.z != 0u) {
         // Very rough dielectrics have already been shaded with a filtered
@@ -422,11 +423,31 @@ float4 screenReflectionPs(ScreenVertex input) : SV_Target {
     float3 normal = reflectionNormal(packed.x);
     float3 incoming = normalizeOr(world - eyeTime.xyz, -normal);
     float3 ray = reflect(incoming, normal);
-    if (dot(incoming, normal) > -0.025) return 0.0;
+    if (planar) {
+        fade *= smoothstep(0.002, 0.022, -incoming.y);
+        if (fade <= 0.0) return 0.0;
+    } else if (dot(incoming, normal) > -0.025) return 0.0;
     float border = smoothstep(0.004, 0.047, reflectionBorder(input.uv));
     float4 hit = 0.0;
     float reach = roadTraceReach(receiverDepth, normal.y, roughness);
     float film = reflectionFilmWeight(daylightGrade.y, normal.y, eyeTime.y-world.y, roughness);
+    [branch] if (planar) {
+        // The displaced wave height otherwise lifts and lowers entire reflected
+        // buildings. Construct the central ray from a mirrored eye on the mean
+        // plane. Retain the filtered slope perturbation, never trace into the bed.
+        float planeY = localReflectionHeight.y;
+        float3 mirrorEye = float3(eyeTime.x, 2.0 * planeY - eyeTime.y, eyeTime.z);
+        float3 flatRay = normalizeOr(float3(world.x, planeY, world.z) - mirrorEye, float3(0,1,0));
+        float3 ripple = ray - float3(incoming.x, -incoming.y, incoming.z);
+        float3 bent = flatRay + ripple;
+        bent.y = max(bent.y, 0.12 * flatRay.y);
+        ray = normalizeOr(bent, flatRay);
+        // Keep the true receiver depth for reconstruction. Only the ray origin
+        // is raised out of the trough, protecting the nearby self-hit test.
+        world.y = max(planeY, world.y);
+        film = 1.0;
+        reach = 1.0 - smoothstep(72.0, 150.0, receiverDepth);
+    }
     float tracedShare = smoothstep(0.0, 0.30, reach);
     [branch] if (border > 0.0 && reach > 0.0)
         hit = traceScreenReflection(depth, material, world, normal, ray, receiverDepth, roughness, reach, film);
@@ -512,7 +533,9 @@ float3 reflectionContribution(float2 screenUv, int2 center, float receiverDepth)
             float2 uv = (float2(position) + 0.5) / float2(size);
             int2 reference = reflectionTexel(uv);
             uint2 packed = material.Load(int3(reference, 0));
-            if (packed.y == 0u) continue;
+            // Reject mixed shoreline taps even when the pier and water are
+            // coplanar inside the depth reconstruction tolerance.
+            if (packed.y == 0u || ((packed.y ^ receiver.y) & 0x40000000u) != 0u) continue;
             float shift = dot(gradient, float2(reference - center));
             float referenceFacing = planeFacing + shift;
             float intersection = referenceFacing / max(0.0025, referenceFacing * referenceFacing);

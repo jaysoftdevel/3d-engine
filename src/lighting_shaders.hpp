@@ -268,14 +268,19 @@ float filterSun(SunSample s,float radius,int count){
   if(blend==0.)return contact;
  }
  float value=0.,total=0.;
- float spread=radius*kernelScale(count);
- for(int i=0;i<16;i++){
-  if(i>=count)break;
-  vec2 offset=sunKernel[i]*spread;
-  vec2 uv=shadowTap(s,offset);
-  float weight=count==16?1.-.55*dot(sunKernel[i],sunKernel[i]):1.;
-  value+=weight*texture(shadowPcf,vec3(uv,s.reference+dot(s.depthGradient,uv-s.coordinate)));
-  total+=weight;
+ // Diametrically opposed comparisons keep the penumbra centred as
+ // cascades blend. The four-tap pattern has equal support on both axes.
+ int pairs=count/2;
+ float scale=kernelScale(pairs);
+ for(int i=0;i<8;i++){
+  if(i>=pairs)break;
+  vec2 axis=pairs==2?(i==0?vec2(.65,.27):vec2(-.27,.65)):sunKernel[i]*scale;
+  vec2 a=shadowTap(s,radius*axis),b=shadowTap(s,-radius*axis);
+  float weight=1.-.55*dot(axis,axis);
+  float plusZ=s.reference+dot(s.depthGradient,a-s.coordinate);
+  float minusZ=s.reference+dot(s.depthGradient,b-s.coordinate);
+  value+=weight*(texture(shadowPcf,vec3(a,plusZ))+texture(shadowPcf,vec3(b,minusZ)));
+  total+=2.*weight;
  }
  return mix(contact,value/total,blend);
 }
@@ -620,7 +625,7 @@ vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal,float wrap,f
  if(thinTransmission>0.){
   float scatter=smoothstep(-.50,.24,cosine)*(1.-smoothstep(.08,.70,cosine));
   float path=.0032/max(.28,abs(cosine));
-  vec3 tint=transmissionTint*exp(-path/(transmissionRadius*vec3(1.7,.84,.50)));
+  vec3 tint=transmissionTint*exp(-path/(max(.0005,transmissionRadius)*vec3(1.7,.84,.50)));
   value+=tint*thinTransmission*scatter*(.034+.066*sqrt(clamp(dot(base,vec3(.2126,.7152,.0722)),0.,1.)));
  }
  return value;

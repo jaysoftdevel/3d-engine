@@ -12,7 +12,7 @@ cbuffer Frame : register(b0) {
 };
 cbuffer Instance : register(b1) {
     float4x4 model, normalModel;
-    float4 albedo, emission, finish, features, options, car, movement, optics, weather;
+    float4 albedo, emission, finish, features, options, car, movement, optics, weather, scatterTint;
 };
 cbuffer Resolve : register(b2) {
     float4 sourceSize, tone, style, speedOptions, protectedSubject;
@@ -147,7 +147,16 @@ float shadow(Surface input,float3 normal,float nDotSun) {
     float edge=max(abs(ndc.x),abs(ndc.y));
     if (edge>=1.0 || ndc.z<0.0 || ndc.z>1.0) return 1.0;
     float refDepth=ndc.z-lerp(.0012,.00025,nDotSun);
-    return lerp(shadowMap.SampleCmpLevelZero(shadowSampler,uv,refDepth),1.0,smoothstep(.84,1.0,edge));
+    // Four paired bilinear comparisons keep bridge and roof edges centred.
+    uint shadowWidth,shadowHeight;
+    shadowMap.GetDimensions(shadowWidth,shadowHeight);
+    float2 texel=rcp(max(float2(shadowWidth,shadowHeight),1.0));
+    float2 a=float2(.65,.27)*texel,b=float2(-.27,.65)*texel;
+    float visibility=.25*(shadowMap.SampleCmpLevelZero(shadowSampler,uv+a,refDepth)
+                         +shadowMap.SampleCmpLevelZero(shadowSampler,uv-a,refDepth)
+                         +shadowMap.SampleCmpLevelZero(shadowSampler,uv+b,refDepth)
+                         +shadowMap.SampleCmpLevelZero(shadowSampler,uv-b,refDepth));
+    return lerp(visibility,1.0,smoothstep(.84,1.0,edge));
 }
 float3 skyRadiance(float3 direction) {
     float horizon=saturate(direction.y*.75+.38);
@@ -280,11 +289,20 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     }
     float3 lit=color*ambient*orm.r*(1.0-metal);
     float nDotSun=dot(normal,sun.xyz);
-    if (sun.w>0 && nDotSun+finish.w>0) {
+    if (sun.w>0 && (nDotSun+finish.w>0 || scatterTint.a>0)) {
         float glint=solarGlint(normal,coatNormal,view,sun.xyz,rough*rough,metal,
             coat,coatRough*coatRough,pane,starBasisZ.w);
-        lit+=(lightResponse(color,normal,coatNormal,view,sun.xyz,rough,metal,coat,coatRough,pavementPool)+glint)*
-            sunColor.rgb*sun.w*shadow(input,geometric,saturate(dot(geometric,sun.xyz)));
+        float3 response=lightResponse(color,normal,coatNormal,view,sun.xyz,rough,metal,coat,coatRough,pavementPool)+glint;
+        if (scatterTint.a>0) {
+            float path=.0032/(max(.0005,weather.w)*max(.28,abs(nDotSun)));
+            float wrap=saturate((nDotSun+.35)/1.35)-saturate(nDotSun);
+            float back=saturate(.2-nDotSun)*(.48+.52*smoothstep(.02,.92,dot(-sun.xyz,view)));
+            response+=scatterTint.rgb*scatterTint.a*color*(1.0-metal)*.31831*
+                (wrap+back*exp(-path/float3(1.6,.9,.55)));
+        }
+        if (movement.z==1.0)
+            response+=shallowCaustic(input.world,view,sun.xyz,eye.w,wetFootprint,movement.w);
+        lit+=response*sunColor.rgb*sun.w*shadow(input,geometric,saturate(dot(geometric,sun.xyz)));
     }
     if (lightGrid.x!=0u) {
         uint2 coordinate=min((uint2)input.clip.xy/lightGrid.z,lightGrid.xy-1u);
@@ -311,8 +329,22 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     float3 f0=lerp(float3(.04,.04,.04),color,metal)+pane;
     float coatF=coat*(detailedFilm?pavementFresnel(dot(coatNormal,view),pavementPool):.04+.96*grazing);
     float environmentResponse=detailedFilm?pavementReflection(finish.z,film.pooling):1.0;
-    lit+=skyRadiance(reflect(-view,normal))*(f0+(1.0-f0)*grazing)*(1.0-.70*rough)*(1.0-coatF)*environmentResponse;
-    lit+=skyRadiance(reflect(-view,coatNormal))*coatF*(1.0-.55*coatRough)*environmentResponse;
+    // Occlude indirect reflections inside cavities without suppressing
+    // direct lamps or emissive trim. Smooth wet coats bridge small pores.
+    float cavity=saturate(orm.r);
+    float specularAO=saturate(pow(max(.0001,saturate(dot(normal,view))+cavity),
+                                  exp2(-16.0*rough-1.0))-1.0+cavity);
+    environmentResponse*=lerp(specularAO,1.0,saturate(coat*(1.0-coatRough)));
+    // A sky reflection is the fallback where scene ray tracing is unavailable.
+    float3 reflectedBase=normal,reflectedCoat=coatNormal;
+    if (movement.z==1.0) {
+        float flatten=.25+.60*smoothstep(.015,.15,wetFootprint);
+        reflectedBase=safeNormalize(lerp(normal,float3(0,1,0),flatten),normal);
+        reflectedCoat=safeNormalize(lerp(coatNormal,float3(0,1,0),flatten),coatNormal);
+    }
+    lit+=skyRadiance(reflect(-view,reflectedBase))*(f0+(1.0-f0)*grazing)*(1.0-.70*rough)*(1.0-coatF)*environmentResponse;
+    lit+=skyRadiance(reflect(-view,reflectedCoat))*coatF*(1.0-.55*coatRough)*environmentResponse;
+    lit+=ambient*skyRim(dot(normal,view),metal,optics.x,rough)*orm.r;
     float3 emitted=emission.rgb*(1.0-pane);
     if (emission.w>=0.0 && any(emitted>0)) {
         float footprint=emission.w>0.5?distantEmissionScale(dot(fromEye,fromEye),
@@ -338,7 +370,16 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
 }
     lit+=emitted;
     float fogDistance=max(0.0,distance-18.0);
-    float fogAlpha=1.0-exp(-fogDistance*fog.w*exp(-max(0.0,input.world.y)*depthRange.w));
+    // Integrate height density along the visible path after the near
+    // exclusion. Below sea level use constant density, including tunnels.
+    float startHeight=lerp(input.world.y,eye.y,fogDistance/max(.001,distance));
+    float low=min(startHeight,input.world.y)*depthRange.w;
+    float high=max(startHeight,input.world.y)*depthRange.w;
+    float span=high-low;
+    float groundSpan=min(span,max(0.0,-low));
+    float airColumn=exp(-max(0.0,low))-exp(-max(0.0,high));
+    float meanDensity=span<.005?exp(-max(0.0,.5*(low+high))):(groundSpan+airColumn)/max(.005,span);
+    float fogAlpha=1.0-exp(-fogDistance*fog.w*meanDensity);
     lit=lerp(lit,fog.rgb,saturate(fogAlpha));
     float opacity=features.x>1.5?saturate(base.a+grazing*optics.w):1.0;
     return float4(min(lit,128.0),opacity);

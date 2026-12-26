@@ -121,34 +121,43 @@ void integrateFogCs(uint3 id : SV_DispatchThreadID) {
         float3 scatteredColor = aerialColor.rgb * extinction;
         float3 glow = 0.0;
         float weightedPhase = extinction * 0.38;
+        float weightedDistance = extinction * sampleDistance;
         [loop] for (uint volume = 0; volume < uint(froxelOptions.z); ++volume) {
             float entry = max(intervals[volume].x, previous);
             float leave = min(intervals[volume].y, distanceMetres);
             if (leave <= entry) continue;
             FogRegion fog = fogRegions[volume];
-            float3 midpoint = eyeTime.xyz + ray * (0.5 * (entry + leave));
+            float regionDistance = 0.5 * (entry + leave);
+            float3 midpoint = eyeTime.xyz + ray * regionDistance;
             float3 offset = abs(midpoint - fog.centerDensity.xyz) / fog.halfExtentNoise.xyz;
             float edge = min(1.0 - offset.x, min(1.0 - offset.y, 1.0 - offset.z));
             float3 q = (midpoint - fog.velocity.xyz * eyeTime.w) * fog.halfExtentNoise.w;
-            float density = fog.centerDensity.w * saturate(edge * 5.0) * (0.48 + 0.82 * valueNoise(q));
+            float density = fog.centerDensity.w * smoothstep(0.0, 0.25, edge) * (0.48 + 0.82 * valueNoise(q));
             density *= (leave - entry) / lengthMetres;
             extinction += density;
+            weightedDistance += density * regionDistance;
             fogColor += fog.albedo.rgb * skyTint * density;
             scatteredColor += fog.albedo.rgb * density;
             glow += fog.emission.rgb * density;
             weightedPhase += fog.albedo.w * density;
         }
         if (extinction > 0.000001) {
-            float cellTransmission = exp(-extinction * lengthMetres);
+            // A thin local plume may cover only one end of a long froxel.
+            // Sample its light cluster and shadow at the extinction centroid.
+            sampleDistance = clamp(weightedDistance / extinction, previous, distanceMetres);
+            world = eyeTime.xyz + ray * sampleDistance;
+            float optical = min(20.0, extinction * lengthMetres);
+            float opacity = optical < 0.01 ? optical * (1.0 - optical * (0.5 - optical / 6.0)) :
+                1.0 - exp(-optical);
             float g = clamp(weightedPhase / extinction, -0.6, 0.6);
             uint2 lights = lightClusterRange(lightPixel, sampleDistance * viewDepthPerMetre);
             float3 local = fogLocalLights(lights, world, ray, g);
             // Compress overlapping emitters while preserving their hue and beam shape.
             local /= 1.0 + dot(local, float3(0.2126, 0.7152, 0.0722)) * 0.15;
             float3 incident = sunScatter * fogSunVisibility(world) + 0.18 * local;
-            scatter += transmission * (1.0 - cellTransmission) *
+            scatter += transmission * opacity *
                 ((fogColor + scatteredColor * incident + glow) / extinction);
-            transmission *= cellTransmission;
+            transmission *= 1.0 - opacity;
         }
         output[uint3(id.xy, slice)] = float4(min(scatter, 60000.0), transmission);
         previous = distanceMetres;

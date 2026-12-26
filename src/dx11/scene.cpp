@@ -500,7 +500,9 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             {m.clearcoat,m.clearcoatRoughness,m.wetnessVariation,m.grazingOpacity},
             // The compatibility path can shade detailed water even without SSR.
             {m.surfaceWaterFilm?(report.requested.reflections==Quality::Ultra?2.f:1.f):0.f,
-                m.alphaMode==AlphaMode::Opaque && m.ormTexture.value?m.glassReflectance:0.f,m.celShaded?1.f:0.f,0.f}};
+                m.alphaMode==AlphaMode::Opaque && m.ormTexture.value?m.glassReflectance:0.f,m.celShaded?1.f:0.f,m.subsurfaceRadius},
+            rgba(m.subsurfaceColor,report.requested.textureQuality==TextureQuality::Lowest?0.f:
+                std::max(m.thinTransmission,report.requested.subsurfaceScattering==Quality::Off?0.f:m.subsurface))};
         ctx.UpdateSubresource(pass.object.Get(),0,nullptr,&instance,0,0);
         if (boundMesh!=item.mesh) {
             constexpr UINT stride=sizeof(Vertex),offset=0;

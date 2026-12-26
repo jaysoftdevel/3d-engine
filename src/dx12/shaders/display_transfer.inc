@@ -17,6 +17,9 @@ float displayTone(float value, int curve) {
         float offset = value < 0.08 ? value - 6.25 * value * value : 0.04;
         return displayShoulder(value - offset, 0.76);
     }
+    // Let indirect light survive the ACES toe under bridges and in
+    // recessed materials. The lift and its slope vanish at middle grey.
+    if (curve == 0) value *= 1.0 + 0.105 * (1.0 - smoothstep(0.0, 0.18, value));
     bool filmic = curve == 3;
     float kneeInput = filmic ? 3.50 : 1.35;
     float kneeOutput = filmic ? 0.8818764 : 0.8601723;
@@ -121,6 +124,18 @@ JSD_DISPLAY_RGB finishScene(JSD_DISPLAY_RGB rgb, JSD_DISPLAY_RGB look, float fin
     return max(rgb + (corrected - rgb) * finishAmount, 0.0);
 }
 
+// Apply the ACES fit once on the RGB ray. The reference moves from
+// luminance toward peak for narrow-band emitters, leaving headroom
+// for saturated neon and red lamps even after bloom. Its weight is
+// independent of exposure for a given hue, so the shoulder cannot pump.
+float acesReference(JSD_DISPLAY_RGB rgb, float light, float saturation) {
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    float span = peak - min(rgb.r, min(rgb.g, rgb.b));
+    float vivid = smoothstep(0.19, 0.91, span / max(peak, 0.00001));
+    float weight = 0.78 * vivid * smoothstep(0.0, 0.92, saturation);
+    return light + weight * (peak - light);
+}
+
 JSD_DISPLAY_RGB sceneToDisplay(JSD_DISPLAY_RGB radiance, int curve, float exposure,
                                float contrast, float saturation, float temperature, JSD_DISPLAY_RGB look, float finishAmount) {
     const JSD_DISPLAY_RGB displayLuminance = JSD_DISPLAY_RGB(0.2126, 0.7152, 0.0722);
@@ -128,7 +143,9 @@ JSD_DISPLAY_RGB sceneToDisplay(JSD_DISPLAY_RGB radiance, int curve, float exposu
     JSD_DISPLAY_RGB exposed = max(radiance, 0.0) * balance * (exposure / dot(balance, displayLuminance));
     exposed = finishScene(exposed, look, finishAmount);
     float light = dot(exposed, displayLuminance);
-    float tone = displayTone(light, curve);
+    float anchor = curve == 0 ? acesReference(exposed, light, saturation) : light;
+    float tone = displayTone(anchor, curve);
+    if (curve == 0) tone *= light / max(anchor, 0.00001);
     float gray = displayContrast(tone, contrast);
     JSD_DISPLAY_RGB chroma = (exposed - light) * (tone / max(0.00001, light) * saturation);
     float upper = max(chroma.r, max(chroma.g, chroma.b)) / max(0.00001, 1.0 - gray);

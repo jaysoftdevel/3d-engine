@@ -140,7 +140,7 @@ void main(){float depth=texture(depthMap,texcoord).r;vec4 q=invVP*vec4(texcoord*
    float sampleDistance=(enter+leave)*.5;
    vec3 samplePoint=eye+ray*sampleDistance;
    vec3 offset=abs((samplePoint-volumePosition[j].xyz)/volumeExtent[j].xyz);
-   float edge=clamp(min(1.-offset.x,min(1.-offset.y,1.-offset.z))*4.,0.,1.);if(edge<=0.)continue;
+   float edge=smoothstep(0.,.25,min(1.-offset.x,min(1.-offset.y,1.-offset.z)));if(edge<=0.)continue;
    vec3 samplePosition=(samplePoint-volumeVelocity[j].xyz*time)*volumeEmission[j].w;
    float turbulent=.3+.9*field(samplePosition)+.3*field(samplePosition*2.13+vec3(29,7,43));
    float amount=volumeExtent[j].w*edge*turbulent*(leave-enter)/stepSize;
@@ -158,7 +158,12 @@ void main(){float depth=texture(depthMap,texcoord).r;vec4 q=invVP*vec4(texcoord*
    if(attenuation<=.000001)continue;
    incoming+=b.rgb*b.w*attenuation*phase(dot(ray,l/dist),g)*lampVisibility(j,p);
   }
-  float attenuation=exp(-sigma*stepSize);sum+=trans*(1.-attenuation)*(albedo*incoming+emission/sigma);trans*=attenuation;
+  // Keep the low-density end of a lit mist plume when 1-exp(-x)
+  // would suffer cancellation over a short ray segment.
+  float optical=min(20.,sigma*stepSize);
+  float opacity=optical<.01?optical*(1.-optical*(.5-optical/6.)):1.-exp(-optical);
+  sum+=trans*opacity*(albedo*incoming+emission/sigma);
+  trans*=1.-opacity;
  }color=vec4(clamp(sum,vec3(0),vec3(60000)),trans);
 })GLSL";
 inline const std::string aerialCode=std::string(R"GLSL(
@@ -203,11 +208,27 @@ inline const std::string fogComposite=std::string(R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;uniform sampler2D source,scattering,depthMap;uniform vec2 depthTerms;
 )GLSL")+aerialCode+R"GLSL(
 float linearDepth(vec2 uv){float d=texture(depthMap,uv).r;return depthTerms.y/(d*2.-1.+depthTerms.x);}
-void main(){vec2 pixel=1./vec2(textureSize(scattering,0));float center=linearDepth(texcoord);vec4 total=vec4(0);float weights=0.;
- for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){vec2 uv=texcoord+vec2(x,y)*pixel;
-  float difference=abs(linearDepth(uv)-center),weight=exp(-float(x*x+y*y)*.65-difference/max(.05,center*.015));
-  total+=texture(scattering,uv)*weight;weights+=weight;}
- vec4 fog=total/max(weights,.00001);
+void main(){
+ // Compare depth at each actual low-resolution ray before filtering.
+ // Sampling a bilinear fog tap first leaks bright sky across car edges.
+ ivec2 dims=textureSize(scattering,0);
+ vec2 at=texcoord*vec2(dims)-.5;
+ ivec2 origin=ivec2(floor(at+.5));
+ float center=linearDepth(texcoord),weights=0.;
+ vec4 total=vec4(0);
+ for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
+  ivec2 tap=origin+ivec2(x,y);
+  vec2 offset=vec2(tap)-at;
+  float spatial=max(0.,1.-dot(offset,offset)/2.25);
+  tap=clamp(tap,ivec2(0),dims-1);
+  vec2 uv=(vec2(tap)+.5)/vec2(dims);
+  float difference=abs(linearDepth(uv)-center);
+  float weight=spatial*spatial*exp(-difference/max(.05,center*.015));
+  total+=texelFetch(scattering,tap,0)*weight;weights+=weight;
+ }
+ // Subpixel geometry can have no matching low-resolution ray. Fade to
+ // unit transmission there to avoid a black fringe.
+ vec4 fog=mix(vec4(0,0,0,1),total/max(weights,.00001),smoothstep(0.,.04,weights));
  vec3 background=aerialPerspective(texture(source,texcoord).rgb,texcoord,texture(depthMap,texcoord).r);
  color=vec4(clamp(background*fog.a+fog.rgb,vec3(0),vec3(60000)),1);
 })GLSL";

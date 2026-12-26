@@ -12,11 +12,17 @@ JSD_BLOOM_RGB bloomHighlight(JSD_BLOOM_RGB value, float exposure, float threshol
     // A neon tube or LED may occupy only a fraction of a downsample
     // footprint. Lower its onset without admitting pale walls or cloud.
     float selective = smoothstep(0.24, 0.85, chroma);
-    threshold *= 1.0 - 0.21 * selective;
-    float knee = max(0.04, (0.24 + 0.15 * chroma) * threshold);
+    threshold *= 1.0 - 0.24 * selective;
+    // Let dimmer, antialiased LED edges enter the halo gradually. Scale
+    // the whole knee down to zero with the threshold, so dark pixels can
+    // never emit more light than they contain at the minimum setting.
+    float knee = (0.26 + 0.18 * selective) * threshold;
     float soft = clamp(meter - threshold + knee, 0.0, 2.0 * knee);
-    float gain = max(meter - threshold, soft * soft / (4.0 * knee)) / max(0.0001, meter);
-    float shoulder = max(0.85, threshold * (1.96 + 5.84 * selective));
+    float excess = max(meter - threshold, soft * soft / max(0.00001, 4.0 * knee));
+    float gain = excess / max(0.00001, meter);
+    // Compress isolated white glints more than coloured emitters. One
+    // common gain for RGB keeps the scattered light on the source hue.
+    float shoulder = max(0.85, threshold * (1.82 + 6.75 * selective));
     return value * (gain / (1.0 + peak * gain / shoulder));
 }
 )

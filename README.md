@@ -1,4 +1,4 @@
-# JSD Game Engine 0.5.158
+# JSD Game Engine 0.5.159
 
 The OpenGL frame coordinator lives in `src/pipeline.cpp`. Its render targets,
 draw preparation, scene passes, resolve and readback are in `src/gl`. The
@@ -122,6 +122,8 @@ Set `Environment::speedEffects` for radial zoom blur and animated peripheral str
 Version 0.5.76 resolves residual edges at display resolution after temporal accumulation so a settled camera retains edge smoothing. `Renderer::captureRgba()` reads the finished scene before queued UI when called between `render()` and `end()`.
 
 Version 0.5.74 holds temporal projection samples steady once the camera settles. Moving objects continue to use temporal reprojection. Virtual materials blend across mip boundaries when their fine pages are resident and retain the existing asynchronous feedback budget.
+
+JSD 0.5.159 adds filtered sun caustics for moving water, stabilizes waterfront reflections, improves shadow and atmospheric filtering, and updates the ACES display and bloom response.
 
 JSD 0.5.158 splits oversized deferred rigid primitives at triangle boundaries before staging. Each upload fits 3 MiB including vertex and index data. Consecutive parts marked `continuation` share the preceding primitive's material, transform and motion identity. Request and draw every batch. The per-frame staging and residency budgets are unchanged.
 
