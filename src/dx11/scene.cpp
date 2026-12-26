@@ -386,7 +386,10 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     pass.transparent.clear();
     pass.casters.clear();
     pass.occluders.clear();
-    const bool considerDepth=!preview && !settings.wireframe &&
+    const auto layer=env.inspectionStage;
+    const bool lit=layer>=InspectionStage::Lighting;
+    constants.irradianceCells[3]=static_cast<unsigned>(layer);
+    const bool considerDepth=lit && !preview && !settings.wireframe &&
         settings.textureQuality!=TextureQuality::Lowest && submitted.size()>=16;
     detail::CameraDepthCost depthCost{projection.m[0]*projection.m[5]};
     for (const auto& draw:submitted) {
@@ -417,7 +420,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     std::ranges::stable_sort(pass.transparent,[](const Candidate& a,const Candidate& b) { return a.depth>b.depth; });
     const bool shadowed=!pass.casters.empty();
     if (!shadowed) constants.depthRange[2]=0.f;
-    if (!preview) pass.lights(constants,lights,view,projection,width,height,stats);
+    if (!preview && lit) pass.lights(constants,lights,view,projection,width,height,stats);
     ctx.UpdateSubresource(pass.frame.Get(),0,nullptr,&constants,0,0);
     ctx.VSSetConstantBuffers(0,1,pass.frame.GetAddressOf());
     ctx.PSSetConstantBuffers(0,1,pass.frame.GetAddressOf());
@@ -460,7 +463,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             }
         } else {
             const std::array maps{m.albedoTexture,m.normalTexture,m.ormTexture,m.emissiveTexture};
-            if (!cameraDepth && (!boundNormal || maps!=boundMaps)) {
+            if (layer>=InspectionStage::Surface && !cameraDepth && (!boundNormal || maps!=boundMaps)) {
                 boundNormal=&map(m.normalTexture,flatNormal);
                 ID3D11ShaderResourceView* views[]{map(m.albedoTexture,white).view.Get(),boundNormal->view.Get(),
                     map(m.ormTexture,white).view.Get(),map(m.emissiveTexture,white).view.Get()};
@@ -489,11 +492,11 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         }
         const auto id=item.draw->mesh;
         const float sprite=id==particlesMesh?1.f:id==glowsMesh?2.f:0.f;
-        const auto normals=(!casting && !cameraDepth) || (cutout && m.projection==TextureProjection::Triplanar)?
+        const auto normals=(layer>=InspectionStage::Vertex && !casting && !cameraDepth) || (cutout && m.projection==TextureProjection::Triplanar)?
             normalMatrix(model):Mat4{};
         const Instance instance{model,normals,rgba(m.albedo),rgba(m.emissive,!m.emissiveTexture.value?-1.f:m.filterDistantEmission?1.f:0.f),
             {m.roughness,m.metallic,m.wetness,m.diffuseWrap},
-            {float(item.draw->fragmentMode()),m.receiveShadow?1.f:0.f,m.alphaCutoff,!casting && !cameraDepth && boundNormal->normalXY?1.f:0.f},
+            {float(item.draw->fragmentMode()),m.receiveShadow?1.f:0.f,m.alphaCutoff,!casting && !cameraDepth && boundNormal && boundNormal->normalXY?1.f:0.f},
             {m.textureScale,m.depthBias,m.normalTexture.value?m.normalScale:0.f,float(m.projection)},
             {float(markCount),sprite,item.draw->tireContact.radius,item.draw->tireContact.compression},
             {m.windStrength,m.windWeightFromAlpha?1.f:0.f,float(m.waterMotion),m.waveStrength},
@@ -530,11 +533,11 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
     else plan.import(I::Shadow);
     plan.pass(I::Occluders,{I::Shadow});
     plan.pass(I::Opaque,{I::Occluders,I::Shadow});
-    plan.pass(I::Sky,{I::Opaque});
+    if (lit) plan.pass(I::Sky,{I::Opaque});
     const bool bloom=!preview && settings.bloom!=Quality::Off && env.bloomScale>0.f;
     const bool blendPass=!pass.transparent.empty();
     if (blendPass) plan.pass(I::Transparent,{I::Sky});
-    const auto sceneOutput=blendPass?I::Transparent:I::Sky;
+    const auto sceneOutput=blendPass?I::Transparent:lit?I::Sky:I::Opaque;
     plan.pass(I::Display,{sceneOutput});
     plan.compile(I::Display);
     if (!preview) stats.graphPasses+=plan.size();
@@ -579,6 +582,10 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             break;
         }
         case I::Opaque: {
+            if (!lit) {
+                constexpr float black[4]{0.f,0.f,0.f,1.f};
+                ctx.ClearRenderTargetView(hdr.color.Get(),black);
+            }
             ctx.OMSetRenderTargets(1,hdr.color.GetAddressOf(),depth.depth.Get());
             ctx.PSSetShader(pass.surface.Get(),nullptr,0);
             if (shadowed) ctx.PSSetShaderResources(4,1,pass.shadow.view.GetAddressOf());
@@ -587,6 +594,11 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
                 ctx.PSSetShaderResources(8,3,lightsViews);
             }
             for (const auto& item:pass.opaque) draw(item,false);
+            if (!lit) {
+                ctx.RSSetState(pass.raster.Get());
+                ctx.IASetInputLayout(nullptr);
+                if (!preview) pass.stamp(3);
+            }
             break;
         }
         case I::Sky: {
@@ -673,7 +685,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         pass.stamp(5);
         stats.renderWidth=width;
         stats.renderHeight=height;
-        stats.postPasses=1;
+        stats.postPasses=layer>=InspectionStage::Grade || settings.antiAliasing==AntiAliasing::FXAA?1u:0u;
         stats.bloomPasses=bloom?1u:0u;
         stats.speedEffectsApplied=env.speedEffects.radialBlur>.001f || env.speedEffects.vignette>.001f;
         stats.sceneColorAttachments=1u;

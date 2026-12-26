@@ -161,7 +161,8 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
     const bool shadowLocal=shadowFbo && std::any_of(lights.begin(),lights.end(),[](const Light& light) {
         return light.castShadow && light.shadowStrength>0.f && light.intensity>0.f;
     });
-    const auto probePositions=probeCapturePositions();
+    const auto probePositions=environment.inspectionStage>=InspectionStage::Lighting?
+        probeCapturePositions():std::array<std::optional<V3>,2>{};
     const auto mirrorFrustum=mirror && !mirror->reuse?
         std::optional<CullingFrustum>(std::in_place,mirror->viewProjection):std::nullopt;
     const auto reflectionCandidate=[&](const Draw& draw,const DrawBounds& bounds) {
@@ -214,6 +215,7 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
     };
     const auto &meshLookup = std::as_const(meshes);
     const auto &motionLookup = std::as_const(previousModels);
+    const bool trackMotion=!compactScene && environment.inspectionStage>=InspectionStage::Screen;
     auto prepare = [&](size_t lo, size_t hi) {
       for (size_t index = lo; index < hi; ++index) {
         const auto &c = commands[index];
@@ -245,7 +247,7 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
                 ((shadowSun && !c.shadowLightId) || (shadowLocal && c.material.castLocalShadow));
             if (!solid || (!shadow && !reflectionCandidate(c,bounds))) continue;
         }
-        const auto old=compactScene || !c.objectId || c.staticTransform?motionLookup.end():motionLookup.find(c.objectId);
+        const auto old=!trackMotion || !c.objectId || c.staticTransform?motionLookup.end():motionLookup.find(c.objectId);
         const bool hasHistory=historyValid && old!=motionLookup.end();
         GpuInstance instance{x,hasHistory?old->second.model:x,c.material.albedo,c.tireContact,
                              hasHistory?old->second.tireCompression:c.tireContact.compression};
@@ -282,7 +284,7 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
             const auto& geometry=item.lodLevel?item.mesh->lods[item.lodLevel-1]:*item.mesh;
             depthCost.add(item.bounds.halfExtent,item.sortDepth,static_cast<unsigned>(geometry.count));
         }
-        if (!compactScene && c.objectId && !c.staticTransform)
+        if (trackMotion && c.objectId && !c.staticTransform)
             previousModels[c.objectId]={prepared[index].instance.model,c.tireContact.compression};
         const bool blend = c.material.alphaMode == AlphaMode::Blend || c.material.alphaMode == AlphaMode::Additive;
         (blend ? transparentOrder : opaqueOrder).push_back(index);

@@ -4,7 +4,7 @@ cbuffer Frame : register(b0) {
     uint4 lightGrid;
     float4 depthRange;
     float4 irradianceOrigin, irradianceInvSpacing;
-    uint4 irradianceCells;
+    uint4 irradianceCells; // xyz volume dimensions, w InspectionStage
     float4 horizonLight,horizonDirection;
     float4 atmosphere,cloudLayer,moonDirectionRadius,celestialOptions;
     float4 starBasisX,starBasisY,starBasisZ;
@@ -115,7 +115,11 @@ Surface worldVertex(Vertex input) {
     return result;
 }
 Surface sceneVs(Vertex input) {
-    Surface result=worldVertex(input);
+    Surface result;
+    [branch] if (irradianceCells.w<3u) {
+        result=(Surface)0;
+        result.clip=mul(viewProjection,mul(model,float4(input.position,1)));
+    } else result=worldVertex(input);
     float precision=abs(result.clip.z)*9.53674316e-7;
     float worldCap=.003*depthRange.x/max(result.clip.w,.001);
     result.clip.z+=clamp(options.y,0.0,4.0)*min(precision,worldCap);
@@ -184,6 +188,8 @@ float3 lightResponse(float3 base,float3 normal,float3 coatNormal,float3 towardEy
         fresnel*lobe*lerp(9.0,1.3,coatRough));
 }
 float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
+    [branch] if (irradianceCells.w<3u) return float4(emission.rgb,1);
+    [branch] if (irradianceCells.w==3u) return float4(.5+.5*safeNormalize(input.normal,float3(0,1,0)),1);
     if (features.x==4.0) return float4(0,0,0,saturate(input.color.a));
     if (car.y>0.5) {
         // Spark UVs occupy U=[2,3] inside the existing additive mesh.
@@ -274,6 +280,8 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
         coat*=1.0-.82*abrasion;
     }
     float metal=saturate(finish.y*orm.b);
+    [branch] if (irradianceCells.w==4u)
+        return float4(color*orm.r*(.82+.12*rough+.06*metal)+.035*(normal*.5+.5)+.01*coat,1);
     float pane=max(0.0,weather.y-.04)*orm.a*(1.0-metal);
     color=layeredPigment(color,metal,min(optics.x,coat),rough,dot(normal,view))*(1.0-pane);
     float skySide=dot(normal.xz,sun.xz)*saturate(sun.w);
@@ -369,6 +377,7 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     lit=inkBase*tintBand*band*(.065+.935*contour)+float3(.014,.02,.055)*(1.-contour);
 }
     lit+=emitted;
+    [branch] if (irradianceCells.w<6u) return float4(min(lit,128.0),1);
     float fogDistance=max(0.0,distance-18.0);
     // Integrate height density along the visible path after the near
     // exclusion. Below sea level use constant density, including tunnels.
@@ -456,11 +465,13 @@ float4 skyPs(Screen input) : SV_Target {
     return float4(max(color,0.0),1);
 }
 float3 toneMap(float3 value) {
+    [branch] if (irradianceCells.w<8u) return value;
     return sceneToDisplay(value,(int)tone.y,tone.x,style.y,style.x,speedOptions.z,daylightGrade.xyz,daylightGrade.w);
 }
 float luma(float3 c) { return dot(c,float3(.299,.587,.114)); }
 float3 radiance(float2 uv) { return hdrImage.SampleLevel(linearClamp,uv,0).rgb; }
 float edgeLuma(float3 radianceValue) {
+    [branch] if (irradianceCells.w<8u) return luma(radianceValue);
     float linearValue=max(0.0, dot(radianceValue,float3(.2126,.7152,.0722))*tone.x);
     return sqrt(displayContrast(displayTone(linearValue,(int)tone.y),style.y));
 }
@@ -498,8 +509,38 @@ float3 resolveFocus(float2 uv,float3 center) {
     }
     return lerp(center,sum/count,smoothstep(.58,1.05,radius));
 }
+float3 displaySample(float2 uv,float3 center,float3 lens) {
+    float3 result=toneMap(center+lens);
+    if (style.z>.5) {
+        float nw=edgeLuma(radiance(uv+sourceSize.xy*float2(-1,-1))+lens);
+        float ne=edgeLuma(radiance(uv+sourceSize.xy*float2(1,-1))+lens);
+        float sw=edgeLuma(radiance(uv+sourceSize.xy*float2(-1,1))+lens);
+        float se=edgeLuma(radiance(uv+sourceSize.xy*float2(1,1))+lens);
+        float centerEdge=edgeLuma(center+lens);
+        float low=min(centerEdge,min(min(nw,ne),min(sw,se)));
+        float high=max(centerEdge,max(max(nw,ne),max(sw,se)));
+        float threshold=max(.024,high*.105);
+        float edgeWeight=smoothstep(.70*threshold,1.35*threshold,high-low);
+        if (edgeWeight>0.0) {
+            float2 direction=float2(sw+se-nw-ne,nw+sw-ne-se);
+            float rate=rcp(min(abs(direction.x),abs(direction.y))+(nw+ne+sw+se)*.03125+.008);
+            direction=clamp(direction*rate,-6.0,6.0)*sourceSize.xy;
+            float3 inner=(toneMap(radiance(uv-direction/6.0)+lens)+toneMap(radiance(uv+direction/6.0)+lens))*.5;
+            float3 outer=inner*.5+(toneMap(radiance(uv-direction*.5)+lens)+toneMap(radiance(uv+direction*.5)+lens))*.25;
+            float l=luma(outer);
+            result=lerp(result,l<low || l>high?inner:outer,edgeWeight);
+        }
+    }
+    return result;
+}
 float4 resolvePs(Screen input) : SV_Target {
     float2 uv=input.uv;
+    [branch] if (irradianceCells.w<8u) {
+        float3 raw=radiance(uv);
+        [branch] if (irradianceCells.w==7u && style.z>.5)
+            raw=displaySample(uv,raw,float3(0,0,0));
+        return float4(raw,1);
+    }
     float3 center=resolveFocus(uv,radiance(uv));
     float2 radial=uv-.5;
     float2 p=radial*float2(2.0,1.72);
@@ -546,27 +587,7 @@ float4 resolvePs(Screen input) : SV_Target {
     // Apply the same low-frequency optical contribution to FXAA neighbours.
     float3 lens=0.0;
     [branch] if (input.solarLens.z>0.0) lens=lensGlare(uv,input.solarLens);
-    float3 result=toneMap(center+lens);
-    if (style.z>.5) {
-        float nw=edgeLuma(radiance(uv+sourceSize.xy*float2(-1,-1))+lens);
-        float ne=edgeLuma(radiance(uv+sourceSize.xy*float2(1,-1))+lens);
-        float sw=edgeLuma(radiance(uv+sourceSize.xy*float2(-1,1))+lens);
-        float se=edgeLuma(radiance(uv+sourceSize.xy*float2(1,1))+lens);
-        float centerEdge=edgeLuma(center+lens);
-        float low=min(centerEdge,min(min(nw,ne),min(sw,se)));
-        float high=max(centerEdge,max(max(nw,ne),max(sw,se)));
-        float threshold=max(.024,high*.105);
-        float edgeWeight=smoothstep(.70*threshold,1.35*threshold,high-low);
-        if (edgeWeight>0.0) {
-            float2 direction=float2(sw+se-nw-ne,nw+sw-ne-se);
-            float rate=rcp(min(abs(direction.x),abs(direction.y))+(nw+ne+sw+se)*.03125+.008);
-            direction=clamp(direction*rate,-6.0,6.0)*sourceSize.xy;
-            float3 inner=(toneMap(radiance(uv-direction/6.0)+lens)+toneMap(radiance(uv+direction/6.0)+lens))*.5;
-            float3 outer=inner*.5+(toneMap(radiance(uv-direction*.5)+lens)+toneMap(radiance(uv+direction*.5)+lens))*.25;
-            float l=luma(outer);
-            result=lerp(result,l<low || l>high?inner:outer,edgeWeight);
-        }
-    }
+    float3 result=displaySample(uv,center,lens);
     return float4(result*(1.0-(style.w+speedOptions.y*.36)*smoothstep(.21,.72,length(radial))),1);
 }
 

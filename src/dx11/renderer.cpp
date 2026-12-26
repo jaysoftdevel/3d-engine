@@ -229,6 +229,7 @@ void Renderer::hair(const HairStrands& hair,const Mat4& model,std::uint64_t) {
     i.rendered=false;
 }
 SurfaceDamageId Renderer::surfaceDamage(std::span<const SurfaceMark> marks) {
+    if (inspection_.stage<InspectionStage::Vertex) return {};
     if (marks.empty()) return {};
     detail::surfaceMarkBounds(marks);
     impl->damage.emplace_back(marks.begin(),marks.end());

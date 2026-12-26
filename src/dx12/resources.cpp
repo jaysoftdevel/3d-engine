@@ -139,6 +139,13 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     // Preserve the texture queue and frame stamp across an immediate mesh
     // warm-up, including car parts requested during city submission.
     if (preloadMeshes) return;
+    if (environment.inspectionStage<InspectionStage::Surface) {
+        // Finish already issued copies when texture processing resumes.
+        // Geometry still advances through the normal, budgeted upload path.
+        a.textureRequests.clear();
+        ++a.frame;
+        return;
+    }
     a.preparedTextures.collect(a.frame);
     stats.texturePreparedRamBytes=a.preparedTextures.bytes();
     stats.texturePreparedPending=a.preparedTextures.pending();

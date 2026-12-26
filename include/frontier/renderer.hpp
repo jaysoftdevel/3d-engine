@@ -14,7 +14,7 @@
 namespace rf { class Jobs; }
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.159";
+inline constexpr const char *Version = "0.5.160";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -295,6 +295,10 @@ struct IrradianceVolume {
             spacing.x>0.f && spacing.y>0.f && spacing.z>0.f;
     }
 };
+enum class InspectionStage : unsigned {
+    Wireframe=1, Solid, Vertex, Surface, Lighting, Effects, Screen, Grade, Full
+};
+
 struct Environment {
     V3 sunDirection{-.45f, .8f, .3f};
     Color sunColor{1, .91f, .79f, 1};
@@ -343,6 +347,11 @@ struct Environment {
                    lowSun>=0.f && lowSun<=1.f && finish>=0.f && finish<=1.f;
         }
     } daylightGrade{};
+    // Draw-time pass boundary. Never written to the user's graphics preset.
+    InspectionStage inspectionStage=InspectionStage::Full;
+    // Retain the native resolution cap across inspection cuts without
+    // allocating or drawing the original reflection pass.
+    bool inspectionReflectionExtent=false;
 };
 // A static, yaw-oriented proxy for off-screen reflection rays. Colors are linear.
 struct ReflectionBox {
@@ -640,9 +649,10 @@ class Renderer {
     SettingsReport setSettings(GraphicsSettings);
     // Between frames only. Recompute from the original settings on every
     // change so switching back to Full restores the exact active preset.
+    InspectionStage inspectionStage() const noexcept { return inspection_.stage; }
     void inspect(InspectionStage stage,const GraphicsSettings& original) {
         if (inspection_.stage==stage) return;
-        RenderInspection next{stage};
+        RenderInspection next{stage,original.reflections!=Quality::Off && !original.wireframe};
         setSettings(next.settings(original));
         inspection_=next;
         resetHistory(true);

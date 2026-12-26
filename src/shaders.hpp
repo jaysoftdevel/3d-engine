@@ -205,6 +205,26 @@ vec4 offsetOverlay(vec4 clip){
     return clip;
 }
 )GLSL";
+// Only clip-space position, instance transform and depth bias are needed
+// for the first two layers. No previous-position or material varyings.
+inline const std::string inspectionVertex=std::string(R"GLSL(#version 460 core
+layout(location=0) in vec3 position;
+layout(location=4) in mat4 model;
+uniform mat4 vp;
+invariant gl_Position;
+)GLSL")+overlayDepth+R"GLSL(
+void main(){ gl_Position=offsetOverlay(vp*(model*vec4(position,1.))); }
+)GLSL";
+inline constexpr char inspectionFlat[]=R"GLSL(#version 460 core
+layout(location=0) out vec4 color;
+uniform vec3 diagnosticTint;
+void main(){ color=vec4(diagnosticTint,1.); }
+)GLSL";
+inline constexpr char inspectionNormals[]=R"GLSL(#version 460 core
+layout(location=0) out vec4 color;
+in vec3 N;
+void main(){ color=vec4(.5+.5*normalize(N),1.); }
+)GLSL";
 inline const std::string meshVertex = std::string(R"GLSL(#version 460 core
 layout(location=0)in vec3 position;layout(location=1)in vec3 normal;layout(location=2)in vec4 color;layout(location=3)in vec2 uv;
 layout(location=4)in mat4 model;layout(location=8)in mat4 previousModel;layout(location=12)in vec4 instanceColor;
@@ -788,6 +808,10 @@ materialLayers(base,r,metal,n,orm.a,variance,depression);
 float environmentResponse=indirectSpecular;
 if(pavementPool>=0.)environmentResponse*=pavementReflection(wetness,pavementPool);
 coatAmount*=1.-.91*panelWear(panelDamage,L,base,r,metal,baseColor.a);
+#ifdef JSD_INSPECTION_SURFACE
+// Keep all authored surface channels live without evaluating any lights.
+color=vec4(base*orm.r*(.82+.12*r+.06*metal)+.035*(n*.5+.5)+.01*coatAmount,1.);
+#else
 float tread=treadDecal(geometricNormal);
 base*=1.-tread*.79;
 r=mix(r,max(r,.82),tread*.52);
@@ -925,6 +949,7 @@ motion=vec4(currentClip.xy/currentClip.w*.5-previousClip.xy/previousClip.w*.5,li
   float weight=a*clamp(1./(1.e-5+pow(z/5.,2.)+pow(z/200.,6.)),1.e-3,30.);
   color=vec4(min(color.rgb,vec3(1024.))*a,a)*weight;reveal=a;
  }
+#endif
 #endif
 }
 )GLSL";

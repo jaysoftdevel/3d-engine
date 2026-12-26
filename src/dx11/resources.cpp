@@ -354,6 +354,7 @@ void Renderer::requestTexture(TextureId id,int edge,float distance) {
     requestTexture(id,edge,distance,TexturePriority::Visible);
 }
 void Renderer::requestTexture(TextureId id,int edge,float distance,TexturePriority priority) {
+    if (inspection_.stage<InspectionStage::Surface) return;
     const auto found=impl->textures.find(id.value);
     if (found==impl->textures.end() || found->second.mips.empty()) return;
     if (!std::isfinite(distance) || distance<0.f) throw std::invalid_argument("Invalid Direct3D 11 texture distance");
@@ -406,6 +407,7 @@ void Renderer::Impl::stream(bool preload) {
     for (const auto& draw:draws) {
         if (const auto mesh=meshes.find(draw.mesh.value);mesh!=meshes.end())
             mesh->second.drawFrame=mesh->second.lastUse=streamFrame;
+        if (environment.inspectionStage<InspectionStage::Surface) continue;
         const auto& m=draw.material;
         for (const auto id:{m.albedoTexture,m.normalTexture,m.ormTexture,m.emissiveTexture})
             if (const auto map=textures.find(id.value);map!=textures.end()) map->second.lastUse=streamFrame;
@@ -439,13 +441,41 @@ void Renderer::Impl::stream(bool preload) {
     }
     meshRequests.clear();
     stats.meshStreamingCpuMilliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+    const auto memory=std::size_t(gpu.adapterInfo().dedicatedBytes);
+    const auto meshLimit=std::clamp(memory/4u,192u*MiB,480u*MiB);
+    if (stagedMeshBytes>meshLimit) {
+        // Visit only uploaded, evictable meshes. Keep a little headroom
+        // after a cold sweep so each new sign need not trigger another.
+        const auto trim=[&](unsigned minAge,std::size_t target) {
+            for (auto it=residentMeshes.begin();it!=residentMeshes.end() && stagedMeshBytes>target;) {
+                auto& mesh=meshes.at(*it);
+                if (streamFrame-mesh.lastUse<minAge) { ++it; continue; }
+                mesh.vertices.Reset();
+                mesh.indices.Reset();
+                stagedMeshBytes-=mesh.bytes;
+                it=residentMeshes.erase(it);
+            }
+        };
+        trim(60u,meshLimit-meshLimit/8u);
+        // Long preloads can otherwise pin many windows of scenery.
+        // Keep this frame and the previous frame protected.
+        if (stagedMeshBytes>meshLimit) trim(2u,meshLimit);
+    }
+    stats.streamMeshLimitBytes=meshLimit;
+    stats.streamedMeshes=static_cast<unsigned>(residentMeshes.size());
+    stats.streamedMeshBytes=stagedMeshBytes;
+    stats.meshUploadBytes+=meshUploads;
+    if (environment.inspectionStage<InspectionStage::Surface) {
+        textureRequests.clear();
+        ++streamFrame;
+        return;
+    }
     const auto cap=textureEdgeLimit(report.effective.textureQuality);
     const auto resident=[&](unsigned id) { return textures.at(id).resident; };
     const auto lookup=[&](unsigned id) {
         const auto found=textures.find(id);
         return found==textures.end()?nullptr:&found->second.demand;
     };
-    const auto memory=std::size_t(gpu.adapterInfo().dedicatedBytes);
     const auto textureLimit=std::clamp(memory/7u,128u*MiB,384u*MiB);
     if (!preload && stagedTextureBytes<=textureLimit)
         detail::retainTextureForecasts(textureRequestQueues,textureRequests,streamFrame,lookup,resident);
@@ -491,25 +521,6 @@ void Renderer::Impl::stream(bool preload) {
     detail::countPendingTextures(textureRequestQueues,streamFrame,stats,
         [&](unsigned id)->auto& { return textures.at(id).demand; },resident);
     textureRequests.clear();
-    const auto meshLimit=std::clamp(memory/4u,192u*MiB,480u*MiB);
-    if (stagedMeshBytes>meshLimit) {
-        // Visit only uploaded, evictable meshes. Keep a little headroom
-        // after a cold sweep so each new sign need not trigger another.
-        const auto trim=[&](unsigned minAge,std::size_t target) {
-            for (auto it=residentMeshes.begin();it!=residentMeshes.end() && stagedMeshBytes>target;) {
-                auto& mesh=meshes.at(*it);
-                if (streamFrame-mesh.lastUse<minAge) { ++it; continue; }
-                mesh.vertices.Reset();
-                mesh.indices.Reset();
-                stagedMeshBytes-=mesh.bytes;
-                it=residentMeshes.erase(it);
-            }
-        };
-        trim(60u,meshLimit-meshLimit/8u);
-        // Long preloads can otherwise pin many windows of scenery.
-        // Keep this frame and the previous frame protected.
-        if (stagedMeshBytes>meshLimit) trim(2u,meshLimit);
-    }
     unsigned retired=0;
     std::size_t totalBytes=0,compressedBytes=0;
     for (auto& [id,map]:textures) {
@@ -533,12 +544,8 @@ void Renderer::Impl::stream(bool preload) {
         totalBytes+=map.bytes;
         if (compressed(map.format)) compressedBytes+=map.bytes;
     }
-    stats.streamMeshLimitBytes=meshLimit;
     stats.streamMipLimitBytes=textureLimit;
-    stats.streamedMeshes=static_cast<unsigned>(residentMeshes.size());
     stats.compressedTextureBytes=compressedBytes;
-    stats.streamedMeshBytes=stagedMeshBytes;
-    stats.meshUploadBytes+=meshUploads;
     stats.mipUploadBytes+=mipUploads;
     stats.lookAheadMipUploadBytes+=prefetchUploads;
     stats.textureBytes=unsigned(std::min(totalBytes,std::size_t(std::numeric_limits<unsigned>::max())));

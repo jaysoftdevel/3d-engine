@@ -451,6 +451,17 @@ float4 resolvePs(ScreenVertex input) : SV_Target {
     Texture2D<float4> image = ResourceDescriptorHeap[resources.z];
     float2 uv = input.uv;
     float2 footprint = abs(float2(ddx(uv.x), ddy(uv.y)));
+    // The flip target needs a format conversion even at native size. This
+    // path performs only that transfer and the selected stage-7 AA/scale.
+    [branch] if (exposureResources.w < 8u) {
+        float3 raw;
+        [branch] if (exposureResources.w == 7u)
+            raw = displayEdges(image, uv, footprint, 1.0);
+        else raw = image.SampleLevel(clampSampler, uv, 0).rgb;
+        [branch] if ((displayModes.x & 256u) != 0u)
+            raw = jsdPQ(saturate(raw) * 255.0);
+        return float4(raw, 1.0);
+    }
     float exposure = effectiveExposure();
     float protection = 0.0;
     if (speedOptions.x > 0.0001 && temporalResources.z != noImage) {

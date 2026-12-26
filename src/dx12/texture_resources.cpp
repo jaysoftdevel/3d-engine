@@ -429,6 +429,7 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres) 
     requestTexture(id,edgePixels,distanceMetres,TexturePriority::Visible);
 }
 void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres,TexturePriority priority) {
+    if (inspection_.stage<InspectionStage::Surface) return;
     auto& a=assets(*impl);
     const auto it=a.textures.find(id.value);
     if (it==a.textures.end()) return;
@@ -448,6 +449,7 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres,T
         prepareTexture(id,edgePixels,source.demand.distance,priority);
 }
 void Renderer::prepareTexture(TextureId id,int edgePixels,float distanceMetres,TexturePriority priority) {
+    if (inspection_.stage<InspectionStage::Surface) return;
     auto& a=assets(*impl);
     const auto found=a.textures.find(id.value);
     if (found==a.textures.end()) return;

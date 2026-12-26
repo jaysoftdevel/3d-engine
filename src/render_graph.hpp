@@ -140,21 +140,35 @@ public:
 // A probe observes the shadow pass and is available to the opaque shaders.
 // The compact path shades directly into scene color. On a frame with no
 // transparent meshes or particles, omit that attachment version altogether.
-constexpr Plan scenePlan(bool deferred,bool transparent) {
+constexpr Plan scenePlan(bool deferred,bool transparent,bool lighting=true,bool effects=true) {
     using I=Image;
     Plan p;
-    p.pass(I::Shadow,{});
-    p.pass(I::Probe,{I::Shadow});
-    p.pass(I::Opaque,{I::Probe,I::Shadow});
-    if (deferred) p.pass(I::Lit,{I::Opaque,I::Shadow});
-    p.pass(I::Atmosphere,{deferred?I::Lit:I::Opaque,I::Shadow});
-    if (transparent) p.pass(I::Transparent,{I::Atmosphere,I::Probe,I::Shadow});
-    p.pass(I::Scene,{transparent?I::Transparent:I::Atmosphere});
+    if (lighting) {
+        p.pass(I::Shadow,{});
+        p.pass(I::Probe,{I::Shadow});
+        p.pass(I::Opaque,{I::Probe,I::Shadow});
+    } else p.pass(I::Opaque,{});
+    auto color=I::Opaque;
+    if (lighting && deferred) {
+        p.pass(I::Lit,{I::Opaque,I::Shadow});
+        color=I::Lit;
+    }
+    if (lighting && effects) {
+        p.pass(I::Atmosphere,{color,I::Shadow});
+        color=I::Atmosphere;
+        if (transparent) {
+            p.pass(I::Transparent,{color,I::Probe,I::Shadow});
+            color=I::Transparent;
+        }
+    }
+    p.pass(I::Scene,{color});
     p.compile(I::Scene);
     return p;
 }
 inline constexpr std::array scenePlans{
     scenePlan(false,false),scenePlan(false,true),scenePlan(true,false),scenePlan(true,true)};
+inline constexpr auto unlitPlan=scenePlan(false,false,false,false);
+inline constexpr std::array lightingPlans{scenePlan(false,false,true,false),scenePlan(true,false,true,false)};
 
 constexpr Plan aoPlan() {
     Plan p;

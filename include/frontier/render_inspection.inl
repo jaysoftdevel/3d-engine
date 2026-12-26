@@ -1,12 +1,9 @@
 // Included by renderer.hpp inside rf::gfx. Diagnostic state belongs to this
 // renderer only. It never changes the saved preset or screen-space UI commands.
-enum class InspectionStage : unsigned {
-    Wireframe=1, Solid, Vertex, Surface, Lighting, Effects, Screen, Grade, Full
-};
-
 struct RenderInspection {
     using Stage=InspectionStage;
     Stage stage=Stage::Full;
+    bool reflectionExtent=false;
 
     GraphicsSettings settings(GraphicsSettings s) const {
         if (stage==Stage::Full) return s;
@@ -14,6 +11,9 @@ struct RenderInspection {
         s.motionBlur=s.depthOfField=s.edgeFusion=Quality::Off;
         s.sharpening=0;
         s.frameInterpolation=false;
+        s.autoFocus=false;
+        if (stage<Stage::Surface) s.bindlessTextures=false;
+        if (stage<Stage::Screen) s.visibilityBuffer=false;
         if (stage<Stage::Grade) {
             s.toneMapper=ToneMapper::Neutral;
             s.autoExposure=false;
@@ -62,25 +62,26 @@ struct RenderInspection {
             e.atmosphere.clouds=Quality::Off;
         }
         if (stage<Stage::Lighting) {
-            // Keep simulation phase for displacement. Replace authored light
-            // with a neutral inspection rig, with no sun disc or sky texture.
+            // Keep simulation phase for displacement. Unlit shaders need no lights.
             const float time=e.atmosphere.time,delta=e.deltaSeconds;
             e={};
             e.atmosphere.time=time;
             e.deltaSeconds=delta;
             e.contactShadows=false;
             e.fogDensity=e.bloomScale=0;
-            e.sunIntensity=stage==Stage::Vertex?1.45f:0.f;
+            e.sunIntensity=0.f;
             e.sunColor={1,1,1,1};
             const float grey=stage==Stage::Wireframe?.013f:stage==Stage::Surface?.7f:.24f;
             e.skyColor=e.groundColor={grey,grey,grey,1};
-            e.ambientIntensity=stage==Stage::Surface?1.4f:stage==Stage::Vertex?.72f:0.f;
+            e.ambientIntensity=0.f;
         }
+        e.inspectionStage=stage;
+        e.inspectionReflectionExtent=reflectionExtent;
         return e;
     }
 
     // Even wireframe requires a vertex transform. Vertex adds authored wind,
-    // wave, contact and damage deformation and a raking light for the normals.
+    // wave, contact and damage deformation. Show the resulting normals directly.
     bool material(Material& m) const {
         if (stage<Stage::Effects && (m.alphaMode==AlphaMode::Blend || m.alphaMode==AlphaMode::Additive))
             return false;
@@ -118,6 +119,8 @@ struct RenderInspection {
 
     bool filter(Draw& d) const {
         if (stage==Stage::Full) return true;
+        if (!d.drawInCamera && (stage<Stage::Lighting ||
+            (stage<Stage::Screen && !d.material.castShadow))) return false;
         if (!material(d.material)) return false;
         if (stage==Stage::Solid) {
             // Stable grey values separate adjacent meshes without using any

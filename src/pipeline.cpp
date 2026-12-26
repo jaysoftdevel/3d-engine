@@ -39,7 +39,8 @@ void Renderer::Impl::pipeline() {
     const bool timeUploads=beginProfile(ProfilePass::Upload);
     const auto uploadsStarted=timeUploads?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     allocate();
-    streamVirtualTextures();
+    const auto layer=environment.inspectionStage;
+    if (layer>=InspectionStage::Surface) streamVirtualTextures();
     streamResources();
     ++streamingFrame;
     if (timeUploads) stats.resourceStreamingCpuMilliseconds=
@@ -101,7 +102,7 @@ void Renderer::Impl::pipeline() {
     stats.lightweightRendering=compactScene;
     const int colorCount=sceneColorCount();
     stats.sceneColorAttachments=unsigned(colorCount);
-    const auto mirror=planarView(farDistance);
+    const auto mirror=layer>=InspectionStage::Screen?planarView(farDistance):std::nullopt;
     prepareCommands(mirror);
     const auto instanceStart=std::chrono::steady_clock::now();
     uploadPreparedInstances();
@@ -130,7 +131,9 @@ void Renderer::Impl::pipeline() {
     gl.Disable(GL_BLEND);gl.Enable(0x0B71);gl.PolygonMode(0x0408,0x1B02);
     using I=graph::Image;
     const bool transparent=!transparentOrder.empty() || !particleCommands.empty();
-    const auto& plan=graph::scenePlans[(!compactScene?2u:0u)+unsigned(transparent)];
+    const auto& plan=layer<InspectionStage::Lighting?graph::unlitPlan:
+        layer<InspectionStage::Effects?graph::lightingPlans[unsigned(!compactScene)]:
+        graph::scenePlans[(!compactScene?2u:0u)+unsigned(transparent)];
     unsigned color=sceneColor;
     plan.execute([&](I stage) {
         switch (stage) {
@@ -144,11 +147,15 @@ void Renderer::Impl::pipeline() {
         case I::Probe: {
             const bool timed=(requestedProbes[0] || environment.reflectionPlaneHeight) && beginProfile(ProfilePass::Probe);
             updateProbe();
-            updatePlanarReflection(mirror);
+            if (layer>=InspectionStage::Screen) updatePlanarReflection(mirror);
             finishProfile(ProfilePass::Probe,timed);
             break;
         }
         case I::Opaque: {
+            if (layer<InspectionStage::Lighting) {
+                drawOpaqueScene(farDistance);
+                break;
+            }
             const auto start=std::chrono::steady_clock::now();
             uploadLights();
             stats.lightGridCpuMilliseconds=
@@ -170,10 +177,31 @@ void Renderer::Impl::pipeline() {
             break;
         }
         case I::Scene: {
-            const bool timed=beginProfile(ProfilePass::Post);
-            postProcessScene(color,farDistance);
-            drawLines();
-            finishProfile(ProfilePass::Post,timed);
+            if (layer<InspectionStage::Grade) {
+                // Raw linear output. No metering, tone curve, lens, bloom,
+                // speed effects or grading. The HUD is drawn later by end().
+                const auto aa=settings().antiAliasing;
+                if (layer==InspectionStage::Screen && (aa==AntiAliasing::TAA ||
+                    aa==AntiAliasing::FXAA || aa==AntiAliasing::SMAA || spatialUpscaling())) {
+                    if (aa==AntiAliasing::TAA) color=temporalResolve(color);
+                    antialias(color);
+                } else {
+                    const auto read=color==sceneColor?sceneFbo:color==lit.texture?lit.fbo:
+                        color==fogTarget.texture?fogTarget.fbo:aerialTarget.fbo;
+                    gl.BindFramebuffer(0x8CA8,read); // GL_READ_FRAMEBUFFER
+                    gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
+                    gl.BindFramebuffer(0x8CA9,outputFramebuffer());
+                    gl.BlitFramebuffer(0,0,width,height,0,0,outputWidth,outputHeight,GL_COLOR_BUFFER_BIT,GL_LINEAR);
+                    gl.BindFramebuffer(GL_FRAMEBUFFER,outputFramebuffer());
+                    gl.Viewport(0,0,outputWidth,outputHeight);
+                }
+                if (layer>=InspectionStage::Effects) drawLines();
+            } else {
+                const bool timed=beginProfile(ProfilePass::Post);
+                postProcessScene(color,farDistance);
+                drawLines();
+                finishProfile(ProfilePass::Post,timed);
+            }
             break;
         }
         default: throw std::logic_error("Invalid OpenGL scene pass");
@@ -183,7 +211,7 @@ void Renderer::Impl::pipeline() {
     if (lightsUsed.busy && !lightsUsed.fence) lightsUsed.fence=gl.FenceSync(0x9117,0);
     stats.graphPasses+=plan.size();
     // The synthesised frame must exclude UI, which is drawn after the scene and warped by nothing.
-    captureFrame();
+    if (layer==InspectionStage::Full) captureFrame();
     gl.BindSampler(13, 0);
     gl.BindFramebuffer(GL_FRAMEBUFFER, outputFramebuffer());
     gl.Viewport(0, 0, outputWidth, outputHeight);

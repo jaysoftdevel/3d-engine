@@ -43,7 +43,8 @@ void Renderer::scatterScene(const ProceduralScatter&s){
 }
 void Renderer::Impl::drawScatter(bool shadow,bool depthOnly){
  if(scatterCommands.empty())return;
- unsigned p=shadow||depthOnly?scatterShadowProgram:compactScene?scatterMinimalProgram:scatterProgram;
+ unsigned p=environment.inspectionStage<InspectionStage::Lighting?inspectionProgram(2):
+     shadow||depthOnly?scatterShadowProgram:compactScene?scatterMinimalProgram:scatterProgram;
  common(p,shadow?lightVP:vp);
  for(auto&s:scatterCommands){
   if(shadow&&(!s.material.castShadow||(localShadowDrawLight&&!s.material.castLocalShadow)))continue;

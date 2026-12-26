@@ -95,6 +95,7 @@ cbuffer Frame : register(b0) {
     uint4 irradianceResources; // atlas SRV, X size, number of planes, Z size
     float4 exposureControls;
     uint4 exposureResources, occlusionResources;
+    // exposureResources.w carries InspectionStage (1 wireframe ... 9 full).
     float4 occlusionReprojection;
     uint4 reflectionDepthHierarchy;
     float4 horizonLight, horizonDirection;

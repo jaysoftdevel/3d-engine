@@ -73,6 +73,22 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
     vector(p,"cameraDepthPlane",projectDepth?V3{-projection.m[10],projection.m[14],1.f}:V3{});
     scalar(p, "overlayNear", camera.nearPlane);
     scalar(p, "overlayBias", 0.f);
+    if (environment.inspectionStage<InspectionStage::Lighting) {
+        vector(p,"eye",camera.position);
+        scalar(p,"viewDistance",settings().viewDistance);
+        if (environment.inspectionStage>=InspectionStage::Vertex) {
+            scalar(p,"windTime",environment.atmosphere.time);
+            scalar(p,"waveStep",environment.deltaSeconds);
+            bind(p,"panelMarks",surfaceDamageTexture,16,0x8C2A);
+        }
+        if (environment.inspectionStage==InspectionStage::Surface) {
+            bind(p,"materialNoise",noiseVolume,12,0x806F);
+            scalar(p,"rainFilmTime",environment.atmosphere.time);
+            vector(p,"sun",normalized(environment.sunDirection));
+            scalar(p,"emissionPresentationScale",std::max(1.f,float(height)/float(std::max(1,outputHeight))));
+        }
+        return;
+    }
     scalar(p, "emissionPresentationScale", std::max(1.f,float(height)/float(std::max(1,outputHeight))));
     // Panel deformation and per-pixel wear share the same local-space impacts.
     bind(p,"panelMarks",surfaceDamageTexture,16,0x8C2A);
@@ -148,9 +164,17 @@ void Renderer::Impl::common(unsigned p, const Mat4 &m) {
 }
 void Renderer::Impl::material(unsigned p, const Material &m) {
     scalar(p, "overlayBias", p==shadowProgram || probeCapture?0.f:m.depthBias);
+    if (environment.inspectionStage<InspectionStage::Vertex) {
+        vector(p,"diagnosticTint",{m.emissive.r,m.emissive.g,m.emissive.b});
+        return;
+    }
     integer(p, "waterMotion", int(m.waterMotion));
     integer(p, "windWeightFromAlpha", m.windWeightFromAlpha);
     scalar(p, "waveStrength", m.waveStrength);
+    if (environment.inspectionStage==InspectionStage::Vertex) {
+        scalar(p,"windStrength",m.windStrength);
+        return;
+    }
     if (p == reactiveProgram) {
         scalar(p, "windStrength", m.windStrength);
         scalar(p, "textureScale", m.textureScale);

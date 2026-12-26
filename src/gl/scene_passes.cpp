@@ -1,9 +1,25 @@
 #include "../internal.hpp"
 #include "../render_graph.hpp"
+#include "../shaders.hpp"
+#include "../scatter_shader.hpp"
 
 namespace rf::gfx {
 
 using namespace vl;
+
+unsigned Renderer::Impl::inspectionProgram(unsigned geometry) {
+    const auto stage=environment.inspectionStage;
+    const unsigned mode=stage<InspectionStage::Vertex?0u:stage==InspectionStage::Vertex?1u:2u;
+    auto& pass=inspectionPrograms[geometry][mode];
+    if (!pass.linked()) pass.prepare(gl,[this,geometry,mode] {
+        std::string fragment=mode==0?shader::inspectionFlat:mode==1?shader::inspectionNormals:shader::sceneFragment;
+        if (mode==2) fragment.insert(fragment.find('\n')+1,"#define JSD_INSPECTION_SURFACE\n");
+        if (geometry==1) return program(shader::tessVertex,fragment,shader::tessControl,shader::tessEvaluation);
+        if (geometry==2) return program(lighting::scatterVertex,fragment);
+        return program(mode==0?shader::inspectionVertex:shader::meshVertex,fragment);
+    });
+    return pass;
+}
 
 unsigned Renderer::Impl::drawTransparency(unsigned source) {
     if (transparentOrder.empty() && particleCommands.empty()) return source;
@@ -162,6 +178,16 @@ void Renderer::Impl::drawOpaqueScene(float farDistance) {
         gl.Enable(0x809D);
     else
         gl.Disable(0x809D);
+    if (environment.inspectionStage<InspectionStage::Lighting) {
+        depthPrepassed=visibilityValid=contactDepthValid=false;
+        drawCommands(inspectionProgram(),vp,false);
+        if (terrainRequested) drawTerrain(false);
+        drawScatter(false);
+        gl.PolygonMode(0x0408,0x1B02);
+        gl.Disable(0x0B71);
+        finishProfile(ProfilePass::Geometry,timeGeometry);
+        return;
+    }
     const bool rays=rtShadowsActive();
     const bool contacts=environment.contactShadows && shadowFbo && ((settings().shadows==Quality::Medium && environment.sunIntensity>0.f) ||
         std::ranges::any_of(lights,[](const Light& light) { return light.intensity>0.f && light.contactShadowReach>=.08f; }));
@@ -209,7 +235,7 @@ void Renderer::Impl::drawOpaqueScene(float farDistance) {
     if (terrainRequested)
         drawTerrain(false);
     drawScatter(false);
-    drawHair();
+    if (environment.inspectionStage>=InspectionStage::Effects) drawHair();
     gl.PolygonMode(0x0408, 0x1B02);
     gl.Enable(0x0B71);
     gl.DepthFunc(0x0203);

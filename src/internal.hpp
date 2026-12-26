@@ -172,6 +172,10 @@ struct Renderer::Impl {
     ShaderProgram minimalProgram, minimalOpaqueProgram, sceneProgram, virtualSceneProgram, shadowProgram, tessProgram, tessShadowProgram;
     // Bindless materials: the four material maps arrive as 64-bit handles instead of bound texture units.
     ShaderProgram bindlessSceneProgram;
+    // Rows: regular meshes, tessellated terrain, scatter. Columns: flat,
+    // deformed normals, unlit material. Linked only on an inspection draw.
+    ShaderProgram inspectionPrograms[3][3];
+    unsigned inspectionProgram(unsigned geometry=0);
     std::array<unsigned, 4> bindlessFallback{};
     std::array<unsigned long long, 4> bindlessFallbackHandle{};
     bool bindlessActive() const {
@@ -608,7 +612,7 @@ struct Renderer::Impl {
     explicit Impl(Context, GraphicsSettings, RendererStartup);
     ~Impl();
     const GraphicsSettings &settings() const { return report.effective; }
-    bool minimalFrame()const{const auto&s=settings();return !customMaterialShader&&s.textureQuality==TextureQuality::Lowest&&s.antiAliasing==AntiAliasing::Off&&s.shadows==Quality::Off&&s.ambientOcclusion==Quality::Off&&s.depthOfField==Quality::Off&&s.globalIllumination==GlobalIllumination::Off&&s.reflections==Quality::Off&&s.edgeFusion==Quality::Off&&s.terrainTessellation==Quality::Off&&s.bloom==Quality::Off&&!s.autoExposure&&s.localExposure==0&&s.motionBlur==Quality::Off&&s.volumetricFog==Quality::Off&&
+    bool minimalFrame()const{if(environment.inspectionStage<InspectionStage::Lighting)return true;const auto&s=settings();return !customMaterialShader&&s.textureQuality==TextureQuality::Lowest&&s.antiAliasing==AntiAliasing::Off&&s.shadows==Quality::Off&&s.ambientOcclusion==Quality::Off&&s.depthOfField==Quality::Off&&s.globalIllumination==GlobalIllumination::Off&&s.reflections==Quality::Off&&s.edgeFusion==Quality::Off&&s.terrainTessellation==Quality::Off&&s.bloom==Quality::Off&&!s.autoExposure&&s.localExposure==0&&s.motionBlur==Quality::Off&&s.volumetricFog==Quality::Off&&
         !s.orderIndependentTransparency&&!s.frameInterpolation&&!s.worldRayShadows&&!s.screenSpaceRefraction&&
         !s.visibilityBuffer&&!s.bindlessTextures&&s.subsurfaceScattering==Quality::Off&&!s.stochasticLighting;}
     unsigned surfaceProgram()const{return compactScene?minimalProgram:sceneProgram;}

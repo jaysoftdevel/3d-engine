@@ -107,7 +107,12 @@ SceneVertex worldVertex(VertexInput input, uint instanceID) {
 }
 
 SceneVertex sceneVs(VertexInput input, uint instanceID : SV_InstanceID) {
-    SceneVertex output = worldVertex(input, instanceID);
+    SceneVertex output;
+    [branch] if (exposureResources.w < 3u) {
+        output = (SceneVertex)0;
+        output.instance = firstInstance + instanceID;
+        output.position = mul(viewProjection, mul(instances[output.instance].model, float4(input.position, 1)));
+    } else output = worldVertex(input, instanceID);
     float bias = clamp(instances[output.instance].movement.w, 0.0, 4.0);
     // At most a few depth bits and three millimetres per bias unit in view
     // space. A floating-point-scaled bias alone still grows with distance.

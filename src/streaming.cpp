@@ -226,6 +226,7 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres) 
     requestTexture(id,edgePixels,distanceMetres,TexturePriority::Visible);
 }
 void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres,TexturePriority priority) {
+    if (inspection_.stage<InspectionStage::Surface) return;
     auto& i=*impl;
     const auto found=i.textures.find(id.value);
     if (found==i.textures.end() || found->second.mips.empty()) return;
@@ -240,6 +241,7 @@ void Renderer::requestTexture(TextureId id,int edgePixels,float distanceMetres,T
         prepareTexture(id,edgePixels,distanceMetres,priority);
 }
 void Renderer::prepareTexture(TextureId id,int edgePixels,float distanceMetres,TexturePriority priority) {
+    if (inspection_.stage<InspectionStage::Surface) return;
     auto& i=*impl;
     const auto found=i.textures.find(id.value);
     if (found==i.textures.end() || !found->second.softwareBc7) return;
@@ -487,6 +489,10 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     }
     // Mesh-only warming can happen in the middle of scene submission.
     if (preloadMeshes) return;
+    if (environment.inspectionStage<InspectionStage::Surface) {
+        textureRequests.clear();
+        return;
+    }
     const auto requestFrame=std::uint64_t(streamingFrame)+1u;
     for (auto& [id,t]:textures) {
         (void)id;

@@ -10,6 +10,7 @@ namespace rf::gfx {
 using namespace vl;
 
 SurfaceDamageId Renderer::surfaceDamage(std::span<const SurfaceMark> marks) {
+    if (inspection_.stage<InspectionStage::Vertex) return {};
     if (marks.empty()) return {};
     auto& ranges=impl->surfaceDamageRanges;
     auto& texels=impl->surfaceDamageTexels;

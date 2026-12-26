@@ -65,7 +65,7 @@ unsigned textureIndex(const Texture* texture) {
 }
 
 Instance packInstance(const auto& impl,const Candidate& candidate,std::span<const Uint4> marks,
-    const GraphicsSettings& settings,const TemporalState* temporalState,bool decals) {
+    const GraphicsSettings& settings,const TemporalState* temporalState,bool decals,InspectionStage stage) {
     const auto& draw=*candidate.draw;
     const auto& m=draw.material;
     const bool lowest=settings.textureQuality==TextureQuality::Lowest;
@@ -82,6 +82,19 @@ Instance packInstance(const auto& impl,const Candidate& candidate,std::span<cons
     damage[3]=m.surfaceSeed;
     const Float4 movement={m.windStrength,m.waveStrength,float(m.waterMotion),m.depthBias};
     const Float4 tire={draw.tireContact.radius,draw.tireContact.compression,m.dust,m.wetnessVariation};
+    if (stage<InspectionStage::Surface) {
+        Instance instance{};
+        instance.model=candidate.model;
+        instance.emission=color4(m.emissive);
+        instance.movement=movement;
+        if (stage==InspectionStage::Vertex) {
+            instance.normalModel=normalMatrix(candidate.model);
+            instance.modes[3]=flags;
+            instance.tire=tire;
+            instance.damage=damage;
+        }
+        return instance;
+    }
     if (!candidate.inCamera && m.alphaMode==AlphaMode::Opaque) {
         // The position-only shadow shader still needs deformation and damage.
         // Normal matrices, lighting fields and texture descriptors are unused.
@@ -180,7 +193,7 @@ void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const D
     auto& damage=scratch.damage;
     damage.assign(impl.damageMarks.size(),{});
     const float focal=float(renderHeight)/(2.f*std::tan(camera.fovDegrees*pi/360.f));
-    const bool considerDepth=cameraFrustum && !settings.wireframe &&
+    const bool considerDepth=cameraFrustum && impl.environment.inspectionStage>=InspectionStage::Lighting && !settings.wireframe &&
         settings.textureQuality!=TextureQuality::Lowest && draws.size()>=16;
     detail::CameraDepthCost depthCost{4.f*focal*focal/(float(renderWidth)*float(renderHeight))};
     const float cameraRange=camera.farPlane>0?camera.farPlane:settings.viewDistance;
@@ -284,6 +297,8 @@ void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const D
     if (candidates.size()>capacity)
         queue.instances.reserve(std::max(candidates.size(),capacity+capacity/2u));
     queue.instances.resize(kept);
+    // Preview atlases are independent of the driving camera's inspection mode.
+    const auto stage=cameraFrustum?impl.environment.inspectionStage:InspectionStage::Full;
     const bool splitPacking=kept>=2048;
     unsigned slot=0;
     for (const auto index:scratch.order.indices) {
@@ -300,7 +315,7 @@ void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const D
                 queue.damage.push_back({vector4(mark.center,mark.radius),vector4(mark.offset,mark.abrasion),
                     vector4(normalized(mark.travel),mark.crumple)});
         }
-        if (!splitPacking) queue.instances[slot]=packInstance(impl,candidate,damage,settings,temporalState,decals);
+        if (!splitPacking) queue.instances[slot]=packInstance(impl,candidate,damage,settings,temporalState,decals,stage);
         const auto alpha=draw.material.alphaMode;
         if (candidate.castsShadow || candidate.castsFarShadow) {
             const unsigned pipeline=(draw.material.doubleSided?1u:0u)+(alpha==AlphaMode::Mask?2u:0u);
@@ -322,7 +337,7 @@ void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const D
             prefetchInstance(scratch,i);
 #endif
             const auto& item=candidates[scratch.order.indices[i]];
-            queue.instances[i]=packInstance(impl,item,damage,settings,temporalState,decals);
+            queue.instances[i]=packInstance(impl,item,damage,settings,temporalState,decals,stage);
         }
     };
     if (splitPacking) lanes=std::max(lanes,jobs.parallelFor(kept,1024,pack));
@@ -334,6 +349,8 @@ void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const D
 Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,const GraphicsSettings& settings,
     const Mat4& glViewProjection,const Mat4& view,const SceneTargets& targets,bool preview,float presentationScale=1.f) {
     Frame frame{};
+    // Spare lane, shared with every native shader. No root layout change.
+    frame.exposureResources[3]=static_cast<unsigned>(env.inspectionStage);
     frame.viewProjection=depthConversion(true)*glViewProjection;
     frame.eyeTime=vector4(camera.position,env.atmosphere.time);
     frame.skyAmbient=color4(env.skyColor,env.ambientIntensity);
@@ -421,7 +438,9 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
     if (subject[2]<=0 || subject[3]<=0) subject={.5f,.39f,.21f,.23f};
     subject[1]=1.f-subject[1];
     frame.speedSubject=subject;
-    frame.effects={env.speedEffects.vignette,preview?0.f:1.f,preview?1.f:0.f,float(settings.bloom)};
+    frame.effects={env.speedEffects.vignette,preview || env.inspectionStage<InspectionStage::Lighting?0.f:1.f,
+        preview?1.f:0.f,float(settings.bloom)};
+    if (env.inspectionStage<InspectionStage::Lighting) frame.skyAmbient={};
     if (!preview && env.contactShadows && !settings.wireframe && settings.shadows>=Quality::High)
         frame.sceneFeatures[1]=static_cast<unsigned>(settings.shadows);
     if (!preview && !settings.wireframe)
@@ -461,7 +480,7 @@ void Renderer::Impl::drawScene() {
     const auto [outputWidth,outputHeight]=gpu.outputSize();
     const auto [width,height]=detail::direct3DSceneExtent(static_cast<unsigned>(outputWidth),
         static_cast<unsigned>(outputHeight),settings.renderScale,static_cast<unsigned>(caps.maxTextureSize),
-        settings.reflections!=Quality::Off && !settings.wireframe);
+        environment.inspectionReflectionExtent || (settings.reflections!=Quality::Off && !settings.wireframe));
     auto& temporal=state.temporal;
     const auto displayWidth=static_cast<unsigned>(outputWidth),displayHeight=static_cast<unsigned>(outputHeight);
     const bool belowNative=width<displayWidth || height<displayHeight;
@@ -671,9 +690,13 @@ void Renderer::Impl::drawScene() {
         ++stats.shadowCascades;
         stats.shadowResolution=std::max(stats.shadowResolution,state.sunFar.edge);
     }
-    tileLights(state.scratch,frame,lights,view,cameraProjection,camera.nearPlane,farPlane,state.scene,&stats);
-    addSprites(state.scratch,sprites,camera,cameraFrustum,frame.rightVector[3],stats);
-    prepareFroxelFog(frame,state.scratch,fogRegions,cameraFrustum,settings,state.scene,farPlane);
+    // prepare() has reset all queues, including tiles, sprites and fog.
+    if (environment.inspectionStage>=InspectionStage::Lighting)
+        tileLights(state.scratch,frame,lights,view,cameraProjection,camera.nearPlane,farPlane,state.scene,&stats);
+    if (environment.inspectionStage>=InspectionStage::Effects) {
+        addSprites(state.scratch,sprites,camera,cameraFrustum,frame.rightVector[3],stats);
+        prepareFroxelFog(frame,state.scratch,fogRegions,cameraFrustum,settings,state.scene,farPlane);
+    }
     if (tier) {
         // Preserve the full aerial range and the grid shape. Only the number
         // of integration steps changes with the sustained GPU load.

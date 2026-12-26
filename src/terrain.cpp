@@ -168,7 +168,8 @@ void Renderer::Impl::drawTerrain(bool shadow, bool depthOnly) {
         return;
     const bool lateDepth = depthPrepassed && opaque && !shadow && !depthOnly;
     const bool depthProgram = shadow || depthOnly;
-    unsigned p = terrainHardware ? (depthProgram ? tessShadowProgram : tessProgram)
+    unsigned p = environment.inspectionStage<InspectionStage::Lighting ? inspectionProgram(terrainHardware?1u:0u)
+                                 : terrainHardware ? (depthProgram ? tessShadowProgram : tessProgram)
                                  : (depthProgram ? shadowProgram : surfaceProgram());
     const Mat4 &matrix = shadow ? lightVP : vp;
     common(p, matrix);

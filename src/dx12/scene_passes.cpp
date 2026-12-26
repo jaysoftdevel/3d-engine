@@ -595,7 +595,7 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
         }
     }
     if (stats) gpu.timestamp(TimingPoint::Transparency);
-    renderBatches(state,queue.transparent,ScenePass::Color,stats);
+    if (!queue.transparent.empty()) renderBatches(state,queue.transparent,ScenePass::Color,stats);
     if (stats) gpu.timestamp(TimingPoint::Particles);
     const auto spriteCount=static_cast<unsigned>(queue.sprites.size());
     if (spriteCount) {
@@ -778,7 +778,9 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
         gpu.transition(targets.depth.Get(),sampledDepth,D3D12_RESOURCE_STATE_DEPTH_WRITE);
     if (stats) {
         ++stats->drawCalls;
-        ++stats->postPasses;
+        // The raw swap-chain transfer is a draw, not a grading pass.
+        if (frame.exposureResources[3]>=static_cast<unsigned>(InspectionStage::Grade) ||
+            frame.displayModes[1] || frame.displayModes[2]) ++stats->postPasses;
         stats->speedEffectsApplied=frame.speedOptions[0]>.0001f || frame.speedOptions[1]>.0001f || frame.effects[0]>.0001f;
         stats->spatialUpscaling=frame.displayModes[2]!=0;
     }

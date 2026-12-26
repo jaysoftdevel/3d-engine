@@ -251,6 +251,11 @@ uint2 packReflectionSurface(float3 normal, float roughness, float3 response) {
 
 template<bool Cutout, bool CaptureReflection>
 float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface) {
+    // Frame-uniform exits precede gradients, map fetches and all lighting.
+    reflectionSurface = uint2(0,0);
+    [branch] if (exposureResources.w < 3u) return float4(instances[input.instance].emission.rgb, 1);
+    [branch] if (exposureResources.w == 3u)
+        return float4(0.5 + 0.5 * normalizeOr(input.normal, float3(0,1,0)), 1);
     Instance d = instances[input.instance];
     [branch] if (!Cutout && !CaptureReflection && d.modes.x == 4u) {
         reflectionSurface = uint2(0, 0);
@@ -374,6 +379,9 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         }
     }
     coat *= 1.0 - 0.91 * panelWear(d, input.source, base, rough, metallic);
+    [branch] if (exposureResources.w == 4u)
+        return float4(base.rgb * orm.r * (0.82 + 0.12 * rough + 0.06 * metallic)
+            + 0.035 * (normal * 0.5 + 0.5) + 0.01 * coat, 1);
     float tread = treadDecal(input, geometricNormal, d.transmission.w);
     base.rgb *= 1.0 - tread * 0.79;
     rough = lerp(rough, max(rough, 0.82), tread * 0.52);
@@ -619,6 +627,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         receiverResponse * indirect) : uint2(0, 0);
     // Each Fresnel channel uses 10 bits. Preserve zero as the no-trace sentinel.
     if (CaptureReflection && usePlane && reflectionSurface.y != 0u) reflectionSurface.y |= 0x40000000u;
+    [branch] if (exposureResources.w < 6u) return float4(max(irradiance, 0), finalAlpha);
     return float4(applyFog(max(irradiance, 0), input.world, length(delta)), finalAlpha);
 }
 

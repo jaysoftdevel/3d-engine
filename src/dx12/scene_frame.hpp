@@ -57,7 +57,7 @@ struct Frame {
     Float4 irradianceOrigin,irradianceInvSpacing;
     Uint4 irradianceResources{noIndex,0u,0u,0u};
     Float4 exposureControls; // adaptation per frame, minimum EV, maximum EV, local strength
-    Uint4 exposureResources{noIndex,noIndex,0u,0u}; // meter history, tile luminance, flags
+    Uint4 exposureResources{noIndex,noIndex,0u,0u}; // meter history, tile luminance, flags, InspectionStage
     Uint4 occlusionResources{0u,noIndex,noIndex,0u}; // quality, current and previous AO
     Float4 occlusionReprojection;
     Uint4 reflectionDepthHierarchy{noIndex,noIndex,0u,0u}; // 4x4 and 16x16 nearest depth

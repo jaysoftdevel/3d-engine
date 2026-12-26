@@ -306,6 +306,7 @@ MeshId Renderer::createLodMesh(std::span<const Vertex> vertices,float error) {
 }
 
 SurfaceDamageId Renderer::surfaceDamage(std::span<const SurfaceMark> marks) {
+    if (inspection_.stage<InspectionStage::Vertex) return {};
     if (marks.empty()) return {};
     if (marks.size()>8 || impl->damageMarks.size()>=2048 || impl->rendered)
         throw std::invalid_argument("Invalid surface damage registration for this frame");
