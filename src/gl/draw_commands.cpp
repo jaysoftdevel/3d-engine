@@ -295,7 +295,13 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
         const auto& left=prepared[a].key;
         const auto& right=prepared[b].key;
         const int compare=std::memcmp(left.data(),right.data(),(left.size()-1u)*sizeof(left[0]));
-        return compare?compare<0:left.back()<right.back();
+        if (compare) return compare<0;
+        if (left.back()!=right.back()) return left.back()<right.back();
+        // Pack camera instances into contiguous ranges. Keep each level
+        // together even when the submission alternates near and far copies.
+        if (prepared[a].lodLevel!=prepared[b].lodLevel)
+            return prepared[a].lodLevel<prepared[b].lodLevel;
+        return prepared[a].cameraVisible && !prepared[b].cameraVisible;
     });
     detail::orderQueue(jobs,transparentOrder,instanceOrder,[&](size_t a, size_t b) {
         return prepared[a].sortDepth > prepared[b].sortDepth;
@@ -466,6 +472,10 @@ void Renderer::Impl::drawCommands(unsigned p, const Mat4 &matrix, bool shadow, b
             same=(first->key==draw.key && !(refractionPass && refractsGlass(a))) ||
                 ((depthOnly || shadow) && sameDepthState(a,b));
         }
+        // Preserve the shared instance slice across level changes. The
+        // general fallback still covers clipped shadow lists and probes.
+        if (same && !transparent && !probeCapture && runLength && first->lodLevel!=draw.lodLevel)
+            same=false;
         if (first && !same) {
             flush();
             first = nullptr;
