@@ -1,4 +1,4 @@
-# JSD Game Engine 0.5.161
+# JSD Game Engine 0.5.162
 
 The OpenGL frame coordinator lives in `src/pipeline.cpp`. Its render targets,
 draw preparation, scene passes, resolve and readback are in `src/gl`. The
@@ -122,6 +122,14 @@ Set `Environment::speedEffects` for radial zoom blur and animated peripheral str
 Version 0.5.76 resolves residual edges at display resolution after temporal accumulation so a settled camera retains edge smoothing. `Renderer::captureRgba()` reads the finished scene before queued UI when called between `render()` and `end()`.
 
 Version 0.5.74 holds temporal projection samples steady once the camera settles. Moving objects continue to use temporal reprojection. Virtual materials blend across mip boundaries when their fine pages are resident and retain the existing asynchronous feedback budget.
+
+JSD 0.5.162 separates the raster margin from the streaming guard. Camera draws
+allow two internal pixels at the frame edge where temporal jitter is possible.
+Off-camera shadow casters are tested against the lit view or the influence
+of a local light. OpenGL keeps independent reflection, probe and paged shadow
+coverage. Windows and Linux share speed-dependent motion-vector limits.
+Driving startup can defer selected GL effects until the application is ready
+to service load-screen events. Binary cache maintenance runs in batches.
 
 JSD 0.5.161 groups opaque OpenGL instances by mesh level and camera visibility, and adds bounded reusable effect slots in frontier/object_pool.hpp.
 

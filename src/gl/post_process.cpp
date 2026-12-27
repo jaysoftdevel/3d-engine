@@ -1,3 +1,4 @@
+#include <frontier/detail/driving_shutter.hpp>
 #include "../internal.hpp"
 #include "../render_graph.hpp"
 
@@ -152,7 +153,7 @@ void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
     const auto& effect=environment.speedEffects;
     const float shutter=camera.optics?camera.optics->shutterSeconds:settings().motionBlurStrength/60.f;
     const float fraction=std::clamp(shutter*environment.motionBlurScale /
-        std::max(1.f/360.f,environment.deltaSeconds),0.f,1.35f);
+        std::max(1.f/360.f,environment.deltaSeconds),0.f,detail::shutterFractionLimit(environment.speedEffects.travel));
     bool shutterActive=settings().motionBlur!=Quality::Off && historyValid && fraction>0.f;
     // A speed streak can recover the sharp pre-shutter subject even when
     // motion vectors vanish. Keep the full lens chain during those shots.
@@ -224,8 +225,9 @@ void Renderer::Impl::postProcessScene(unsigned source,float farDistance) {
 }
 unsigned Renderer::Impl::lensBlur(unsigned current,float farDistance,const TargetBuffer& output) {
     const auto [postWidth,postHeight]=postDimensions();
-    const auto subject=camera.optics?camera.optics->focusDistanceMetres:std::nullopt;
-    const bool autofocus=settings().autoFocus && !subject;
+    const bool fixedFocus=camera.optics && camera.optics->focusDistanceMetres.has_value();
+    const float focusDistance=fixedFocus?*camera.optics->focusDistanceMetres:settings().focusDistance;
+    const bool autofocus=settings().autoFocus && !fixedFocus;
     if (autofocus) {
         unsigned next = 1 - focusIndex;
         gl.UseProgram(focusProgram);
@@ -252,7 +254,7 @@ unsigned Renderer::Impl::lensBlur(unsigned current,float farDistance,const Targe
     projectionTerms(dofProgram, false);
     sampler(dofProgram, "focusMap", focus[focusIndex].texture, 2);
     integer(dofProgram, "autoFocus", autofocus);
-    scalar(dofProgram, "focusDistance", subject.value_or(settings().focusDistance));
+    scalar(dofProgram, "focusDistance", focusDistance);
     integer(dofProgram, "physicalLens", camera.optics.has_value());
     if (camera.optics) {
         scalar(dofProgram, "lensFocalLength", camera.optics->focalLengthMetres);

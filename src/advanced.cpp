@@ -1,3 +1,4 @@
+#include <frontier/detail/driving_shutter.hpp>
 #include "focus_shaders.hpp"
 #include <string>
 #include "advanced_shaders.hpp"
@@ -302,7 +303,7 @@ unsigned Renderer::Impl::shutterBlur(unsigned source,float exposureFraction,cons
     sampler(motionProgram, "surfaceMap", sceneSurface, 2);
     const int quality = int(settings().motionBlur);
     integer(motionProgram, "maxSamples", std::array{0, 7, 11, 19, 25}[quality]);
-    scalar(motionProgram,"maxPixels",std::array{0.f,18.f,32.f,48.f,65.f}[quality]*postHeight/1080.f);
+    scalar(motionProgram,"maxPixels",detail::shutterPixels(unsigned(quality),environment.speedEffects.travel)*postHeight/1080.f);
     scalar(motionProgram, "exposure", exposureFraction);
     scalar(motionProgram,"travel",environment.speedEffects.travel);
     gl.Uniform4fv(uniform(motionProgram,"subject"),1,environment.speedEffects.subject.data());

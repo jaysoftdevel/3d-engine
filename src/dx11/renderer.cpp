@@ -324,8 +324,9 @@ void Renderer::render() {
             const auto up=cross(right,look);
             const float cameraFar=i.camera.farPlane>0.f?i.camera.farPlane:i.report.effective.viewDistance;
             const auto visibility=cameraVisibilityMatrix(i.camera.position,look,i.camera.fovDegrees,
-                float(width)/float(height),i.camera.nearPlane,cameraFar);
-            const CullingFrustum frustum(visibility);
+                float(width)/float(height),i.camera.nearPlane,cameraFar,
+                rasterGuardScale(unsigned(width),unsigned(height)));
+            const CullingFrustum frustum(visibility,i.camera.position,look,cameraFar);
             // Keep the compatibility renderer bounded even in spray from a full grid.
             std::array<const Light*,12> mistLights{};
             bool ranked=false;

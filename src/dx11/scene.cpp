@@ -1,5 +1,7 @@
 #include "scene.hpp"
 #include "../render_graph.hpp"
+#include "../shadow_work.hpp"
+#include <optional>
 #include <frontier/detail/camera_depth.hpp>
 #include "frontier/detail/sun_shadow_grid.hpp"
 
@@ -381,7 +383,11 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             constants.irradianceCells={volume.cells[0],volume.cells[1],volume.cells[2],0u};
         }
     }
-    const CullingFrustum frustum(projection*view),shadowFrustum(lightMatrix);
+    const auto cameraMatrix=projection*view;
+    const CullingFrustum frustum(cameraMatrix,cam.position,cam.direction,cameraFar),shadowFrustum(lightMatrix);
+    std::optional<detail::SunReceiverHull> receivers;
+    if (shadowEdge && width>=16u && height>=16u)
+        receivers.emplace(cameraMatrix,sun,2.f*shadowRange/float(shadowEdge));
     pass.opaque.clear();
     pass.transparent.clear();
     pass.casters.clear();
@@ -403,13 +409,15 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
         const auto range=draw.viewDistanceOverride>0.f?draw.viewDistanceOverride:settings.viewDistance;
         const Candidate candidate{&draw,&mesh,basis,draw.fragmentMode()==4u?std::numeric_limits<float>::max():d};
         const bool solid=draw.material.alphaMode<AlphaMode::Blend;
-        if (draw.drawInCamera && box.distanceSquared(cam.position)<=range*range && frustum.intersects(box)) {
+        const bool inCamera=draw.drawInCamera && box.distanceSquared(cam.position)<=range*range && frustum.intersects(box);
+        if (inCamera) {
             (solid?pass.opaque:pass.transparent).push_back(candidate);
             if (considerDepth && draw.material.alphaMode==AlphaMode::Opaque &&
                 depthCost.add(box.halfExtent,d,mesh.count)>=.025f)
                 pass.occluders.push_back(candidate);
         } else if (!preview) ++stats.culledDraws;
-        if (shadowEdge && solid && draw.material.castShadow && !draw.shadowLightId && shadowFrustum.intersects(box))
+        if (shadowEdge && solid && draw.material.castShadow && !draw.shadowLightId &&
+            shadowFrustum.intersects(box) && (inCamera || !receivers || receivers->contributes(box)))
             pass.casters.push_back(candidate);
     }
     std::ranges::sort(pass.opaque,std::less{},[](const Candidate& item) {

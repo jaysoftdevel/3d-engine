@@ -128,7 +128,13 @@ private:
 #endif
 };
 
+// Streaming has a wide guard. Final submissions only need two internal
+// pixels per edge for projection jitter, rounding and subpixel coverage.
 inline constexpr float cameraGuardScale=1.20f;
+inline constexpr float rasterGuardScale(unsigned width,unsigned height) {
+    const auto shorter=std::max(1u,std::min(width,height));
+    return std::min(cameraGuardScale,1.f+4.f/float(shorter));
+}
 
 inline float cameraRasterFar(float nearPlane,float viewFar) {
     // At long ranges, reserve depth values between the draw cutoff and the sky clear value.

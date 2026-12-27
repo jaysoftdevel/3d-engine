@@ -92,8 +92,9 @@ void Renderer::Impl::prepareParticles() {
     if (particleCommands.empty())
         return;
     const float farLimit=camera.farPlane>0?camera.farPlane:settings().viewDistance;
-    const CullingFrustum frustum(cameraVisibilityMatrix(camera.position,camera.direction,
-        camera.fovDegrees,float(outputWidth)/float(outputHeight),camera.nearPlane,farLimit));
+    // The projected sprite bounds below include its glow, cone or spark
+    // tail. Cull against the actual jittered projection used by the pass.
+    const CullingFrustum frustum(vp,camera.position,camera.direction,farLimit);
     const V3 forward=normalized(camera.direction);
     const float inverseProjectionHeight=2.f/(projection.m[5]*float(height));
     order.reserve(particleCommands.size());

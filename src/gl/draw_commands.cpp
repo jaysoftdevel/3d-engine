@@ -2,6 +2,7 @@
 #include <frontier/detail/camera_depth.hpp>
 #include "../instance_packing.hpp"
 #include "../queue_order.hpp"
+#include "../shadow_work.hpp"
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -158,13 +159,43 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
     const CullingFrustum cameraFrustum(vp,camera.position,camera.direction,farPlane);
     const float rangeSquared=settings().viewDistance*settings().viewDistance;
     const bool shadowSun=shadowFbo && environment.sunIntensity>0.f;
-    const bool shadowLocal=shadowFbo && std::any_of(lights.begin(),lights.end(),[](const Light& light) {
-        return light.castShadow && light.shadowStrength>0.f && light.intensity>0.f;
-    });
+    // A single streetlamp used to keep every off-camera local caster
+    // alive. Test just the finite influence volumes before packing instances.
+    // Fall back conservatively if an unusually large light list fills the array.
+    std::array<const Light*,32> shadowLights{};
+    unsigned shadowCount=0;
+    if (shadowFbo) for (const auto& light:lights) {
+        if (!light.castShadow || light.shadowStrength<=0.f || light.intensity<=0.f) continue;
+        if (shadowCount==shadowLights.size()) { ++shadowCount; break; }
+        shadowLights[shadowCount++]=&light;
+    }
+    const auto affectsLocal=[&](const Draw& draw,const DrawBounds& bounds) {
+        if (!draw.material.castLocalShadow || !shadowCount) return false;
+        if (shadowCount>shadowLights.size()) return true;
+        for (unsigned i=0;i<shadowCount;++i) {
+            const auto& light=*shadowLights[i];
+            if (draw.shadowLightId && draw.shadowLightId!=light.shadowId) continue;
+            const float reach=light.radius+length(light.sourceSpan)+.10f;
+            if (bounds.distanceSquared(light.position)<=reach*reach) return true;
+        }
+        return false;
+    };
     const auto probePositions=environment.inspectionStage>=InspectionStage::Lighting?
         probeCapturePositions():std::array<std::optional<V3>,2>{};
     const auto mirrorFrustum=mirror && !mirror->reuse?
         std::optional<CullingFrustum>(std::in_place,mirror->viewProjection):std::nullopt;
+    // A receiver in the camera frustum can see an off-camera caster along
+    // the sun direction. Do not restrict cached pages or auxiliary views to
+    // today's camera. Their receivers can lie outside this frame.
+    std::optional<detail::SunReceiverHull> sunReceivers;
+    if (shadowSun && !mirrorFrustum && !probePositions[0] && !probePositions[1] &&
+        !pagedShadowsActive() && length(environment.sunDirection)>.1f && shadowSize>=32) {
+        const float reach=environment.shadowDistance>0.f?std::clamp(environment.shadowDistance,16.f,250.f):
+            std::min(settings().viewDistance*.7f,180.f);
+        const float w=reach/std::abs(projection.m[0]),h=reach/std::abs(projection.m[5]);
+        const float radius=std::sqrt(w*w+h*h+reach*reach*.25f)+2.25f;
+        sunReceivers.emplace(vp,normalized(environment.sunDirection),2.f*radius/float(shadowSize/2));
+    }
     const auto reflectionCandidate=[&](const Draw& draw,const DrawBounds& bounds) {
         if (!draw.captureInReflections || draw.material.planarReflection) return false;
         if (mirrorFrustum && bounds.distanceSquared(mirror->camera.position)<=rangeSquared &&
@@ -243,9 +274,11 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
         const bool inCamera=c.drawInCamera && distanceSquared<=cameraRangeSquared && cameraFrustum.intersects(bounds);
         if (!inCamera) {
             const bool solid=c.material.alphaMode==AlphaMode::Opaque || c.material.alphaMode==AlphaMode::Mask;
+            if (!solid) continue;
             const bool shadow=distanceSquared<=rangeSquared && c.material.castShadow &&
-                ((shadowSun && !c.shadowLightId) || (shadowLocal && c.material.castLocalShadow));
-            if (!solid || (!shadow && !reflectionCandidate(c,bounds))) continue;
+                ((shadowSun && !c.shadowLightId && (!sunReceivers || sunReceivers->contributes(bounds))) ||
+                    affectsLocal(c,bounds));
+            if (!shadow && !reflectionCandidate(c,bounds)) continue;
         }
         const auto old=!trackMotion || !c.objectId || c.staticTransform?motionLookup.end():motionLookup.find(c.objectId);
         const bool hasHistory=historyValid && old!=motionLookup.end();

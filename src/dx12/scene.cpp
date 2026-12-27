@@ -1,3 +1,4 @@
+#include <frontier/detail/driving_shutter.hpp>
 #include "scene_state.hpp"
 #include "dxr_layout.hpp"
 #include "driving_budget.hpp"
@@ -487,7 +488,7 @@ void Renderer::Impl::drawScene() {
     const bool temporalActive=settings.antiAliasing==AntiAliasing::TAA;
     const float shutter=camera.optics?camera.optics->shutterSeconds:settings.motionBlurStrength/60.f;
     const float shutterFraction=std::clamp(shutter*environment.motionBlurScale /
-        std::max(1.f/360.f,environment.deltaSeconds),0.f,1.35f);
+        std::max(1.f/360.f,environment.deltaSeconds),0.f,detail::shutterFractionLimit(environment.speedEffects.travel));
     const bool blurActive=!settings.wireframe && settings.motionBlur!=Quality::Off && shutterFraction>.001f;
     const bool motionActive=temporalActive || blurActive;
     if (settings.wireframe || settings.motionBlur==Quality::Off) state.motionFiltered.release(gpu);
@@ -606,7 +607,7 @@ void Renderer::Impl::drawScene() {
             stationaryShutter=frame.speedOptions[0]<=.0001f &&
                 unjittered.m==temporal.previousViewProjection.m;
             const auto quality=static_cast<unsigned>(settings.motionBlur);
-            frame.postMotion={shutterFraction,std::array{0.f,18.f,32.f,48.f,65.f}[quality],
+            frame.postMotion={shutterFraction,detail::shutterPixels(unsigned(quality),environment.speedEffects.travel),
                 std::min(budget.blurTaps,std::array{0.f,7.f,11.f,19.f,25.f}[quality]),
                 environment.speedEffects.travel};
         }
@@ -650,14 +651,14 @@ void Renderer::Impl::drawScene() {
         frame.resources[1]=state.sun.srv.index;
         frame.shadowResources[1]=splitSun?quality:0u;
     }
-    const auto guardedView=cameraVisibilityMatrix(camera.position,camera.direction,camera.fovDegrees,
-        float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane);
-    const CullingFrustum cameraFrustum(guardedView,camera.position,camera.direction,farPlane);
+    const auto rasterView=cameraVisibilityMatrix(camera.position,camera.direction,camera.fovDegrees,
+        float(outputWidth)/float(outputHeight),camera.nearPlane,farPlane,rasterGuardScale(width,height));
+    const CullingFrustum cameraFrustum(rasterView,camera.position,camera.direction,farPlane);
     // Reflection rays can light off-camera hits with either cascade. Keep
     // both complete for DXR and use the extrusion for on-screen receivers.
     std::optional<detail::SunReceiverHull> receivers;
     if (sunFrustum && !(frame.rayResources[2]&1u) && width>=16u && height>=16u)
-        receivers.emplace(guardedView,normalized(environment.sunDirection),
+        receivers.emplace(rasterView,normalized(environment.sunDirection),
             std::max(frame.shadow[3],frame.sunFarShadow[3]));
     prepare(state.scratch,jobs,*this,draws,camera,settings,&cameraFrustum,sunFrustum?&*sunFrustum:nullptr,width,height,&stats,
         motionActive?&temporal:nullptr,sunFarFrustum?&*sunFarFrustum:nullptr,frame.sunFarShadow[3]*.28f,

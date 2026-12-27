@@ -171,6 +171,7 @@ unsigned ProgramCache::getBinary(std::array<std::uint64_t,2> key,const std::func
                 const auto pid=getpid();
 #endif
                 auto temp=file;temp+=std::string(".tmp-")+std::to_string(pid)+"-"+std::to_string(++serial);
+                bool published=false;
                 std::ofstream out(temp,std::ios::binary|std::ios::trunc);
                 if(out){
                     out.write(reinterpret_cast<const char*>(&header),sizeof(header));
@@ -178,10 +179,14 @@ unsigned ProgramCache::getBinary(std::array<std::uint64_t,2> key,const std::func
                     out.write(reinterpret_cast<const char*>(payload.data()),payload.size());out.close();
                     std::error_code ec;if(out){std::filesystem::rename(temp,file,ec);if(!ec){
                         ++counters.stored;counters.compressedPrograms+=packed;
+                        published=true;
+                        lastStored=file;
+                        pendingBytes+=payload.size();
+                        if (++pendingStores>=32u || pendingBytes>=16u*1024u*1024u) maintain();
                         counters.binaryBytes+=bytes.size();counters.cacheBytes+=sizeof(header)+payload.size()+(packed?sizeof(stored):0);
                     }}
                 }
-                std::error_code ec;std::filesystem::remove(temp,ec);trim(file);
+                if (!published) { std::error_code ec;std::filesystem::remove(temp,ec); }
             }
         }
     }
@@ -198,11 +203,20 @@ void ProgramCache::trim(const std::filesystem::path& keep) noexcept{
             const auto size=it->file_size(ec);const auto time=it->last_write_time(ec);if(ec)continue;
             files.push_back({it->path(),time,size});bytes+=size;
         }
+        if (bytes<=256u*1024u*1024u && files.size()<=256) return;
         std::sort(files.begin(),files.end(),[](const auto& a,const auto& b){return a.time<b.time;});
         std::size_t count=files.size();
         for(const auto& file:files){if(bytes<=256u*1024u*1024u&&count<=256)break;if(file.path==keep)continue;
             if(std::filesystem::remove(file.path,ec)){bytes-=file.bytes;--count;}}
     }catch(const std::exception&){} // Cache maintenance must never prevent startup.
 }
-void ProgramCache::complete(){report("Graphics ready");startup.progress={};}
+// One walk per batch, including successful late links after a user skip.
+// A warm launch does no directory scan.
+void ProgramCache::maintain() noexcept {
+    if (!pendingStores) return;
+    trim(lastStored);
+    pendingStores=0;
+    pendingBytes=0;
+}
+void ProgramCache::complete(){maintain();report("Graphics ready");startup.progress={};}
 }

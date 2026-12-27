@@ -18,6 +18,26 @@ void Renderer::Impl::schedule(ShaderProgram& pass,bool active,std::string vertex
     pass.prepare(gl,[this,vertex=std::move(vertex),fragment=std::move(fragment),control,evaluation] {
         return program(vertex,fragment,control,evaluation);
     });
+    if (warmup==ShaderWarmup::Driving && deferOptionalWarmup) {
+        // Only prime variants that a drive with these settings can use. The
+        // menu can still force a lazy link before the deferred pass runs.
+        const auto& config=settings();
+        const bool scene=!minimalFrame();
+        const bool drivingPass=&pass==&speedEffectsProgram || &pass==&previewProgram ||
+            &pass==&lineProgram || &pass==(scene?&scatterProgram:&scatterMinimalProgram) ||
+            (&pass==&scatterShadowProgram && config.shadows!=Quality::Off) ||
+            (scene && ((&pass==&visibilityProgram && config.visibilityBuffer) ||
+                (&pass==&rtShadowProgram && config.worldRayShadows) ||
+                ((&pass==&giInjectProgram || &pass==&giResolveProgram) && config.worldIllumination)));
+        const bool defer=drivingPass || (active && (&pass==&virtualSceneProgram ||
+            &pass==&focusProgram || &pass==&dofProgram || &pass==&motionProgram ||
+            &pass==&tessProgram || &pass==&tessShadowProgram || &pass==&oitSceneProgram ||
+            &pass==&oitCompositeProgram));
+        if (defer) {
+            deferredPrograms.push_back(&pass);
+            return;
+        }
+    }
     if (active) startupPrograms.push_back(&pass);
     else if (warmup==ShaderWarmup::All)
         (deferOptionalWarmup?deferredPrograms:startupPrograms).push_back(&pass);
@@ -33,6 +53,10 @@ void Renderer::Impl::scheduleCompute(ShaderProgram& pass,std::string source) {
     });
     if (warmup==ShaderWarmup::All)
         (deferOptionalWarmup?deferredPrograms:startupPrograms).push_back(&pass);
+    else if (warmup==ShaderWarmup::Driving && deferOptionalWarmup &&
+             ((&pass==&gpuCullProgram && settings().gpuDrivenRendering) ||
+              (&pass==&meshletCullProgram && settings().meshletCulling)))
+        deferredPrograms.push_back(&pass);
 }
 unsigned Renderer::Impl::linkCompute(const std::string& source) {
     const unsigned shader = gl.CreateShader(0x91B9);
@@ -91,6 +115,7 @@ void Renderer::warmupDeferredShaders(const std::function<void(const ShaderBuildP
         }
     }
     deferred.clear();
+    impl->programCache->maintain();
 }
 
 unsigned Renderer::Impl::linkProgram(const std::string& vs,const std::string& fs,const char* tcs,const char* tes){
