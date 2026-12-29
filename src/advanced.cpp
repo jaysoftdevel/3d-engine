@@ -1,3 +1,4 @@
+#include "frontier/punctual.hpp"
 #include <frontier/detail/driving_shutter.hpp>
 #include "focus_shaders.hpp"
 #include <string>
@@ -244,7 +245,7 @@ unsigned Renderer::Impl::applyAtmosphere(unsigned source) {
             const auto& light=lights[j];
             if (light.fogScattering<=0.f || light.intensity<=0.f) continue;
             const auto delta=light.position-camera.position;
-            const float strength=light.intensity*light.fogScattering*(light.color.r+light.color.g+light.color.b)/(1.f+dot(delta,delta));
+            const float strength=light.intensity*light.fogScattering*(light.color.r+light.color.g+light.color.b)/(light.type==LightType::Directional?1.f:1.f+dot(delta,delta));
             order.push_back({j,strength});
         }
         const int count=int(std::min(std::size_t{12},order.size()));
@@ -260,7 +261,7 @@ unsigned Renderer::Impl::applyAtmosphere(unsigned source) {
             vec4("fogLightColor",j,l.color.r,l.color.g,l.color.b,l.intensity*l.fogScattering);
             vec4("fogLightDirection",j,d.x,d.y,d.z,std::cos(l.outerCone));
             vec4("fogLightCone",j,std::cos(l.innerCone),float(detail::packedLightShape(l)),
-                float(l.falloff==LightFalloff::InverseSquare),l.sourceRadiusMetres);
+                float(l.falloff!=LightFalloff::Legacy),punctual(l)?0.f:l.sourceRadiusMetres);
         }
         gl.BindFramebuffer(GL_FRAMEBUFFER,fogScattering.fbo);gl.Viewport(0,0,std::max(1,width/2),std::max(1,height/2));
         gl.BindVertexArray(fullscreenVao);gl.DrawArrays(GL_TRIANGLES,0,3);stats.drawCalls++;stats.postPasses++;
@@ -357,6 +358,9 @@ unsigned Renderer::Impl::applySpeedEffects(unsigned source,unsigned sharpScene,c
     gl.UseProgram(p);
     sampler(p,"source",source,0);
     sampler(p,"sharpScene",sharpScene,1);
+    sampler(p,"speedDepth",sceneDepth,2);
+    projectionTerms(p,false);
+    gl.Uniform2f(uniform(p,"sceneJitter"),jitter[0],jitter[1]);
     integer(p,"restoreSubject",sharpScene!=source && effect.subject[2]>0.f && effect.subject[3]>0.f &&
         effect.radialBlur>.001f);
     scalar(p,"radialBlur",effect.radialBlur);
@@ -458,8 +462,9 @@ void Renderer::resetHistory(bool invalidateProbes) {
 }
 void Renderer::light(const Light &light) {
     if (inspection_.stage<InspectionStage::Lighting) return;
+    validatePunctual(light);
     // Reservoir resampling does not scale with the lights in a tile, so it admits a larger scene.
-    if (impl->lights.size() >= (impl->settings().reservoirLighting ? 8192u : 1024u))
+    if (impl->lights.size() >= (impl->settings().reservoirLighting ? 8192u : 4096u))
         throw std::runtime_error("local light budget exceeded");
     for (float f :
          {light.position.x, light.position.y, light.position.z, light.radius, light.intensity,
@@ -469,9 +474,9 @@ void Renderer::light(const Light &light) {
           light.sourceCrossSpan.x,light.sourceCrossSpan.y,light.sourceCrossSpan.z})
         if (!std::isfinite(f))
             throw std::invalid_argument("nonfinite light");
-    if (light.radius <= 0 || light.intensity < 0 || !std::isfinite(light.sourceRadiusMetres) || light.sourceRadiusMetres <= 0 || light.innerCone < 0 ||
+    if ((light.radius<=0.f && !punctual(light)) || light.intensity < 0 || !std::isfinite(light.sourceRadiusMetres) || light.sourceRadiusMetres <= 0 || light.innerCone < 0 ||
         light.outerCone <= light.innerCone || light.outerCone >= pi ||
-        (light.falloff != LightFalloff::Legacy && light.falloff != LightFalloff::InverseSquare) ||
+        (light.falloff != LightFalloff::Legacy && light.falloff != LightFalloff::InverseSquare && !punctual(light)) ||
         light.color.r < 0 || light.color.g < 0 || light.color.b < 0 || light.shadowStrength<0 || light.shadowStrength>1 ||
         length(light.sourceSpan)>light.radius || length(light.sourceCrossSpan)>light.radius ||
         light.contactShadowReach<0.f || light.fogScattering<0.f || light.fogScattering>1.f ||

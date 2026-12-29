@@ -11,14 +11,14 @@ namespace rf::gfx {
 
 using namespace dx12;
 
-void Renderer::preloadSceneResources() {
+void Renderer::preloadSceneResources(bool paced) {
     auto& i=*impl;
     if (i.observer && i.observer->recordOnly) return;
-    i.streamResources(false,true);
+    i.streamResources(false,true,paced);
     i.gpu.submit(false);
 }
 
-void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
+void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView,bool paced) {
     auto& a=assets(*this);
     if (observer && observer->recordOnly) {
         a.meshRequests.clear();
@@ -112,8 +112,10 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         if (stats.meshUploadBytes>=uploadBudget) break;
         // The byte budget alone admits many small committed-resource allocations in a driving
         // frame. Keep making progress on eligible requests even if the driver or scan was slow.
-        if (!preloadMeshes && !preloadView && uploadedMeshes>=2u &&
-            (uploadedMeshes>=meshAllocationsPerFrame || Clock::now()>=meshDeadline)) break;
+        // Yield to the loading camera between passes. Explicit mesh lists
+        // still finish synchronously, including offline captures.
+        if (!preloadMeshes && (!preloadView || paced) && uploadedMeshes>=2u &&
+            ((!preloadView && uploadedMeshes>=meshAllocationsPerFrame) || Clock::now()>=meshDeadline)) break;
         auto& source=a.meshes.at(id);
         const auto bytes=source.bytes();
         if (bytes>uploadBudget-stats.meshUploadBytes) continue;
@@ -164,8 +166,9 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
         gpu.retire(std::move(pending->resource));
         pending.reset();
     };
-    // On a loading boundary finish outstanding copies before priming the new view.
-    if (preloadView) a.copyQueue.wait();
+    // Offline captures need the copy boundary immediately. A live loader
+    // polls completed fences and keeps drawing while the rest are in flight.
+    if (preloadView && !paced) a.copyQueue.wait();
     a.copyQueue.collect(a.completedCopies);
     for (auto& finished:a.completedCopies) {
         a.copyingTextures.erase(finished.id);
@@ -272,11 +275,11 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView) {
     };
     // Pace normal uploads as well as catch-up work. Each lane can make
     // progress even when the other hits a slow driver allocation.
-    const auto deadline=preloadView?Clock::time_point::max():Clock::now()+detail::textureBurstCpuTime;
+    const auto deadline=preloadView && !paced?Clock::time_point::max():Clock::now()+detail::textureBurstCpuTime;
     std::array<unsigned,2> allocations{};
     bool burst=false;
     const auto missedDeadline=[&](unsigned lane) {
-        if (preloadView || (!burst && !allocations[lane])) return false;
+        if (!burst && !allocations[lane]) return false;
         return Clock::now()>=deadline || (burst && gpu.recentQueueWait());
     };
     const auto streamTexture=[&](unsigned id,unsigned lane,std::size_t& budget) {

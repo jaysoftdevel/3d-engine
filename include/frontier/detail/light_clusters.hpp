@@ -1,6 +1,7 @@
 #pragma once
 
 #include "light_bounds.hpp"
+#include "../renderer.hpp"
 
 #include <optional>
 #include <span>
@@ -46,6 +47,42 @@ inline std::optional<ProjectedLight> projectLightVolume(unsigned index,const Vis
     const auto rectangle=projectLightRectangle(edges,projection,front,back);
     if (!visibleLightRectangle(rectangle)) return {};
     return ProjectedLight{index,rectangle,front,back,edges,origin,radius};
+}
+
+// Do not invent a physical range for unbounded lights. For spotlights only,
+// bound the search by the farthest possible receiver in the current view.
+// This clips the *tile list*, never the radiometry in the shader. An emitter
+// behind the camera can still illuminate a visible surface.
+inline std::optional<ProjectedLight> projectEmitter(unsigned index,const Mat4& projection,
+    float nearPlane,float farPlane,V3 origin,V3 viewAxis,const Light& source) {
+    const auto full=ProjectedLight{index,{-1.f,-1.f,1.f,1.f},nearPlane,farPlane};
+    if (source.type==LightType::Directional) return full;
+    float reach=source.radius;
+    if (reach==0.f) {
+        const auto& m=projection.m;
+        if (source.type!=LightType::Spot || !(farPlane>nearPlane) ||
+            m[0]==0.f || m[5]==0.f || m[1]!=0.f || m[4]!=0.f || m[3]!=0.f || m[7]!=0.f) return full;
+        const float w=std::abs(m[15])+std::abs(m[11])*farPlane;
+        const float x=(w+std::abs(m[8])*farPlane+std::abs(m[12]))/std::abs(m[0]);
+        const float y=(w+std::abs(m[9])*farPlane+std::abs(m[13]))/std::abs(m[5]);
+        reach=length(origin)+length(V3{x,y,farPlane});
+        // A cone entirely facing the camera cannot extend beyond the near
+        // plane. Conversely a forward cone can only reach the far plane.
+        const float sine=std::sin(source.outerCone);
+        const float axial=std::abs(viewAxis.z);
+        if (axial>sine) {
+            const float edge=axial*std::cos(source.outerCone)-
+                sine*std::sqrt(std::max(0.f,1.f-axial*axial));
+            const float depth=viewAxis.z>0.f?-nearPlane-origin.z:farPlane+origin.z;
+            if (edge>.0001f) reach=std::min(reach,std::max(0.f,depth)/(edge-.0001f));
+        }
+        if (!std::isfinite(reach)) return full;
+        reach=reach*1.0001f+.05f;
+    }
+    const auto volume=source.type==LightType::Spot?
+        spotlightBounds(origin,viewAxis,reach,source.outerCone):
+        VisibilityBounds{origin,{reach,reach,reach}};
+    return projectLightVolume(index,volume,projection,nearPlane,farPlane,origin,reach);
 }
 
 struct LightGrid {

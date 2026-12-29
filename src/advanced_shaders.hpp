@@ -4,7 +4,18 @@
 namespace rf::gfx::advanced {
 inline const char* speedEffects=R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;
-uniform sampler2D source,sharpScene;
+uniform sampler2D source,sharpScene,speedDepth;
+uniform vec2 depthTerms,sceneJitter;
+// Sample nearest depth even when rendering below the display resolution.
+// Reconstruct positive view metres, never blur the clear plane.
+float closeWeight(vec2 uv) {
+ ivec2 extent=textureSize(speedDepth,0);
+ ivec2 pixel=clamp(ivec2((uv+sceneJitter)*vec2(extent)),ivec2(0),extent-1);
+ float device=texelFetch(speedDepth,pixel,0).r;
+ float denom=device*2.-1.+depthTerms.x;
+ float z=abs(denom)>1e-8?depthTerms.y/denom:0.;
+ return z>0.?1.-smoothstep(12.,40.,z):0.;
+}
 uniform float radialBlur,streakStrength,stretch,phase,aspect,vignette;
 uniform vec4 subject;
 uniform int restoreSubject;
@@ -25,11 +36,15 @@ void main(){
  if(restoreSubject!=0 && inFocus>.001)
   scene=mix(scene,texture(sharpScene,texcoord).rgb,inFocus);
  float middle=smoothstep(.14,.55,radius),outer=smoothstep(.45,1.10,radius);
- float blur=radialBlur*(.49*middle+.51*outer)*clear;
+ // Lower image space in GL is the approach to the camera. Keep the
+ // horizon crisp. The vector pass handles camera rotation separately.
+ float ground=smoothstep(.04,.44,-p.y);
+ float closeRange=closeWeight(texcoord);
+ float blur=closeRange*radialBlur*min(1.,.51*middle+.49*outer+.63*ground)*clear;
  if(blur>.002){
   // A short optical pull on injection. The long exposure is already
   // integrated along geometry motion, including when the camera turns.
-  vec2 offset=p*(radialBlur*(.035*middle+.096*outer));
+  vec2 offset=p*(radialBlur*closeRange*(.043*middle+.108*outer+.092*ground));
   int samples=outer>.32?12:6;
   vec3 filtered=scene*.46;
   float weights=.46;
@@ -37,8 +52,13 @@ void main(){
    float t=(float(i)-.34)/float(samples);
    vec2 tap=texcoord-offset*t;
    // Never drag the sharp car or cockpit out into the blurred surroundings.
-   float weight=(1.-.56*t)*(1.-protection(tap));
-   filtered+=texture(source,tap).rgb*weight;
+   float weight=(1.-.56*t)*(1.-protection(tap))*closeWeight(tap);
+   // Integrate actual lamp and wet-road radiance with bounded gain.
+   // Normalize the kernel so a flat bright surface cannot get brighter.
+   vec3 sampleLight=textureLod(source,tap,0.).rgb;
+   float peak=max(sampleLight.r,max(sampleLight.g,sampleLight.b));
+   weight*=1.+.64*smoothstep(.70,2.50,peak);
+   filtered+=sampleLight*weight;
    weights+=weight;
   }
   scene=mix(scene,filtered/weights,blur);
@@ -56,7 +76,7 @@ void main(){
       (1.-smoothstep(end-.014,end+.015,radius));
   float stroke=1.-smoothstep(width_*.28,width_+max(fwidth(sector)*.36,.018),dist);
   float fade=smoothstep(0.,.24,progress)*(1.-smoothstep(.80,1.,progress));
-  scene+=vec3(.22,.46,.66)*streakStrength*edge*along*stroke*fade*mix(.56,1.,pattern);
+  scene+=vec3(.22,.46,.66)*streakStrength*closeRange*edge*along*stroke*fade*mix(.56,1.,pattern);
  }
  scene*=1.-vignette*smoothstep(.48,1.24,radius)*clear;
  color=vec4(clamp(scene,vec3(0),vec3(60000)),1);
@@ -85,7 +105,8 @@ void main() {
     ivec2 pixel=pixelAt(texcoord);
     vec4 surface=texelFetch(motionMap,pixel,0);
     float reactive=step(.5,texelFetch(surfaceMap,pixel,0).a);
-    vec2 motion=shutterMotion(surface);
+    float nearField=surface.w>0.?1.-smoothstep(12.,40.,surface.w):0.;
+    vec2 motion=shutterMotion(surface)*nearField;
     float roadExposure=1.,slope=0.,tail=0.;
     if (travel>0.) {
         vec2 delta=(texcoord-.5)*vec2(2.,1.72);
@@ -94,8 +115,8 @@ void main() {
             (1.-smoothstep(10.,17.,surface.w)):0.;
         float flow=travel*(2.-travel);
         float edge=smoothstep(.06,1.06,dot(delta,delta));
-        float nearField=1.-smoothstep(15.,85.,surface.w);
-        float sweep=.34+edge*(.68+nearField*.90);
+        float road=nearField*smoothstep(.035,.41,.5-texcoord.y);
+        float sweep=.34+edge*(.83+nearField*.91)+road*1.32;
         roadExposure=mix(1.,sweep,flow)*(1.-mask);
         roadExposure=min(roadExposure,maxPixels/max(.001,length(motion)));
         motion*=roadExposure;
@@ -104,7 +125,7 @@ void main() {
         vec2 grad=vec2(dFdx(surface.w),dFdy(surface.w));
         float dz=dot(grad,motion)/max(.01,surface.w);
         slope=abs(dz)<.46?dz*flow:0.;
-        tail=.36*flow*edge;
+        tail=flow*(.36*edge+.11*road);
     }
     float span=length(motion);
     if (span<.75 || reactive>.5) return;
@@ -124,7 +145,8 @@ void main() {
         if(any(lessThan(uv,vec2(0))) || any(greaterThan(uv,vec2(1)))) continue;
         ivec2 samplePixel=pixelAt(uv);
         vec4 tap=texelFetch(motionMap,samplePixel,0);
-        float kernel=(1.-2.4*phase*phase)*(1.-sign(phase)*tail);
+        if (!(tap.w>0. && tap.w<40.)) continue;
+        float kernel=(1.-2.4*phase*phase)*(1.-sign(phase)*tail)*(1.-smoothstep(12.,40.,tap.w));
         shutterWeight+=kernel;
         if (texelFetch(surfaceMap,samplePixel,0).a>=.5) continue;
         float expected=surface.w/(1.-slope*offset);
@@ -138,7 +160,7 @@ void main() {
             continue;
         }
         if (tap.z<=0.) continue;
-        vec2 tapMotion=shutterMotion(tap)*roadExposure;
+        vec2 tapMotion=shutterMotion(tap)*roadExposure*nearField;
         float difference=length(tapMotion-motion);
         float agreement=1.-smoothstep(max(1.25,span*.16),max(3.,span*.48),difference);
         float depth=1.-smoothstep(tolerance,tolerance*2.7,abs(tap.w-expected));

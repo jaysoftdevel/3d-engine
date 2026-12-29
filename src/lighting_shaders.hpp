@@ -430,13 +430,18 @@ vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
  localVisibility=0.;
  int record=index*lightTexels;
  vec4 a=texelFetch(lightData,record);
- vec3 delta=a.xyz-P;float dd=dot(delta,delta);
- if(dd>=a.w*a.w||dd<.000001||dot(n,delta)<=0.)return vec3(0);
  vec4 b=texelFetch(lightData,record+1),c=texelFetch(lightData,record+2),d=texelFetch(lightData,record+3);
- float dist=sqrt(dd),range=max(1.-pow(dist/a.w,4.),0.);
- float attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);
- attenuation*=lightAngularWeight(int(d.y),-delta/dist,c.xyz,d.x,c.w);
- if(attenuation<.000001)return vec3(0);
+ int shape=int(d.y);
+ vec3 delta=receiverToLight(shape,a.xyz-P,c.xyz);float dd=dot(delta,delta);
+ if((a.w>0. && dd>=a.w*a.w)||dd<=0.||dot(n,delta)<=0.)return vec3(0);
+ float dist=sqrt(dd),attenuation;
+ if((shape&32)!=0)attenuation=punctualAttenuation(shape,dd,a.w);
+ else{
+  float range=max(1.-pow(dist/a.w,4.),0.);
+  attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);
+ }
+ attenuation*=lightAngularWeight(shape,-delta/dist,c.xyz,d.x,c.w);
+ if(attenuation<=0. || ((shape&32)==0 && attenuation<.000001))return vec3(0);
  emitterRadius=d.w;emitterDistance=dist;
  vec3 reflected=reflect(-v,n),source=emitterAlongRay(record,d.y,delta,reflected);
  vec3 towardRay=reflected*max(dot(source,reflected),0.)-source;
@@ -630,7 +635,7 @@ vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal,float wrap,f
  }
  return value;
 }
-void materialLayers(inout vec3 base,inout float r,inout float metal,vec3 n,float retention,float variance,float depression){
+void materialLayers(inout vec3 base,inout float r,inout float metal,vec3 n,float retention,float variance,float depression,float resin,float resinRough){
  float cover=dust*smoothstep(-.15,.85,n.y);base=mix(base,vec3(.25,.18,.105),cover);
  float drainage=mix(.74,1.,smoothstep(.45,.96,abs(geometricNormal.y)));
  float film=clamp(wetness*mix(1.,retention*drainage,wetnessVariation),0.,1.);
@@ -638,9 +643,9 @@ void materialLayers(inout vec3 base,inout float r,inout float metal,vec3 n,float
   float pixelSize=max(length(dFdx(P)),length(dFdy(P)))*shadingFootprint;
   WaterFilm water;
   if(surfaceWaterFilm==2){
-   water=detailedPavement(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness,pixelSize,sun.y,depression);
+   water=detailedPavement(P,wetness,retention,geometricNormal.y,rainIntensity,resin,resinRough,pixelSize,sun.y,depression);
    pavementPool=water.pooling;
-  }else water=layeredWater(P,wetness,retention,geometricNormal.y,rainIntensity,clearcoat,clearcoatRoughness,depression);
+  }else water=layeredWater(P,wetness,retention,geometricNormal.y,rainIntensity,resin,resinRough,depression);
   base*=1.-water.darkening;
   r=mix(mix(r,.9,cover),max(.085,r*.45),film);
   metal*=1.-cover;
@@ -660,10 +665,10 @@ void materialLayers(inout vec3 base,inout float r,inout float metal,vec3 n,float
  r=mix(r,mix(.46,.29,retention),film*.46);
  // Water levels over aggregate. Keep the substrate normal for diffuse light and rough substrate highlights.
  float leveling=pooling*mix(.42,.91,retention);
- coatNormal=safeNormal(mix(n,geometricNormal,max(leveling,clearcoat*(probeReflectionsOnly!=0?.92:.22))),n);
- coatAmount=1.-(1.-clearcoat)*(1.-film);
+ coatNormal=safeNormal(mix(n,geometricNormal,max(leveling,resin*(probeReflectionsOnly!=0?.92:.22))),n);
+ coatAmount=1.-(1.-resin)*(1.-film);
  float filmRoughness=mix(.235,.069,retention);
- float coatR=mix(clearcoatRoughness,filmRoughness,film);
+ float coatR=mix(resinRough,filmRoughness,film);
  coatRoughness=clamp(sqrt(coatR*coatR+variance*.18*(1.-leveling)),.06,1.);
 }
 )LAYER";

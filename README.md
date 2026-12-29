@@ -1,4 +1,10 @@
-# JSD Game Engine 0.5.162
+# JSD Game Engine 0.5.167
+
+The glTF loader exposes active `KHR_lights_punctual` instances in `SceneAsset::lights`. Each instance references a scene node. `GpuScene::draw` samples the light transforms with the animation pose. Rigid models expose chassis-space lights through `GpuRigidModel::lights()`. Call `drawLights(root, idBase)` once per instance, or submit the individual sources yourself for switched circuits. Apex Relay handles its own vehicle circuits.
+
+The renderer accepts `LightFalloff::Punctual` for point and spot sources and `LightType::Directional` for parallel illumination. The optional range uses zero internally for unbounded emission. `frontier/punctual.hpp` provides the CPU transform, validation and attenuation helpers. Imported project objects carry the `khrPunctual` component. For these objects the serialized brightness field stores candela or lux directly.
+
+The driving shutter uses linear camera depth on all three backends. Nearby pavement and scenery receive speed blur. Blur fades from 12 to 40 metres, with a matching cutoff for individual samples and speed-sensitive material filtering. The optical focus control is independent.
 
 The OpenGL frame coordinator lives in `src/pipeline.cpp`. Its render targets,
 draw preparation, scene passes, resolve and readback are in `src/gl`. The
@@ -122,6 +128,14 @@ Set `Environment::speedEffects` for radial zoom blur and animated peripheral str
 Version 0.5.76 resolves residual edges at display resolution after temporal accumulation so a settled camera retains edge smoothing. `Renderer::captureRgba()` reads the finished scene before queued UI when called between `render()` and `end()`.
 
 Version 0.5.74 holds temporal projection samples steady once the camera settles. Moving objects continue to use temporal reprojection. Virtual materials blend across mip boundaries when their fine pages are resident and retain the existing asynchronous feedback budget.
+
+JSD 0.5.163 keeps an ordered mesh residency list on OpenGL. Submitting or
+requesting a resident mesh pins it through the current frame. Interactive
+retirement releases at most 48 meshes per frame on GL and D3D11. D3D12
+skips pipeline warm-up on changes confined to internal render scale.
+The shared projector distribution resolves nearby low-beam cores.
+The driving shutter favors the lower viewport and bright moving highlights
+with the same number of samples per pixel at maximum exposure.
 
 JSD 0.5.162 separates the raster margin from the streaming guard. Camera draws
 allow two internal pixels at the frame edge where temporal jitter is possible.

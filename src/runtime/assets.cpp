@@ -1,6 +1,11 @@
+#include <frontier/punctual.hpp>
 #include "jsd/filesystem.hpp"
 #include "jsd/assets.hpp"
 #include "jsd/rigid_batches.hpp"
+#include "jsd/rigid_upload.hpp"
+#include "frontier/jobs.hpp"
+#include "../texture_filter.hpp"
+#include "../texture_blocks.hpp"
 #include "jsd/asset_package.hpp"
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -94,6 +99,42 @@ std::vector<Mat4> worldMatrices(const SceneAsset &a, std::vector<Mat4> local) {
         visit(i);
     return local;
 }
+// Independent BC blocks can be encoded in parallel with no changes to
+// their bitstream. Keep the display thread free and cap extra workers even
+// on many-core systems. Small maps do not need a pool or intermediate copy.
+std::vector<unsigned char> packRigidMip(gfx::TextureBlocks format,int width,int height,
+                                        std::span<const unsigned char> pixels) {
+    RigidUpload::checkpoint();
+    if (pixels.size()<256u*1024u || height<8)
+        return gfx::compressTextureBlocks(format,width,height,pixels);
+    static auto helpers=[]()->std::unique_ptr<rf::Jobs>{
+        const unsigned cpus=rf::availableHardwareThreads();
+        if (cpus<4u) return {};
+        try { return std::make_unique<rf::Jobs>(cpus>=6u?2u:1u); }
+        catch (const std::system_error&) { return {}; }
+    }();
+    const auto stride=gfx::detail::textureBlockBytes(format,width,4);
+    const auto rows=(std::size_t(height)+3u)/4u;
+    std::vector<unsigned char> packed(rows*stride);
+    // Each batch ends on a four-texel boundary. Only the final band can
+    // require edge padding. Re-check the selection between batches.
+    const std::size_t batch=std::max<std::size_t>(1u,49152u/unsigned(width));
+    for (std::size_t first=0;first<rows;first+=batch) {
+        RigidUpload::checkpoint();
+        const auto count=std::min(batch,rows-first);
+        auto encode=[&](std::size_t lo,std::size_t hi) {
+            const int y=int((first+lo)*4u);
+            const int h=std::min(int((hi-lo)*4u),height-y);
+            const auto pitch=std::size_t(width)*4u;
+            const auto block=gfx::compressTextureBlocks(format,width,h,pixels.subspan(y*pitch,h*pitch));
+            std::copy(block.begin(),block.end(),packed.data()+(first+lo)*stride);
+        };
+        if (helpers) helpers->parallelFor(count,std::max<std::size_t>(1,4096u/unsigned(width)),encode);
+        else encode(0,count);
+    }
+    return packed;
+}
+
 std::vector<gfx::Material> uploadMaterials(gfx::Renderer &renderer, const SceneAsset &asset,
                                            std::vector<gfx::TextureId> &textures,
                                            RigidTextureStorage storage=RigidTextureStorage::Rgba) {
@@ -109,8 +150,39 @@ std::vector<gfx::Material> uploadMaterials(gfx::Renderer &renderer, const SceneA
         const auto key = std::tuple{index, srgb,blocks};
         if (const auto it = uploaded.find(key); it != uploaded.end())
             return it->second;
-        const auto id=blocks==Format::None?renderer.createTexture(image.width,image.height,image.rgba,srgb):
-            renderer.stageTexture(image.width,image.height,image.rgba,srgb,blocks,edge);
+        gfx::TextureId id{};
+        if (RigidUpload::active() && edge>=128 && edge<=4096 &&
+            storage==RigidTextureStorage::Compressed) {
+            // Mip filtering and BC compression dominate cold imports. Do both
+            // on the builder, retaining raw levels for adapters lacking BC.
+            gfx::PreparedMipChain levels,packed;
+            levels.push_back(image.rgba);
+            const int w=image.width,h=image.height;
+            for (int x=w,y=h;x>1 || y>1;) {
+                RigidUpload::checkpoint();
+                const int nx=std::max(1,x/2),ny=std::max(1,y/2);
+                levels.push_back(gfx::detail::resizeRgba(levels.back(),x,y,nx,ny,srgb));
+                x=nx;
+                y=ny;
+            }
+            blocks=gfx::detail::compatibleTextureBlocks(blocks,levels,{});
+            if (blocks!=Format::None) {
+                int x=w,y=h;
+                for (const auto& pixels:levels) {
+                    packed.push_back(packRigidMip(blocks,x,y,pixels));
+                    x=std::max(1,x/2);
+                    y=std::max(1,y/2);
+                }
+            }
+            RigidUpload::run([&]{
+                id=renderer.stageTextureMips(w,h,std::move(levels),srgb,blocks,128,std::move(packed));
+            });
+        } else {
+            RigidUpload::run([&]{
+                id=blocks==Format::None?renderer.createTexture(image.width,image.height,image.rgba,srgb):
+                    renderer.stageTexture(image.width,image.height,image.rgba,srgb,blocks,edge);
+            });
+        }
         textures.push_back(id);
         uploaded.emplace(key, id);
         return id;
@@ -208,6 +280,7 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
     // geometry before reserving any new primitive, independently of file size.
     std::size_t remainingGeometry = std::size_t{2} * 1024u * 1024u * 1024u;
     for (size_t i = 0; i < raw->images_count; i++) {
+        RigidUpload::checkpoint();
         auto &image = raw->images[i];
         std::vector<unsigned char> data;
         if (image.uri) {
@@ -278,6 +351,7 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
     std::vector<std::vector<int>> meshIndices(raw->meshes_count);
     for (size_t mi = 0; mi < raw->meshes_count; mi++)
         for (size_t pi = 0; pi < raw->meshes[mi].primitives_count; pi++) {
+            RigidUpload::checkpoint();
             auto &p = raw->meshes[mi].primitives[pi];
             if (p.type != cgltf_primitive_type_triangles || p.has_draco_mesh_compression)
                 throw std::runtime_error("requires uncompressed triangle glTF primitives");
@@ -321,6 +395,7 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
             if (indexed) {
                 mesh.indices.reserve(count);
                 for (size_t i = 0; i < count; ++i) {
+                    if ((i & 262143u)==0) RigidUpload::checkpoint();
                     const auto index = cgltf_accessor_read_index(p.indices, i);
                     if (index >= vertexCount)
                         throw std::runtime_error("mesh index outside position accessor");
@@ -328,6 +403,7 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
                 }
             }
             for (size_t i = 0; i < vertexCount; i++) {
+                if ((i & 65535u)==0) RigidUpload::checkpoint();
                 size_t index = p.indices && !indexed ? cgltf_accessor_read_index(p.indices, i) : i;
                 float v[4] = {0, 0, 0, 1};
                 if (!cgltf_accessor_read_float(position, index, v, 3))
@@ -374,9 +450,48 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
             meshIndices[mi].push_back(static_cast<int>(out.meshes.size()));
             out.meshes.push_back(std::move(mesh));
         }
+    // A definition is a resource, not an emitter until a scene node references it.
+    const auto *active = raw->scene ? raw->scene : raw->scenes_count ? raw->scenes : nullptr;
+    std::vector<bool> live(raw->nodes_count, !active);
+    if (active && raw->lights_count) {
+        std::vector<const cgltf_node*> stack;
+        for (size_t i=0; i<active->nodes_count; ++i) stack.push_back(active->nodes[i]);
+        while (!stack.empty()) {
+            auto *node=stack.back();
+            stack.pop_back();
+            auto index=size_t(node-raw->nodes);
+            if (live.at(index)) continue;
+            live[index]=true;
+            for (size_t i=0; i<node->children_count; ++i) stack.push_back(node->children[i]);
+        }
+    }
     for (size_t i = 0; i < raw->nodes_count; i++) {
         auto &n = raw->nodes[i];
         AssetNode node;
+        if (n.light && live[i]) {
+            auto &k = *n.light;
+            gfx::Light l;
+            switch (k.type) {
+            case cgltf_light_type_spot: l.type=gfx::LightType::Spot; break;
+            case cgltf_light_type_point: l.type=gfx::LightType::Point; break;
+            case cgltf_light_type_directional: l.type=gfx::LightType::Directional; break;
+            default: throw std::runtime_error("Invalid KHR_lights_punctual type");
+            }
+            l.falloff=gfx::LightFalloff::Punctual;
+            l.position={};
+            l.direction={0,0,-1};
+            l.color={k.color[0], k.color[1], k.color[2], 1.f};
+            l.intensity=k.intensity;
+            l.radius=l.type==gfx::LightType::Directional ? 0.f : k.range;
+            if (l.type==gfx::LightType::Spot) {
+                l.innerCone=k.spot_inner_cone_angle;
+                l.outerCone=k.spot_outer_cone_angle;
+            }
+            l.contactShadowReach=0.f;
+            l.stableDirectLighting=true;
+            gfx::validatePunctual(l);
+            out.lights.push_back({i, l, k.name ? k.name : "", n.extras.data ? n.extras.data : ""});
+        }
         if (n.name)
             node.name = n.name;
         node.parent = n.parent ? int(n.parent - raw->nodes) : -1;
@@ -566,6 +681,12 @@ GpuScene::~GpuScene() {
 }
 void GpuScene::draw(float seconds, int animation, const Mat4 &root, uint64_t idBase) {
     auto pose = sampleAnimation(asset, animation, seconds);
+    for (const auto& source : asset.lights) {
+        if (source.light.intensity<=0.f) continue;
+        auto light=gfx::transformPunctual(source.light,root*pose.at(source.node));
+        light.shadowId=idBase ? idBase+source.node+1 : 0;
+        renderer->light(light);
+    }
     for (auto &record : records) {
         auto &node = asset.nodes[record.node];
         auto &m = asset.meshes[record.mesh];
@@ -598,6 +719,8 @@ GpuRigidModel::GpuRigidModel(gfx::Renderer &r,SceneAsset asset,std::string_view 
     if (!asset.skins.empty() || !asset.animations.empty())
         throw std::invalid_argument("Rigid glTF models require unskinned, unanimated nodes");
     const auto pose = sampleAnimation(asset, -1, 0.f);
+    for (const auto& source : asset.lights)
+        lights_.push_back(gfx::transformPunctual(source.light,pose.at(source.node)));
     struct MeshRange { std::size_t first = 0, count = 0; };
     std::vector<MeshRange> ranges(asset.meshes.size());
     meshes.reserve(asset.meshes.size());
@@ -619,21 +742,29 @@ GpuRigidModel::GpuRigidModel(gfx::Renderer &r,SceneAsset asset,std::string_view 
                     // immediate renderer's per-draw vertex or index limits.
                     const bool splitResident = !source.indices.empty() &&
                         (source.vertices.size() > 1000000u || source.indices.size() > 3000000u);
-                    if (staged || splitResident) {
+                    const bool splitPreview = RigidUpload::active() &&
+                        source.vertices.size()*sizeof(gfx::Vertex)+source.indices.size()*sizeof(unsigned)>
+                            detail::rigidBatchBytes;
+                    if (staged || splitResident || splitPreview) {
                         detail::stageRigidTriangles(source, [&](std::vector<gfx::Vertex>&& vertices,
                                                                 std::vector<unsigned>&& indices) {
                             // Reserve the ownership slot before creating the GPU handle.
                             auto& handle = meshes.emplace_back();
-                            if (!staged)
-                                handle = renderer.createIndexedMesh(vertices, indices);
-                            else
-                                handle = indices.empty() ? renderer.stageMesh(std::move(vertices))
-                                    : renderer.stageIndexedMesh(std::move(vertices), std::move(indices));
+                            RigidUpload::run([&] {
+                                if (!staged)
+                                    handle = indices.empty() ? renderer.createMesh(vertices)
+                                        : renderer.createIndexedMesh(vertices, indices);
+                                else
+                                    handle = indices.empty() ? renderer.stageMesh(std::move(vertices))
+                                        : renderer.stageIndexedMesh(std::move(vertices), std::move(indices));
+                            }, staged ? RigidUpload::Kind::Stage : RigidUpload::Kind::Create);
                         });
                     } else {
                         auto& handle = meshes.emplace_back();
-                        handle = source.indices.empty() ? renderer.createMesh(source.vertices)
-                            : renderer.createIndexedMesh(source.vertices, source.indices);
+                        RigidUpload::run([&] {
+                            handle = source.indices.empty() ? renderer.createMesh(source.vertices)
+                                : renderer.createIndexedMesh(source.vertices, source.indices);
+                        });
                     }
                     range.count = meshes.size() - range.first;
                     // Large split inputs are no longer needed, even for instanced nodes.
@@ -653,15 +784,23 @@ GpuRigidModel::GpuRigidModel(gfx::Renderer &r,SceneAsset asset,std::string_view 
         throw;
     }
 }
+void GpuRigidModel::drawLights(const Mat4& root,uint64_t idBase) const {
+    for (size_t i=0; i<lights_.size(); ++i) {
+        if (lights_[i].intensity<=0.f) continue;
+        auto light=gfx::transformPunctual(lights_[i],root);
+        light.shadowId=idBase ? idBase+i+1 : 0;
+        renderer.light(light);
+    }
+}
 void GpuRigidModel::requestTextures(int edgePixels,float distanceMetres) {
     for (const auto texture:textures) renderer.requestTexture(texture,edgePixels,distanceMetres);
 }
 void GpuRigidModel::release() {
     for (auto mesh : meshes)
         if (mesh.value)
-            renderer.destroyMesh(mesh);
+            RigidUpload::run([&]{ renderer.destroyMesh(mesh); },RigidUpload::Kind::Release);
     for (auto texture : textures)
-        renderer.destroyTexture(texture);
+        RigidUpload::run([&]{ renderer.destroyTexture(texture); },RigidUpload::Kind::Release);
 }
 GpuRigidModel::~GpuRigidModel() {
     release();

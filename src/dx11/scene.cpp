@@ -1,3 +1,4 @@
+#include "frontier/detail/light_shape.hpp"
 #include "scene.hpp"
 #include "../render_graph.hpp"
 #include "../shadow_work.hpp"
@@ -187,16 +188,13 @@ void Scene::lights(Frame& constants,std::span<const Light> sources,const Mat4& v
         if (source.intensity<=0.f) continue;
         const auto direction=normalized(source.direction);
         const auto p=transformPoint(view,source.position);
-        const auto box=source.type==LightType::Spot?
-            detail::spotlightBounds(p,transformVector(view,direction),source.radius,source.outerCone):
-            VisibilityBounds{p,{source.radius,source.radius,source.radius}};
-        const auto screen=detail::projectLightVolume(unsigned(lamps.size()),box,projection,constants.depthRange[0],
-            constants.depthRange[1],p,source.radius);
+        const auto screen=detail::projectEmitter(unsigned(lamps.size()),projection,constants.depthRange[0],
+            constants.depthRange[1],p,transformVector(view,direction),source);
         if (!screen) continue;
-        const unsigned shape=source.type!=LightType::Spot?0u:1u | (unsigned(source.spotPattern)<<2u);
+        const unsigned shape=detail::packedLightShape(source);
         lamps.push_back({vector(source.position,source.radius),rgba(source.color,source.intensity),
             vector(direction,std::cos(source.outerCone)),{std::cos(source.innerCone),float(shape),
-            source.falloff==LightFalloff::InverseSquare?1.f:0.f,std::max(.08f,source.sourceRadiusMetres)}});
+            source.falloff!=LightFalloff::Legacy?1.f:0.f,punctual(source)?0.f:std::max(.08f,source.sourceRadiusMetres)}});
         projected.push_back(*screen);
     }
     if (lamps.empty()) return;
@@ -513,7 +511,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             {m.surfaceWaterFilm?(report.requested.reflections==Quality::Ultra?2.f:1.f):0.f,
                 m.alphaMode==AlphaMode::Opaque && m.ormTexture.value?m.glassReflectance:0.f,m.celShaded?1.f:0.f,m.subsurfaceRadius},
             rgba(m.subsurfaceColor,report.requested.textureQuality==TextureQuality::Lowest?0.f:
-                std::max(m.thinTransmission,report.requested.subsurfaceScattering==Quality::Off?0.f:m.subsurface))};
+                std::max(m.thinTransmission,report.requested.subsurfaceScattering==Quality::Off?0.f:m.subsurface)),m.refinish};
         ctx.UpdateSubresource(pass.object.Get(),0,nullptr,&instance,0,0);
         if (boundMesh!=item.mesh) {
             constexpr UINT stride=sizeof(Vertex),offset=0;
@@ -671,7 +669,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             ctx.PSSetConstantBuffers(2,1,pass.presentation.GetAddressOf());
             ctx.PSSetShaderResources(7,1,hdr.view.GetAddressOf());
             // The scene DSV is detached. Reuse its view, with no copy or extra pass.
-            if (lens) ctx.PSSetShaderResources(4,1,depth.view.GetAddressOf());
+            if (lens || env.speedEffects.radialBlur>.001f) ctx.PSSetShaderResources(4,1,depth.view.GetAddressOf());
             // Solar visibility is still evaluated only at the fullscreen vertices.
             const bool solar=bloom && settings.bloomStrength>0.f && env.explicitSunDisc &&
                 env.sunIntensity>0.f && sun.y>0.f && dot(sun,cam.direction)>0.f;

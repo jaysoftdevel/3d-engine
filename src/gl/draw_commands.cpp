@@ -242,7 +242,8 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
                         bits(a.subsurface),bits(a.subsurfaceRadius),bits(a.subsurfaceColor.r),bits(a.subsurfaceColor.g),bits(a.subsurfaceColor.b),
                         bits(a.interiorDepthMetres),unsigned(a.planarReflection),bits(a.depthBias),
                         unsigned(a.probeReflectionsOnly),bits(a.parallaxDepthMetres),bits(a.thinTransmission),
-                        unsigned(a.receivesTireDecals),c.mesh.value};
+                        unsigned(a.receivesTireDecals),bits(a.refinish[0]),bits(a.refinish[1]),
+                        bits(a.refinish[2]),bits(a.refinish[3]),c.mesh.value};
     };
     const auto &meshLookup = std::as_const(meshes);
     const auto &motionLookup = std::as_const(previousModels);

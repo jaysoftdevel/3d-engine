@@ -76,10 +76,11 @@ void ProjectCapture::submitted(const gfx::Draw&draw){uint64_t source=draw.object
 void ProjectCapture::lightSubmitted(const gfx::Light&l){
  uint64_t key=impl->lightIndex++;Id id;
  auto transform=Transform{};transform.position=l.position;
- if(l.type==gfx::LightType::Spot)transform=decompose(rf::inverse(rf::lookAt(l.position,l.position+rf::normalized(l.direction))));
+ if(l.type!=gfx::LightType::Point)transform=decompose(rf::inverse(rf::lookAt(l.position,l.position+rf::normalized(l.direction))));
  if(!impl->lights.contains(key)){
-  id=document.add(l.type==gfx::LightType::Spot?Kind::SpotLight:Kind::PointLight,"Scene light "+std::to_string(key+1));impl->lights[key]=id;
+  id=document.add(l.type==gfx::LightType::Directional?Kind::DirectionalLight:l.type==gfx::LightType::Spot?Kind::SpotLight:Kind::PointLight,"Scene light "+std::to_string(key+1));impl->lights[key]=id;
   auto*o=document.find(id);o->parent=2;o->transform=transform;o->lightColor=l.color;o->lightRange=l.radius;o->lumens=l.intensity;o->innerCone=l.innerCone;o->outerCone=l.outerCone;
+  o->components["khrPunctual"]=l.falloff==gfx::LightFalloff::Punctual||l.type==gfx::LightType::Directional;
   o->components["legacyLight"]=l.falloff==gfx::LightFalloff::Legacy;o->components["photometricCandela"]=l.falloff==gfx::LightFalloff::InverseSquare;
   o->components["castShadow"]=l.castShadow;o->components["sourceRadiusMetres"]=l.sourceRadiusMetres;
   o->components["fogScattering"]=l.fogScattering;

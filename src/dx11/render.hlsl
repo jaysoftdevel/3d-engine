@@ -12,7 +12,7 @@ cbuffer Frame : register(b0) {
 };
 cbuffer Instance : register(b1) {
     float4x4 model, normalModel;
-    float4 albedo, emission, finish, features, options, car, movement, optics, weather, scatterTint;
+    float4 albedo, emission, finish, features, options, car, movement, optics, weather, scatterTint, refinish;
 };
 cbuffer Resolve : register(b2) {
     float4 sourceSize, tone, style, speedOptions, protectedSubject;
@@ -242,6 +242,10 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     float variance=min(.16,.20*(dot(nx,nx)+dot(ny,ny))+.30*roughSpan*roughSpan*finish.x*finish.x);
     orm.a=saturate(orm.a+retained);
     float dryRough=finish.x*saturate(orm.g-.22*retained);
+    float metal=saturate(finish.y*orm.b);
+    float resin=optics.x,resinRough=optics.y;
+    if (refinish.w>0.0)
+        refinishSurface(refinish.xyz,refinish.w,dot(normal,view),input.color.a,color,dryRough,metal,resin,resinRough);
     float drainage=lerp(.74,1.0,smoothstep(.45,.96,abs(geometric.y)));
     if (weather.x>.5 && features.x<.5) {
         orm.a = pavementRetention(orm.a, input.color.a);
@@ -250,16 +254,16 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
         base.a = 1.0;
     }
     float wet=saturate(finish.z*lerp(1.0,orm.a*drainage,optics.z));
-    WaterFilm film={0.0,wet*.20,max(optics.x,wet*.68),optics.y};
+    WaterFilm film={0.0,wet*.20,max(resin,wet*.68),resinRough};
     bool pavedFilm=weather.x>.5 && finish.z>.001;
     bool detailedFilm=pavedFilm && weather.x>1.5;
     [branch] if (detailedFilm)
-        film=detailedPavement(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y,wetFootprint,sun.y,depression);
-    else if (pavedFilm) film=layeredWater(input.world,finish.z,orm.a,geometric.y,horizonLight.w,optics.x,optics.y,depression);
+        film=detailedPavement(input.world,finish.z,orm.a,geometric.y,horizonLight.w,resin,resinRough,wetFootprint,sun.y,depression);
+    else if (pavedFilm) film=layeredWater(input.world,finish.z,orm.a,geometric.y,horizonLight.w,resin,resinRough,depression);
     float pavementPool=detailedFilm?film.pooling:-1.0;
     float coat=film.coat;
     float coatRough=sqrt(saturate(film.roughness*film.roughness+variance*(.32-.22*film.pooling)));
-    float leveling=pavedFilm?max(wet*.46,film.pooling*.91):max(optics.x*.60,wet*.66);
+    float leveling=pavedFilm?max(wet*.46,film.pooling*.91):max(resin*.60,wet*.66);
     if (detailedFilm) leveling=pavementLeveling(wet,film.pooling);
     float3 coatNormal=safeNormalize(lerp(normal,geometric,leveling),normal);
     if (pavedFilm) {
@@ -279,11 +283,10 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
         rough=lerp(rough,.9,abrasion);
         coat*=1.0-.82*abrasion;
     }
-    float metal=saturate(finish.y*orm.b);
     [branch] if (irradianceCells.w==4u)
         return float4(color*orm.r*(.82+.12*rough+.06*metal)+.035*(normal*.5+.5)+.01*coat,1);
     float pane=max(0.0,weather.y-.04)*orm.a*(1.0-metal);
-    color=layeredPigment(color,metal,min(optics.x,coat),rough,dot(normal,view))*(1.0-pane);
+    color=layeredPigment(color,metal,min(resin,coat),rough,dot(normal,view))*(1.0-pane);
     float skySide=dot(normal.xz,sun.xz)*saturate(sun.w);
     float3 ambient=lerp(ground.rgb,sky.rgb,saturate(normal.y*.5+.5+.135*skySide))*sky.a;
     if (irradianceOrigin.w>0.0) {
@@ -319,14 +322,19 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
         float3 local=0;
         [loop] for (uint index=0;index<range.y;++index) {
             Lamp lamp=lamps[tileLights[range.x+index]];
-            float3 delta=lamp.positionRadius.xyz-input.world;
+            int shape=(int)lamp.shape.y;
+            float3 delta=receiverToLight(shape,lamp.positionRadius.xyz-input.world,lamp.directionCone.xyz);
             float square=dot(delta,delta);
             float extent=lamp.positionRadius.w;
-            if (square>=extent*extent || square<.00001) continue;
+            if ((extent>0 && square>=extent*extent) || square<=0.0) continue;
             float3 ray=delta*rsqrt(square);
-            float fade=saturate(1.0-square/(extent*extent));
-            float weight=fade*fade/max(lamp.shape.w*lamp.shape.w,square);
-            if (lamp.shape.z<.5) weight=fade*fade;
+            float weight;
+            if ((shape&32)!=0) weight=punctualAttenuation(shape,square,extent);
+            else {
+                float fade=saturate(1.0-square/(extent*extent));
+                weight=fade*fade/max(lamp.shape.w*lamp.shape.w,square);
+                if (lamp.shape.z<.5) weight=fade*fade;
+            }
             weight*=lightAngularWeight((int)lamp.shape.y,-ray,lamp.directionCone.xyz,lamp.shape.x,lamp.directionCone.w);
             local+=lamp.colorIntensity.rgb*(lamp.colorIntensity.w*weight)*
                 lightResponse(color,normal,coatNormal,view,ray,rough,metal,coat,coatRough,pavementPool);
@@ -352,7 +360,7 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     }
     lit+=skyRadiance(reflect(-view,reflectedBase))*(f0+(1.0-f0)*grazing)*(1.0-.70*rough)*(1.0-coatF)*environmentResponse;
     lit+=skyRadiance(reflect(-view,reflectedCoat))*coatF*(1.0-.55*coatRough)*environmentResponse;
-    lit+=ambient*skyRim(dot(normal,view),metal,optics.x,rough)*orm.r;
+    lit+=ambient*skyRim(dot(normal,view),metal,resin,rough)*orm.r;
     float3 emitted=emission.rgb*(1.0-pane);
     if (emission.w>=0.0 && any(emitted>0)) {
         float footprint=emission.w>0.5?distantEmissionScale(dot(fromEye,fromEye),
@@ -547,20 +555,26 @@ float4 resolvePs(Screen input) : SV_Target {
     float edge=smoothstep(.06,1.06,dot(p,p));
     bool protect=protectedSubject.z>0 && protectedSubject.w>0;
     float2 invRadius=rcp(max(protectedSubject.zw,.01));
-    float amount=speedOptions.x*edge;
+    float ground=smoothstep(.04,.44,radial.y);
+    float closeRange=0.0;
+    [branch] if (speedOptions.x>.001)
+        closeRange=1.0-smoothstep(12.0,40.0,lensDepth(uv));
+    float amount=speedOptions.x*closeRange*saturate(edge+.63*ground);
     if (protect) amount*=smoothstep(1.0,1.24,length((uv-protectedSubject.xy)*invRadius));
     [branch] if (amount>.001) {
         // This backend has no motion vectors. Trace towards the focus
         // inside the display resolve and reject taps on the bodywork.
-        float2 span=radial*(.105*amount);
+        float2 span=radial*((.136+.092*ground)*amount);
         float3 sum=center;
         float weight=1.0;
         [unroll] for (int i=1;i<=8;++i) {
             float t=(float(i)-.28)/8.0;
             float2 tap=uv-span*t;
             float2 q=(tap-protectedSubject.xy)*invRadius;
-            float w=(1.0-.65*t)*(protect?smoothstep(1.0,1.54,dot(q,q)):1.0);
-            sum+=radiance(tap)*w;
+            float w=(1.0-smoothstep(12.0,40.0,lensDepth(tap)))*(1.0-.65*t)*(protect?smoothstep(1.0,1.54,dot(q,q)):1.0);
+            float3 sampleLight=radiance(tap);
+            w*=1.0+.64*smoothstep(.70,2.50,max(sampleLight.r,max(sampleLight.g,sampleLight.b)));
+            sum+=sampleLight*w;
             weight+=w;
         }
         center=lerp(center,sum/weight,smoothstep(.0,.28,amount));

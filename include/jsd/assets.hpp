@@ -54,6 +54,12 @@ struct AnimationClip {
     float duration = 0;
     std::vector<AnimationTrack> tracks;
 };
+// One entry per active node, including shared definitions. Local -Z is forward.
+struct AssetLight {
+    size_t node{};
+    gfx::Light light;
+    std::string name, extras;
+};
 struct SceneAsset {
     std::vector<MeshAsset> meshes;
     std::vector<Image> images;
@@ -61,6 +67,7 @@ struct SceneAsset {
     std::vector<AssetNode> nodes;
     std::vector<AssetSkin> skins;
     std::vector<AnimationClip> animations;
+    std::vector<AssetLight> lights;
 };
 SceneAsset loadGltf(const std::filesystem::path &, const std::filesystem::path &allowedRoot = {});
 enum class MeshStorage { Expanded, Indexed };
@@ -88,6 +95,7 @@ class GpuRigidModel {
     std::vector<gfx::MeshId> meshes;
     std::vector<gfx::TextureId> textures;
     std::vector<RigidModelPart> parts_;
+    std::vector<gfx::Light> lights_;
     void release();
 
   public:
@@ -102,6 +110,8 @@ class GpuRigidModel {
     ~GpuRigidModel();
     GpuRigidModel(const GpuRigidModel &) = delete;
     GpuRigidModel &operator=(const GpuRigidModel &) = delete;
+    std::span<const gfx::Light> lights() const { return lights_; }
+    void drawLights(const Mat4& root=Mat4::identity(), uint64_t idBase=0) const;
     std::span<const RigidModelPart> parts() const { return parts_; }
     void requestTextures(int edgePixels,float distanceMetres);
 };

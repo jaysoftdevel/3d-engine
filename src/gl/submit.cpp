@@ -50,6 +50,9 @@ void Renderer::submitScene(const Draw &draw) {
     if (staged!=i.stagedMeshes.end()) {
         staged->second.requestedFrame=i.streamingFrame;
         staged->second.drawFrame=i.streamingFrame;
+        auto& mesh=staged->second;
+        if (mesh.residency.cursor)
+            i.residentStreamedMeshes.use(mesh.residency,draw.mesh.value,i.streamingFrame,mesh.bytes());
     }
     if (draw.material.albedoTexture.value && !i.textures.contains(draw.material.albedoTexture.value))
         throw std::invalid_argument("Unknown texture handle");
@@ -83,6 +86,10 @@ void Renderer::submitScene(const Draw &draw) {
                     draw.material.occlusionStrength})
         if (!std::isfinite(f))
             throw std::invalid_argument("Nonfinite draw state");
+    if (draw.material.refinish[3]!=0.f)
+        for (float value:draw.material.refinish)
+            if (!(value>=0.f && value<=16777215.f))
+                throw std::invalid_argument("Invalid refinish payload");
     for(float f:{draw.material.wetness,draw.material.dust,draw.material.sheen,draw.material.wetnessVariation,
                  draw.material.grazingOpacity,draw.material.glassReflectance,draw.material.indirectSpecular,draw.material.diffuseWrap})
         if(!std::isfinite(f)||f<0||f>1)throw std::invalid_argument("Invalid material layer weight");

@@ -1,3 +1,4 @@
+#include "frontier/punctual.hpp"
 #include "scene.hpp"
 #include "../surface_damage.hpp"
 #include "../particle_sample.hpp"
@@ -141,7 +142,8 @@ void Renderer::primitive(Primitive type,const Transform& transform,const Materia
 }
 void Renderer::light(const Light& light) {
     if (inspection_.stage<InspectionStage::Lighting) return;
-    if (!finite(light.position) || !finite(light.direction) || !(light.radius>0.f) ||
+    validatePunctual(light);
+    if (!finite(light.position) || !finite(light.direction) || (!(light.radius>0.f) && !punctual(light)) ||
         !(light.intensity>=0.f) || !std::isfinite(light.radius+light.intensity))
         throw std::invalid_argument("Invalid Direct3D 11 light");
     if (impl->observer) impl->observer->lightSubmitted(light);
@@ -336,7 +338,7 @@ void Renderer::render() {
                 ranks.fill(72.f*72.f);
                 for (const auto& light:i.lights) {
                     const auto offset=light.position-i.camera.position;
-                    const auto d=dot(offset,offset);
+                    const auto d=light.type==LightType::Directional?0.f:dot(offset,offset);
                     if (!(d<ranks.back())) continue;
                     const auto where=std::lower_bound(ranks.begin(),ranks.end(),d);
                     const auto slot=where-ranks.begin();
@@ -417,6 +419,11 @@ void Renderer::render() {
                     if (!ranked) rankMistLights();
                     for (auto* lamp:mistLights) {
                         if (!lamp) break;
+                        if (punctual(*lamp)) {
+                            incident+=V3{lamp->color.r,lamp->color.g,lamp->color.b}*
+                                std::min(1.33f,.068f*lamp->intensity*punctualWeight(*lamp,center));
+                            continue;
+                        }
                         const auto delta=center-lamp->position;
                         const float squared=dot(delta,delta);
                         if (squared>lamp->radius*lamp->radius || squared<.0001f) continue;

@@ -4,6 +4,15 @@
 #undef JSD_DISPLAY_TEXT
 #undef JSD_DISPLAY_RGB
 
+float lensInverseDepth(Texture2D<float> depth, int2 size, float2 uv);
+float closeWeight(float2 uv) {
+    if (sceneFeatures.x == noImage || postLensRange.x <= 0.0) return 0.0;
+    Texture2D<float> depth = ResourceDescriptorHeap[sceneFeatures.x];
+    uint w, h;
+    depth.GetDimensions(w, h);
+    float z = rcp(lensInverseDepth(depth, int2(w, h), uv));
+    return 1.0 - smoothstep(12.0, 40.0, z);
+}
 float3 speedResolve(Texture2D<float4> image, float2 uv, float3 color, out float edge) {
     float2 center = speedSubject.xy;
     float2 delta = uv - center;
@@ -13,19 +22,24 @@ float3 speedResolve(Texture2D<float4> image, float2 uv, float3 color, out float 
     float radius = length((uv - 0.5) * float2(2.0, 1.72));
     float outer = smoothstep(0.42, 1.10, radius);
     float middle = smoothstep(0.14, 0.55, radius);
-    float amount = speedOptions.x * edge * (0.49 * middle + 0.51 * outer);
+    float ground = smoothstep(0.04, 0.44, uv.y - 0.5);
+    float closeRange = closeWeight(uv);
+    float amount = speedOptions.x * closeRange * edge * saturate(0.51 * middle + 0.49 * outer + 0.63 * ground);
     if (amount > 0.002) {
         // Keep the focus on the road even when the car is off centre.
-        float2 span = (uv - 0.5) * (0.035 * middle + 0.096 * outer) * speedOptions.x;
-        float3 trail = color;
-        float weights = 1.0;
+        float2 span = (uv - 0.5) * (0.043 * middle + 0.108 * outer + 0.092 * ground) * speedOptions.x * closeRange;
+        float3 trail = color * 0.46;
+        float weights = 0.46;
         uint samples = outer > 0.32 ? 12 : 6;
         [loop] for (uint j = 1; j <= samples; ++j) {
             float t = (float(j) - 0.34) / float(samples);
             float2 tap = uv - span * t;
             float2 offset = (tap - center) / subjectRadius;
-            float weight = (1.0 - 0.55 * t) * smoothstep(1.0, 1.54, dot(offset, offset));
-            trail += image.SampleLevel(clampSampler, tap, 0).rgb * weight;
+            float weight = closeWeight(tap) * (1.0 - 0.55 * t) * smoothstep(1.0, 1.54, dot(offset, offset));
+            float3 sampleLight = image.SampleLevel(clampSampler, tap, 0).rgb;
+            float peak = max(sampleLight.r, max(sampleLight.g, sampleLight.b));
+            weight *= 1.0 + 0.64 * smoothstep(0.70, 2.50, peak);
+            trail += sampleLight * weight;
             weights += weight;
         }
         color = lerp(color, trail / weights, amount);
@@ -42,7 +56,7 @@ float3 speedResolve(Texture2D<float4> image, float2 uv, float3 color, out float 
         float pulse = smoothstep(end - lengthAlong, end - 0.55 * lengthAlong, radius) *
             (1.0 - smoothstep(end - 0.018, end + 0.02, radius));
         float fade = smoothstep(0.0, 0.24, progress) * (1.0 - smoothstep(0.80, 1.0, progress));
-        color += float3(0.18, 0.43, 0.68) * speedOptions.y * streak * pulse * fade * outer * edge;
+        color += float3(0.18, 0.43, 0.68) * speedOptions.y * closeRange * streak * pulse * fade * outer * edge;
     }
     return color;
 }
@@ -78,7 +92,8 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
     float4 center = image.Load(int3(sourcePixel, 0));
     const float alphaFloor = temporalResources.w != 0u ? 0.0 : 0.995;
     float4 surface = vectors.Load(int3(clamp(int2((uv + temporalOptions.xy) * dimensions), 0, dimensions - 1), 0));
-    float2 motion = shutterMotion(surface);
+    float nearField = surface.w > 0.0 ? 1.0 - smoothstep(12.0, 40.0, surface.w) : 0.0;
+    float2 motion = shutterMotion(surface) * nearField;
     float roadExposure = 1.0, slope = 0.0, tail = 0.0;
     [branch] if (postMotion.w > 0.0) {
         float2 delta = (uv - 0.5) * float2(2.0, 1.72);
@@ -87,8 +102,8 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
                      (1.0 - smoothstep(10.0, 17.0, surface.w));
         float flow = postMotion.w * (2.0 - postMotion.w);
         float edge = smoothstep(0.06, 1.06, dot(delta, delta));
-        float nearField = 1.0 - smoothstep(15.0, 85.0, surface.w);
-        float sweep = 0.34 + edge * (0.68 + nearField * 0.90);
+        float road = nearField * smoothstep(0.035, 0.41, uv.y - 0.5);
+        float sweep = 0.34 + edge * (0.83 + nearField * 0.91) + road * 1.32;
         roadExposure = lerp(1.0, sweep, flow) * (1.0 - mask);
         roadExposure = min(roadExposure, postMotion.y * displaySize.y / (1080.0 * max(0.001, length(motion))));
         motion *= roadExposure;
@@ -96,7 +111,7 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
         float2 grad = float2(ddx(surface.w), ddy(surface.w));
         float dz = dot(grad, motion) / max(0.01, surface.w);
         slope = abs(dz) < 0.46 ? dz * flow : 0.0;
-        tail = 0.36 * flow * edge;
+        tail = flow * (0.36 * edge + 0.11 * road);
     }
     float span = length(motion);
     [branch] if (span < 0.75 || center.a < alphaFloor) return center;
@@ -114,7 +129,9 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
         if (any(tapUv < 0.0) || any(tapUv >= 1.0)) continue;
         int2 motionPixel = clamp(int2((tapUv + temporalOptions.xy) * dimensions), 0, dimensions - 1);
         float4 tap = vectors.Load(int3(motionPixel, 0));
-        float kernel = (1.0 - 2.4 * phase * phase) * (1.0 + sign(phase) * tail);
+        if (!(tap.w > 0.0 && tap.w < 40.0)) continue;
+        float kernel = (1.0 - 2.4 * phase * phase) * (1.0 + sign(phase) * tail) *
+            (1.0 - smoothstep(12.0, 40.0, tap.w));
         shutterWeight += kernel;
         float expected = surface.w / (1.0 - slope * offset);
         float tolerance = max(0.06, expected * (0.011 + 0.30 * abs(offset) * span * displaySize.w));
@@ -129,7 +146,7 @@ float4 motionResolvePs(ScreenVertex input) : SV_Target {
             continue;
         }
         if (tap.z <= 0.0) continue;
-        float delta = length(shutterMotion(tap) * roadExposure - motion);
+        float delta = length(shutterMotion(tap) * roadExposure * nearField - motion);
         float agreement = 1.0 - smoothstep(max(1.25, span * 0.16), max(3.0, span * 0.48), delta);
         float depth = 1.0 - smoothstep(tolerance, tolerance * 2.7, abs(tap.w - expected));
         float weight = depth * agreement * kernel;

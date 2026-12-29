@@ -151,11 +151,17 @@ void main(){float depth=texture(depthMap,texcoord).r;vec4 q=invVP*vec4(texcoord*
   p=eye+ray*(evaluatedAt/sigma);
   vec3 incoming=ambientColor;
   if(intensity>0.)incoming+=sunColor*intensity*mix(phase(solarCosine,g),forwardPhase,aerosol)*visibility(p);
-  for(int j=0;j<12;j++){if(j>=lightCount)break;vec4 a=fogLightPosition[j],b=fogLightColor[j],c=fogLightDirection[j],d=fogLightCone[j];vec3 l=a.xyz-p;float dd=dot(l,l);
-   if(dd>a.w*a.w||dd<.001)continue;float dist=sqrt(dd),range=max(1.-pow(dist/a.w,4.),0.);
-   float attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);
-   attenuation*=lightAngularWeight(int(d.y),-l/dist,c.xyz,d.x,c.w);
-   if(attenuation<=.000001)continue;
+  for(int j=0;j<12;j++){if(j>=lightCount)break;vec4 a=fogLightPosition[j],b=fogLightColor[j],c=fogLightDirection[j],d=fogLightCone[j];int shape=int(d.y);
+   vec3 l=receiverToLight(shape,a.xyz-p,c.xyz);float dd=dot(l,l);
+   if((a.w>0. && dd>=a.w*a.w)||dd<=0.)continue;
+   float dist=sqrt(dd),attenuation;
+   if((shape&32)!=0)attenuation=punctualAttenuation(shape,dd,a.w);
+   else{
+    float range=max(1.-pow(dist/a.w,4.),0.);
+    attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);
+   }
+   attenuation*=lightAngularWeight(shape,-l/dist,c.xyz,d.x,c.w);
+   if(attenuation<=0.)continue;
    incoming+=b.rgb*b.w*attenuation*phase(dot(ray,l/dist),g)*lampVisibility(j,p);
   }
   // Keep the low-density end of a lit mist plume when 1-exp(-x)

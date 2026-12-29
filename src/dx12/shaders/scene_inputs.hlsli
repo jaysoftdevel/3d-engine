@@ -14,6 +14,7 @@ struct Instance {
     float4 tire;                // radius, compression, dust, puddle mask weight
     float4 optics;              // parallax depth, BRDF anisotropy, thin transmission, scatter radius
     float4 transmission;        // thin material scattering tint
+    float4 refinish;             // pigment key, target, substrate and coating
     uint4 images;               // albedo, normal, ORM, emission
     uint4 modes;                // alpha, texture projection, surface kind, bit flags
     uint4 damage;               // first mark, mark count, brittle, surface seed

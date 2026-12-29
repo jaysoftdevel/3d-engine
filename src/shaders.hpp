@@ -346,6 +346,7 @@ vec4 footprintSample(sampler2D image, vec2 uv, vec2 dx, vec2 dy, float footprint
 
 inline const std::string minimalFragment = std::string(R"GLSL(#version 460 core
 in vec3 N,P;in vec4 tint;in vec2 texcoord;flat in ivec2 panelDamage;
+uniform vec3 paintData;uniform float paintFlags;
 uniform vec3 eye,sun,sunColor,skyColor,groundColor,emissive;uniform float sunIntensity,ambientIntensity,viewDistance,storm,fogDensity,roughness,metallic,textureScale,alphaCutoff,normalScale;
 uniform sampler2D albedoMap,emissiveMap;uniform samplerBuffer lightData;
 uniform int textured,hasEmissive,textureProjection,doubleSided,localLightCount;
@@ -404,6 +405,8 @@ void main(){
  vec3 n=safe(N,vec3(0,1,0));
  if(doubleSided!=0&&!gl_FrontFacing)n=-n;
  float pr=clamp(roughness-.22*retained,.06,1.),pm=metallic;
+ float resin=compactClearcoat,coatRough=clearcoatRoughness;
+ if(paintFlags>0.)refinishSurface(paintData,paintFlags,dot(n,safe(eye-P,n)),tint.a,base.rgb,pr,pm,resin,coatRough);
  if(surfaceKind!=0)proceduralSurface(base.rgb,n,pr,pm);
  float wear=panelWear(panelDamage,L,base.rgb,pr,pm,base.a);
  base.rgb=physicalReflectance(base.rgb,alphaMode);
@@ -412,7 +415,7 @@ void main(){
  // fill as the forward renderers, including when a physical sun is set.
  float skySide=dot(n.xz,sunRay.xz)*clamp(sunIntensity,0.,1.);
  vec3 hemiLight=mix(groundColor,skyColor,clamp(n.y*.5+.5+.135*skySide,0.,1.))*ambientIntensity;
- float film=0.,coat=compactClearcoat*(1.-.91*wear),coatRough=clearcoatRoughness;
+ float film=0.,coat=resin*(1.-.91*wear);
  if(surfaceWaterFilm!=0 && wetness>.001){
   // Opaque road alpha carries drainage. Keep this pass free of extra
   // material maps by deriving small-scale retention from aggregate color.
@@ -429,7 +432,7 @@ void main(){
    n=safe(n-rainFilmSlope(P,rainFilmTime,footprint,film*rainIntensity),n);
   }
  }
- base.rgb=layeredPigment(base.rgb,pm,min(coat,compactClearcoat),pr,dot(n,v));
+ base.rgb=layeredPigment(base.rgb,pm,min(coat,resin),pr,dot(n,v));
  vec3 lit=base.rgb*hemiLight*(1.-.47*pm);
  float waterPixel=max(length(dFdx(P)),length(dFdy(P)));
  if(waterMotion==1 && sunIntensity>0.)
@@ -441,15 +444,20 @@ if(localLightCount>0){
  for(uint i=0u;i<range.y;i++){
   int index=int(texelFetch(lightIndices,int(range.x+i)).r)*lightTexels;
   vec4 a=texelFetch(lightData,index);
-  vec3 delta=a.xyz-P;
-  float dd=dot(delta,delta);
-  if(dd>=a.w*a.w||dd<.000001||dot(n,delta)<=0.)continue;
-  vec3 l=delta/sqrt(dd);
   vec4 c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);
-  float angular=lightAngularWeight(int(d.y),-l,c.xyz,d.x,c.w);
+  int shape=int(d.y);
+  vec3 delta=receiverToLight(shape,a.xyz-P,c.xyz);
+  float dd=dot(delta,delta);
+  if((a.w>0. && dd>=a.w*a.w)||dd<=0.||dot(n,delta)<=0.)continue;
+  vec3 l=delta/sqrt(dd);
+  float angular=lightAngularWeight(shape,-l,c.xyz,d.x,c.w);
   if(angular<=0.)continue;
-  float q=dd/(a.w*a.w),fall=max(1.-q*q,0.);
-  float attenuation=fall*fall/(d.z>.5?max(dd,d.w*d.w):dd+1.);
+  float attenuation;
+  if((shape&32)!=0)attenuation=punctualAttenuation(shape,dd,a.w);
+  else{
+   float q=dd/(a.w*a.w),fall=max(1.-q*q,0.);
+   attenuation=fall*fall/(d.z>.5?max(dd,d.w*d.w):dd+1.);
+  }
   attenuation*=angular;
   vec4 b=texelFetch(lightData,index+1);
   vec3 highlight=safe(emitterAlongRay(index,d.y,delta,reflected),l);
@@ -487,7 +495,7 @@ if(alphaMode<2 && (coat>.001 || pm>.12)){
  float metal=pm*gloss*gloss;
  vec3 hemi=compactReflection(ray,mix(pr,coatRough,coat));
  float weight=clamp((coat*indirectSpecular)*fresnel+metal*(.18+.48*fresnel),0.,.83);
- float rim=skyRim(dot(n,v),pm,compactClearcoat,pr)*clamp(indirectSpecular,0.,1.);
+ float rim=skyRim(dot(n,v),pm,resin,pr)*clamp(indirectSpecular,0.,1.);
  lit=mix(lit,hemi,weight+(1.-weight)*rim);
 }
 if(celShaded!=0){
@@ -515,6 +523,7 @@ color=vec4(clamp(lit,vec3(0),vec3(60000)),alphaMode>=2?surfaceAlpha(opacity):1.)
 
 inline const std::string sceneFragment = std::string(R"GLSL(#version 460 core
 in vec3 N,P;in vec4 tint,currentClip,previousClip;in vec2 texcoord,linearDepths;flat in ivec2 panelDamage;
+uniform vec3 paintData;uniform float paintFlags;
 uniform vec3 eye,sun,sunColor,skyColor,groundColor,emissive,constantOrm;uniform float sunIntensity,ambientIntensity,roughness,metallic,viewDistance,storm,fogDensity,normalScale,alphaCutoff;
 uniform sampler2D albedoMap,normalMap,ormMap,emissiveMap,brdfMap;uniform sampler2DShadow shadowPcf;uniform sampler3D materialNoise;uniform int textureProjection,lowestTextures;uniform float textureScale,macroVariation,clearcoat,clearcoatRoughness,environmentRotation,occlusionStrength;uniform samplerCube irradianceMap,environmentMap;
 uniform float detailCellsPerMetre,indirectSpecular;uniform vec3 detailStrength;
@@ -712,10 +721,10 @@ void main(){
   return;
  }
 #endif
- // Gradually widen opaque material footprints outside the driving corridor.
+ // Speed filtering is confined to nearby peripheral geometry.
  // Masked foliage keeps the same alpha coverage as the depth and shadow pass.
  vec2 lens=currentClip.xy/max(.001,currentClip.w);
- travelFootprint=1.+(alphaMode==0?travelBlur:0.)*smoothstep(82.,265.,currentClip.w)*
+ travelFootprint=1.+(alphaMode==0?travelBlur:0.)*(1.-smoothstep(12.,40.,currentClip.w))*
      smoothstep(.0324,.70,dot(lens,lens));
  materialUV=texcoord;
  float pavingTone=1.,retained=0.,depression=-1.;
@@ -797,6 +806,8 @@ if(textureProjection>=2){
 orm.r=mix(1.,orm.r,occlusionStrength);
 variance*=min(1.,normalScale*normalScale);
 float r=clamp(sqrt(pow(roughness*orm.g,2.)+variance*.52),.06,1.),metal=clamp(metallic*orm.b,0.,1.);
+float resin=clearcoat,resinRough=clearcoatRoughness;
+if(paintFlags>0.)refinishSurface(paintData,paintFlags,dot(n,safeNormal(eye-P,n)),tint.a,base,r,metal,resin,resinRough);
 if(surfaceKind!=0)proceduralSurface(base,n,r,metal);
 applyMicroDetail(base,n,r);
 if(surfaceWaterFilm!=0 && alphaMode==0){
@@ -804,7 +815,7 @@ if(surfaceWaterFilm!=0 && alphaMode==0){
  r=clamp(r*(1.-.115*smoothstep(.71,.95,tint.a)*(1.-smoothstep(.975,1.,tint.a))),.06,1.);
  baseColor.a=1.;
 }
-materialLayers(base,r,metal,n,orm.a,variance,depression);
+materialLayers(base,r,metal,n,orm.a,variance,depression,resin,resinRough);
 float environmentResponse=indirectSpecular;
 if(pavementPool>=0.)environmentResponse*=pavementReflection(wetness,pavementPool);
 coatAmount*=1.-.91*panelWear(panelDamage,L,base,r,metal,baseColor.a);
@@ -839,14 +850,14 @@ float pane=alphaMode==0 && hasOrm!=0 && glassReflectance>.04 ?
    orm.a*(glassReflectance-.04)*(1.-metal):0.;
 // Shade the room behind the opaque atlas, keeping exterior reflections
 // independent of its interior parallax and walls.
-base=layeredPigment(base,metal,min(clearcoat,coatAmount),r,dot(n,v));
+base=layeredPigment(base,metal,min(resin,coatAmount),r,dot(n,v));
 base*=glazingTransmission(pane,clamp(dot(reflectionNormal,v),0.,1.));
 vec3 lit=glass?base*mix(groundColor,skyColor,n.y*.5+.5)*ambientIntensity*.38:
  deferIndirect!=0?vec3(0):indirectLighting(base,reflectionNormal,v,r,metal,P,orm.r,coatAmount,coatRoughness,environmentResponse,false,probeReflectionsOnly!=0);
 // Evaluate derivatives before the material-dependent branch.
 float waterPixel=max(length(dFdx(P)),length(dFdy(P)))*shadingFootprint;
 if(!glass){
- float rim=skyRim(dot(reflectionNormal,v),metal,clearcoat,r);
+ float rim=skyRim(dot(reflectionNormal,v),metal,resin,r);
  lit+=skyColor*ambientIntensity*(rim*clamp(indirectSpecular*orm.r,0.,1.)*clamp(.65+.35*reflectionNormal.y,0.,1.));
 }
 if(sunIntensity!=0.){

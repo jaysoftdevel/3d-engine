@@ -15,7 +15,7 @@ struct Face {std::vector<unsigned> vertices;unsigned material=0;};
 struct Mesh {std::vector<Vertex> vertices;std::vector<Face> faces;bool smooth=false;};
 struct Transform {V3 position{},rotationDegrees{},scale{1,1,1};std::optional<Quat> quaternion;};
 struct Key {float time=0;Transform transform;int interpolation=1;};
-enum class Kind {Mesh,PointLight,SpotLight,Camera,Empty,Emitter,Audio,Overlay,Collider};
+enum class Kind {Mesh,PointLight,SpotLight,Camera,Empty,Emitter,Audio,Overlay,Collider,DirectionalLight};
 enum class Behavior {None,Spin,Oscillate,Orbit};
 struct Motion {Behavior behavior=Behavior::None;V3 axis{0,1,0};float speedDegrees=45,amplitude=1,period=4,phase=0;std::vector<Key> keys;bool relative=false;std::string clipFile;std::shared_ptr<std::vector<Key>> sharedKeys;};
 struct Surface {

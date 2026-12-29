@@ -91,7 +91,7 @@ struct Renderer::Impl {
 
     void drawScene();
     void drawUi();
-    void streamResources(bool preloadMeshes=false,bool preloadView=false);
+    void streamResources(bool preloadMeshes=false,bool preloadView=false,bool paced=false);
     void ensureOutput();
     TextureId addRenderTexture(dx12::ComPtr<ID3D12Resource>,int width,int height,
                                DXGI_FORMAT format=dx12::outputFormat);

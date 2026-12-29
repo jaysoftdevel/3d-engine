@@ -11,6 +11,74 @@ JSD_WEATHER_VECTOR layeredPigment(JSD_WEATHER_VECTOR pigment, float metal, float
     return pigment * (1.0 + weight * (0.13 * face * face - path * (0.24 + loss)));
 }
 
+// Apply the new pigment before water, grit and damage. Never change normals,
+// geometric coverage, ambient occlusion, emission or the underlying UVs.
+JSD_WEATHER_VECTOR unpackCoating(float bits) {
+    uint packedRGB = uint(bits);
+    return JSD_WEATHER_VECTOR(float(packedRGB >> 16u), float((packedRGB >> 8u) & 255u),
+                              float(packedRGB & 255u)) * (1.0 / 255.0);
+}
+void refinishSurface(JSD_WEATHER_VECTOR dataRGB, float dataFlags, float normalView, float eligibility,
+                     inout JSD_WEATHER_VECTOR base, inout float rough, inout float metal,
+                     inout float resin, inout float resinRough) {
+    uint mode = uint(dataFlags) >> 8u;
+    JSD_WEATHER_VECTOR keyRGB = unpackCoating(dataRGB.x);
+    JSD_WEATHER_VECTOR texRGB = sqrt(max(base, JSD_WEATHER_VECTOR(0.0,0.0,0.0)));
+    float peak = max(keyRGB.x, max(keyRGB.y,keyRGB.z));
+    float brightness = max(texRGB.x, max(texRGB.y,texRGB.z));
+    float ratio = (brightness + 0.008) / (peak + 0.008);
+    float mask = 1.0;
+    if ((mode & 4u) != 0u) {
+        // Compare chromaticity and intensity independently. Smooth the edge
+        // through filtered texels, especially along dark window seals.
+        JSD_WEATHER_VECTOR sourceHue = keyRGB / max(0.015,peak);
+        JSD_WEATHER_VECTOR sampleHue = texRGB / max(0.015,brightness);
+        float hue = length(sampleHue-sourceHue);
+        float neutral = smoothstep(0.14,0.42,1.0 - min(keyRGB.x,min(keyRGB.y,keyRGB.z))/max(peak,0.015));
+        float tolerance = 0.16 + 0.13*neutral;
+        mask = (1.0-smoothstep(tolerance*0.62,tolerance*1.35,hue))
+             * smoothstep(0.59-0.28*neutral,0.82-0.23*neutral,ratio)
+             * (1.0-smoothstep(1.21+0.38*neutral,1.55+0.62*neutral,ratio));
+        // Coarse mips mix the pigment with neutral trim. Project the remaining
+        // chroma onto the original hue, never extending into neutral glass.
+        if (neutral > 0.0 && mask < 1.0) {
+            JSD_WEATHER_VECTOR axis = sourceHue - (sourceHue.x+sourceHue.y+sourceHue.z)/3.0;
+            JSD_WEATHER_VECTOR chroma = sampleHue - (sampleHue.x+sampleHue.y+sampleHue.z)/3.0;
+            float coverage = clamp(dot(axis,chroma)/max(dot(axis,axis),0.001),0.0,1.0);
+            float aligned = 1.0-smoothstep(0.085,0.235,length(chroma-coverage*axis));
+            float border = neutral*aligned*smoothstep(0.13,0.61,coverage)
+                         * smoothstep(0.19,0.47,ratio)*(1.0-smoothstep(1.35,1.76,ratio));
+            mask = max(mask,border);
+        }
+        mask *= smoothstep(0.055,0.65,eligibility);
+    }
+    JSD_WEATHER_VECTOR rgb = unpackCoating(dataRGB.y);
+    // Retain small value differences in the old paint without multiplying
+    // its hue into the new finish. Factory colour can be recoated in place.
+    rgb = (mode & 8u) != 0u ? base : rgb*rgb*clamp(0.36+0.64*ratio,0.44,1.26);
+    float edge = 1.0 - clamp(abs(normalView),0.0,1.0);
+    uint effect = mode & 3u;
+    if (effect == 2u) {
+        float veil = smoothstep(0.05,0.92,edge);
+        JSD_WEATHER_VECTOR pearl = JSD_WEATHER_MIX(JSD_WEATHER_VECTOR(1.0,0.72,0.40),
+            JSD_WEATHER_VECTOR(0.24,0.65,1.0), veil);
+        rgb = rgb*(1.0-0.17*veil) + pearl*(0.012+0.19*veil);
+    } else if (effect == 3u) {
+        float sweep = smoothstep(0.04,0.74,edge);
+        JSD_WEATHER_VECTOR flip = JSD_WEATHER_MIX(rgb.gbr,rgb.brg,smoothstep(0.64,0.99,edge));
+        JSD_WEATHER_VECTOR sheen = JSD_WEATHER_MIX(JSD_WEATHER_VECTOR(0.045,0.14,0.22),
+            JSD_WEATHER_VECTOR(0.21,0.028,0.14),smoothstep(0.35,0.97,edge));
+        float vivid = max(rgb.x,max(rgb.y,rgb.z)) - min(rgb.x,min(rgb.y,rgb.z));
+        rgb = JSD_WEATHER_MIX(rgb,flip*(0.49+0.33*smoothstep(0.06,0.40,vivid)) + sheen,sweep);
+    }
+    JSD_WEATHER_VECTOR opticsRGB = unpackCoating(dataRGB.z);
+    base = JSD_WEATHER_MIX(base,rgb,mask);
+    rough = JSD_WEATHER_MIX(rough,opticsRGB.x,mask);
+    metal = JSD_WEATHER_MIX(metal,opticsRGB.y,mask);
+    resin = JSD_WEATHER_MIX(resin,opticsRGB.z,mask);
+    resinRough = JSD_WEATHER_MIX(resinRough,float(uint(dataFlags)&255u)*(1.0/255.0),mask);
+}
+
 // Fixed in metres, independent of mesh topology, mip residency and frame time.
 // Each lattice point supplies three independent channels in a single hash.
 JSD_WEATHER_VECTOR pavementKnot(float x, float z) {

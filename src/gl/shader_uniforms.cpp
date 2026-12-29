@@ -200,6 +200,8 @@ void Renderer::Impl::material(unsigned p, const Material &m) {
         return;
     }
     V3 constantOrm{1,1,1};if(settings().textureQuality==TextureQuality::Lowest){auto orm=textures.find(m.ormTexture.value);if(orm!=textures.end()&&orm->second.averageReady)constantOrm={orm->second.average[0],orm->second.average[1],orm->second.average[2]};}
+    vector(p,"paintData",{m.refinish[0],m.refinish[1],m.refinish[2]});
+    scalar(p,"paintFlags",m.refinish[3]);
     integer(p,"celShaded",m.celShaded);
     integer(p,"surfaceKind",int(m.surface));integer(p,"surfaceSeed",int(m.surfaceSeed));integer(p,"surfaceWorld",m.surfaceWorld);integer(p,"surfaceUV",m.surfaceUV);
     const bool procedural=m.surface!=SurfaceKind::Textured;

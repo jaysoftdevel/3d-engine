@@ -18,7 +18,7 @@ using Uint4=std::array<unsigned,4>;
 struct Instance {
     Mat4 model, normalModel;
     Float4 albedo, emission, surface, coating, mapping, movement, glass, detail, tire;
-    Float4 optics, transmission;
+    Float4 optics, transmission, refinish;
     Uint4 images, modes;
     Uint4 damage;
     Mat4 previousModel;
@@ -67,7 +67,7 @@ struct Frame {
     Float4 daylightGrade;
     Uint4 asyncResources{noIndex,0u,noIndex,noIndex}; // particle axes SRV, sprite count, axes UAV, shadow bounds SRV
 };
-static_assert(sizeof(Instance)==416 && sizeof(Frame)==1280);
+static_assert(sizeof(Instance)==432 && sizeof(Frame)==1280);
 static_assert(sizeof(SceneLight)==96);
 
 inline Float4 vector4(V3 v,float w=0.f) { return {v.x,v.y,v.z,w}; }

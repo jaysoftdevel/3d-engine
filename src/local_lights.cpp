@@ -16,14 +16,12 @@ void Renderer::Impl::uploadLights() {
         data.push_back({l.color.r, l.color.g, l.color.b, l.intensity});
         data.push_back({d.x, d.y, d.z, std::cos(l.outerCone)});
         data.push_back({std::cos(l.innerCone),float(detail::packedLightShape(l)),
-            float(l.falloff==LightFalloff::InverseSquare),l.sourceRadiusMetres});
+            float(l.falloff!=LightFalloff::Legacy),punctual(l)?0.f:l.sourceRadiusMetres});
         data.push_back({l.sourceSpan.x,l.sourceSpan.y,l.sourceSpan.z,l.contactShadowReach});
         data.push_back({l.sourceCrossSpan.x,l.sourceCrossSpan.y,l.sourceCrossSpan.z,l.fogScattering});
         const auto position=transformPoint(view,l.position);
-        const auto volume=l.type==LightType::Spot?
-            detail::spotlightBounds(position,transformVector(view,d),l.radius,l.outerCone):
-            VisibilityBounds{position,{l.radius,l.radius,l.radius}};
-        if (const auto bounds=detail::projectLightVolume(unsigned(i),volume,projection,camera.nearPlane,lightFar,position,l.radius))
+        if (const auto bounds=detail::projectEmitter(unsigned(i),projection,camera.nearPlane,
+                                                     lightFar,position,transformVector(view,d),l))
             lightRects.push_back(*bounds);
     }
 

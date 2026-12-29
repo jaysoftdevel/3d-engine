@@ -132,15 +132,37 @@ ImportResult importModel(Document &document,const std::filesystem::path &input,c
    }
    d.materials.push_back(m);
   }
+  if(d.materials.empty()) d.materials.emplace_back();
   auto bind=sampleAnimation(asset,-1,0,false);std::vector<Id>nodes;for(size_t i=0;i<asset.nodes.size();i++){std::string name=source.contains("nodes")&&i<source["nodes"].size()?source["nodes"][i].value("name","Node "+std::to_string(i)):"Node "+std::to_string(i);Id id=d.add(asset.nodes[i].meshes.empty()?Kind::Empty:Kind::Mesh,name);nodes.push_back(id);result.ids.push_back(id);}
   bool rigged=false;
-  for(size_t i=0;i<asset.nodes.size();i++){auto &n=asset.nodes[i];auto *o=d.find(nodes[i]);o->parent=n.parent>=0?nodes.at(n.parent):0;o->transform=decompose(n.local);if(!n.matrixTransform){o->transform={n.translation,euler(n.rotation),n.scale,std::nullopt};}o->mesh.smooth=true;
+  for(size_t i=0;i<asset.nodes.size();i++){auto &n=asset.nodes[i];auto *o=d.find(nodes[i]);o->parent=n.parent>=0?nodes.at(n.parent):0;o->transform=decompose(n.local);if(!n.matrixTransform){o->transform={n.translation,euler(n.rotation),n.scale,n.rotation};}o->mesh.smooth=true;
    for(int mesh:n.meshes){const auto &m=asset.meshes.at(mesh);std::vector<gfx::Vertex>vertices=m.vertices;if(n.skin>=0&&!m.weights.empty()){rigged=true;const auto &skin=asset.skins.at(n.skin);std::vector<Mat4>palette;for(size_t k=0;k<skin.joints.size();k++)palette.push_back(rf::inverse(bind[i])*bind.at(skin.joints[k])*skin.inverseBind[k]);vertices=skinMesh(m,palette);}
     if(vertices.size()>1000000||o->mesh.vertices.size()>1000000-vertices.size())throw std::runtime_error("Imported mesh vertex limit exceeded");const auto offset=formatSize(o->mesh.vertices.size());for(auto &v:vertices)o->mesh.vertices.push_back({v.p,{v.u,v.v},v.c,v.n});for(unsigned k=0;k+2<vertices.size();k+=3)o->mesh.faces.push_back({{offset+k,offset+k+1,offset+k+2},m.material>=0?materialBase+m.material:0});
    }
-   if(source.contains("nodes")&&i<source["nodes"].size()){auto &node=source["nodes"][i];if(node.contains("extensions")&&node["extensions"].contains("KHR_lights_punctual")){auto index=node["extensions"]["KHR_lights_punctual"]["light"].get<unsigned>();auto l=source.at("extensions").at("KHR_lights_punctual").at("lights").at(index);std::string type=l.value("type","point");o->kind=type=="spot"?Kind::SpotLight:Kind::PointLight;if(type=="directional")result.warnings.push_back("Directional light imported as a point light; use scene sun for directional lighting.");auto color=l.value("color",std::vector<float>{1,1,1});o->lightColor={color.at(0),color.at(1),color.at(2),1};o->lightRange=l.value("range",20.f);float intensity=l.value("intensity",1.f);float luminance=.2126f*o->lightColor.r+.7152f*o->lightColor.g+.0722f*o->lightColor.b;intensity*=luminance;if(type=="spot"){auto cone=l.value("spot",Json::object());o->innerCone=cone.value("innerConeAngle",0.f);o->outerCone=cone.value("outerConeAngle",rf::pi/4);o->innerCone=std::min(o->innerCone,o->outerCone-.0001f);o->lumens=float(intensity*2*rf::pi*(1-.5*(std::cos(o->innerCone)+std::cos(o->outerCone))));}else o->lumens=float(intensity*4*rf::pi);}
+   if(source.contains("nodes")&&i<source["nodes"].size()){auto &node=source["nodes"][i];
     if(node.contains("camera")){auto c=source.at("cameras").at(node["camera"].get<unsigned>());o->kind=Kind::Camera;if(c.value("type","perspective")=="perspective")o->cameraFov=c.at("perspective").at("yfov").get<float>()*180/rf::pi;else result.warnings.push_back("Orthographic camera imported as perspective.");}
    }
+  }
+  for(const auto& instance:asset.lights) {
+   const auto& l=instance.light;
+   const auto kind=l.type==gfx::LightType::Directional?Kind::DirectionalLight:
+                   l.type==gfx::LightType::Spot?Kind::SpotLight:Kind::PointLight;
+   const auto parent=nodes.at(instance.node);
+   auto* o=d.find(parent);
+   if(o->kind!=Kind::Empty) {
+    auto id=d.add(kind,instance.name.empty()?"Punctual light":instance.name);
+    result.ids.push_back(id);
+    o=d.find(id);
+    o->parent=parent;
+   } else o->kind=kind;
+   o->components["khrPunctual"]=true;
+   o->components["punctualName"]=instance.name;
+   if(!instance.extras.empty()) o->components["punctualExtras"]=Json::parse(instance.extras);
+   o->lightColor=l.color;
+   o->lumens=l.intensity; // Native photometric units for imported lights.
+   o->lightRange=l.radius;
+   o->innerCone=l.innerCone;
+   o->outerCone=l.outerCone;
   }
   if(rigged)result.warnings.push_back("Skeletal skin baked at bind pose. Bone/skin authoring is not supported; source file is untouched.");
   if(!asset.animations.empty()&&!rigged){auto &clip=asset.animations.front();std::map<int,std::set<float>>times;for(auto &track:clip.tracks)for(auto time:track.times)times[track.node].insert(time);for(auto &[node,keys]:times)for(float time:keys){auto pose=sampleAnimation(asset,0,time,false);auto local=asset.nodes[node].parent>=0?rf::inverse(pose[asset.nodes[node].parent])*pose[node]:pose[node];d.find(nodes[node])->motion.keys.push_back({time,decompose(local),1});}d.duration=std::max(d.duration,clip.duration);if(asset.animations.size()>1)result.warnings.push_back("Imported the first node-animation clip; other clips remain in the source model.");}
@@ -170,8 +192,22 @@ void exportModel(const Document&d,const std::filesystem::path &path,std::span<co
  std::map<Id,std::size_t>nodeIndex;for(Id id:ids)if(d.find(id)){nodeIndex[id]=j["nodes"].size();j["nodes"].push_back(Json::object());}
  for(auto [id,index]:nodeIndex){const auto &o=*d.find(id);Json node={{"name",o.name}};bool parentIncluded=included.contains(o.parent);Transform t=parentIncluded?o.transform:decompose(world.at(id));auto q=orientation(t);node["translation"]={t.position.x,t.position.y,t.position.z};node["rotation"]={q.x,q.y,q.z,q.w};node["scale"]={t.scale.x,t.scale.y,t.scale.z};if(parentIncluded)j["nodes"][nodeIndex.at(o.parent)]["children"].push_back(index);else j["scenes"][0]["nodes"].push_back(index);
   if(o.kind==Kind::Mesh){Mesh mesh=modifiers?evaluated(o):geometry(o);Json primitives=Json::array();for(auto &[material,vertices]:triangles(mesh)){std::vector<float>position,normal,uv,color;for(auto &v:vertices){position.insert(position.end(),{v.p.x,v.p.y,v.p.z});normal.insert(normal.end(),{v.n.x,v.n.y,v.n.z});uv.insert(uv.end(),{v.u*d.materials.at(material).textureScale,v.v*d.materials.at(material).textureScale});color.insert(color.end(),{v.c.r,v.c.g,v.c.b,v.c.a});}primitives.push_back({{"attributes",{{"POSITION",accessor(position,3,"VEC3",true)},{"NORMAL",accessor(normal,3,"VEC3")},{"TEXCOORD_0",accessor(uv,2,"VEC2")},{"COLOR_0",accessor(color,4,"VEC4")}}},{"mode",4},{"material",material}});}if(!primitives.empty()){node["mesh"]=j["meshes"].size();j["meshes"].push_back({{"name",o.name},{"primitives",primitives}});}}
-  if(o.kind==Kind::PointLight||o.kind==Kind::SpotLight){if(!j.contains("extensionsUsed"))j["extensionsUsed"]=Json::array();if(std::find(j["extensionsUsed"].begin(),j["extensionsUsed"].end(),"KHR_lights_punctual")==j["extensionsUsed"].end())j["extensionsUsed"].push_back("KHR_lights_punctual");auto &lights=j["extensions"]["KHR_lights_punctual"]["lights"];const auto li=lights.is_array()?lights.size():0;Json light={{"name",o.name},{"type",o.kind==Kind::PointLight?"point":"spot"},{"color",{o.lightColor.r,o.lightColor.g,o.lightColor.b}},{"intensity",o.kind==Kind::PointLight?gfx::pointCandela(o.lumens):gfx::spotCandela(o.lumens,o.innerCone,o.outerCone)},{"range",o.lightRange}};if(o.kind==Kind::SpotLight)light["spot"]={{"innerConeAngle",o.innerCone},{"outerConeAngle",o.outerCone}};float peak=std::max({o.lightColor.r,o.lightColor.g,o.lightColor.b,.0001f}),luma=std::max(.0001f,.2126f*o.lightColor.r+.7152f*o.lightColor.g+.0722f*o.lightColor.b);
-  light["color"]={o.lightColor.r/peak,o.lightColor.g/peak,o.lightColor.b/peak};light["intensity"]=light["intensity"].get<double>()*peak/luma;
+  if(o.kind==Kind::PointLight||o.kind==Kind::SpotLight||o.kind==Kind::DirectionalLight){if(!j.contains("extensionsUsed"))j["extensionsUsed"]=Json::array();if(std::find(j["extensionsUsed"].begin(),j["extensionsUsed"].end(),"KHR_lights_punctual")==j["extensionsUsed"].end())j["extensionsUsed"].push_back("KHR_lights_punctual");auto &lights=j["extensions"]["KHR_lights_punctual"]["lights"];const auto li=lights.is_array()?lights.size():0;
+   const bool directional=o.kind==Kind::DirectionalLight;
+   const bool native=directional||o.components.value("khrPunctual",false)||o.components.value("photometricCandela",false);
+   Json light={{"name",o.components.value("punctualName",o.name)},
+     {"type",directional?"directional":o.kind==Kind::PointLight?"point":"spot"},
+     {"color",{o.lightColor.r,o.lightColor.g,o.lightColor.b}},{"intensity",o.lumens}};
+   if(!directional && o.lightRange>0) light["range"]=o.lightRange;
+   if(o.kind==Kind::SpotLight) light["spot"]={{"innerConeAngle",o.innerCone},{"outerConeAngle",o.outerCone}};
+   if(o.components.contains("punctualExtras")) node["extras"]=o.components["punctualExtras"];
+   if(!native) {
+    float peak=std::max({o.lightColor.r,o.lightColor.g,o.lightColor.b,.0001f});
+    float luma=std::max(.0001f,.2126f*o.lightColor.r+.7152f*o.lightColor.g+.0722f*o.lightColor.b);
+    light["color"]={o.lightColor.r/peak,o.lightColor.g/peak,o.lightColor.b/peak};
+    light["intensity"]=(o.kind==Kind::PointLight?gfx::pointCandela(o.lumens):
+                            gfx::spotCandela(o.lumens,o.innerCone,o.outerCone))*peak/luma;
+   }
   lights.push_back(light);node["extensions"]["KHR_lights_punctual"]["light"]=li;}
   if(o.kind==Kind::Camera){const auto ci=j.value("cameras",Json::array()).size();j["cameras"].push_back({{"type","perspective"},{"perspective",{{"yfov",o.cameraFov*rf::pi/180},{"znear",.05f},{"zfar",1000}}}});node["camera"]=ci;}
   // Children may have already been attached to this node.
@@ -180,6 +216,9 @@ void exportModel(const Document&d,const std::filesystem::path &path,std::span<co
  Json animation={{"name","Editor movement"},{"samplers",Json::array()},{"channels",Json::array()}};
  for(auto [id,index]:nodeIndex){const auto&o=*d.find(id);if(motionKeys(o).empty()&&o.motion.behavior==Behavior::None)continue;std::vector<float>times;unsigned count=std::min(18000u,unsigned(std::ceil(d.duration*d.fps)));for(unsigned f=0;f<=count;f++)times.push_back(std::min(d.duration,static_cast<float>(f)/d.fps));std::vector<float>p,r,s;for(float time:times){auto pose=evaluate(o,time);Mat4 local=matrix(pose);if(!included.contains(o.parent)&&o.parent){auto full=d.world(time,true);local=full.at(id);pose=decompose(local);}auto q=orientation(pose);p.insert(p.end(),{pose.position.x,pose.position.y,pose.position.z});r.insert(r.end(),{q.x,q.y,q.z,q.w});s.insert(s.end(),{pose.scale.x,pose.scale.y,pose.scale.z});}const auto timeAccessor=accessor(times,1,"SCALAR",true);for(auto [name,data,components,type]:std::array<std::tuple<const char*,std::vector<float>*,int,const char*>,3>{{{"translation",&p,3,"VEC3"},{"rotation",&r,4,"VEC4"},{"scale",&s,3,"VEC3"}}}){const auto sampler=animation["samplers"].size();animation["samplers"].push_back({{"input",timeAccessor},{"output",accessor(*data,components,type)},{"interpolation","LINEAR"}});animation["channels"].push_back({{"sampler",sampler},{"target",{{"node",index},{"path",name}}}});}}
  if(!animation["channels"].empty())j["animations"]=Json::array({animation});
+ // Light-only scenes have no meshes, accessors or vertex buffers.
+ for(const auto* key:{"meshes","accessors","bufferViews","images","textures","samplers"})
+  if(j.contains(key) && j[key].empty()) j.erase(key);
  while(buffer.size()%4)buffer.push_back(0);if(buffer.empty())buffer.push_back(0);while(buffer.size()%4)buffer.push_back(0);j["buffers"]=Json::array({{{"byteLength",buffer.size()}}});if(!binary){j["buffers"][0]["uri"]="data:application/octet-stream;base64,"+base64(buffer);atomicWrite(path,j.dump(2));}else{std::string header=j.dump();while(header.size()%4)header+=' ';Bytes out;u32(out,0x46546c67);u32(out,2);u32(out,formatSize(28+header.size()+buffer.size()));u32(out,formatSize(header.size()));u32(out,0x4e4f534a);out.insert(out.end(),header.begin(),header.end());u32(out,formatSize(buffer.size()));u32(out,0x004e4942);out.insert(out.end(),buffer.begin(),buffer.end());binaryWrite(path,out);}
 }
 }

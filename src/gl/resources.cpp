@@ -256,8 +256,11 @@ void Renderer::destroyMesh(MeshId id) {
             throw std::invalid_argument("Built-in primitive meshes are engine-owned");
     auto it = impl->meshes.find(id.value);
     if (const auto staged=impl->stagedMeshes.find(id.value); staged!=impl->stagedMeshes.end()) {
-        if (impl->residentStreamedMeshes.erase(id.value))
-            impl->streamedMeshBytes-=staged->second.bytes();
+        auto& mesh=staged->second;
+        if (mesh.residency.cursor) {
+            impl->residentStreamedMeshes.remove(mesh.residency,mesh.bytes());
+            impl->streamedMeshBytes-=mesh.bytes();
+        }
         impl->stagedMeshes.erase(staged);
     }
     if (it != impl->meshes.end()) {

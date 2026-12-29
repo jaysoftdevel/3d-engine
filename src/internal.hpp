@@ -1,5 +1,6 @@
 #pragma once
 #include "mesh_archive.hpp"
+#include "mesh_residency.hpp"
 #include "particle_sample.hpp"
 #include "mip_backing.hpp"
 #include "frontier/jobs.hpp"
@@ -516,7 +517,7 @@ struct Renderer::Impl {
     void drawParticles(std::size_t first,std::size_t count);
     unsigned drawTransparency(unsigned source);
     std::vector<Draw> commands;
-    using BatchKey = std::array<unsigned, 60>;
+    using BatchKey = std::array<unsigned, 64>;
     struct PreparedDraw {
         const Draw *source;
         const GpuMesh *mesh;
@@ -653,12 +654,11 @@ struct Renderer::Impl {
         unsigned requestedFrame=0,drawFrame=~0u;
         float distance=0;
         bool requested=false;
+        detail::MeshResidency::Ticket residency{};
     };
     std::unordered_map<unsigned,StreamMesh> stagedMeshes;
-    std::unordered_set<unsigned> residentStreamedMeshes;
+    detail::MeshResidency residentStreamedMeshes;
     std::vector<unsigned> meshRequests, textureRequests;
-    struct MeshVictim { unsigned age; float distance; unsigned id; };
-    std::vector<MeshVictim> meshVictims;
     std::vector<std::pair<float,unsigned>> meshRequestPriorities;
     detail::TextureQueues textureRequestQueues;
     unsigned streamingFrame{};
@@ -697,7 +697,7 @@ struct Renderer::Impl {
     void beginVirtualFeedback();
     void endVirtualFeedback();
     void bindVirtualMaterial(unsigned,const Material&);
-    void streamResources(bool preloadMeshes=false,bool preloadView=false);
+    void streamResources(bool preloadMeshes=false,bool preloadView=false,bool paced=false);
     void refreshStreamTexture(GpuTexture&);
     void uploadMip(GpuTexture&,int level,std::span<const unsigned char> decoded={});
     void publishMip(GpuTexture&,int level);

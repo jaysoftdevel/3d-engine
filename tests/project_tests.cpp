@@ -1,4 +1,6 @@
 #include <string>
+#include <frontier/punctual.hpp>
+#include <fstream>
 #include <jsd/project_runtime.hpp>
 #include <jsd/project_capture.hpp>
 #include <iostream>
@@ -7,6 +9,42 @@ int main(){unsigned count=0;auto check=[&](bool ok,const char*name){if(!ok)throw
  check(std::abs(scalarKeys(Json::array({{0,0,"smooth"},{1,1}}),.25f,-1)-.15625f)<1e-6f,"smooth environment property interpolation");
  check(scalarKeys(Json::array({{0,2,"step"},{1,7}}),.9f,-1)==2&&std::abs(scalarKeys(Json::array({{0,0},{1,1}}),.25f,-1)-.25f)<1e-6f,"step and linear environment property interpolation");
  std::filesystem::create_directories(temp);
+ {
+    const auto path=temp/"punctual.gltf";
+    std::ofstream(path)<<R"JSON({
+      "asset":{"version":"2.0"},"extensionsUsed":["KHR_lights_punctual"],"extensionsRequired":["KHR_lights_punctual"],
+      "extensions":{"KHR_lights_punctual":{"lights":[
+       {"type":"point"}, {"type":"spot","name":"test","spot":{},"intensity":0,"color":[0.05,0.2,0.7]},
+       {"type":"directional","intensity":456.75,"color":[0.1,0.7,0.3]}]}},
+      "scene":1,"scenes":[{"nodes":[5]},{"nodes":[0]}],
+      "nodes":[{"translation":[-1,2,-3],"rotation":[0,1,0,0],"scale":[2,0.5,2],"children":[1,2,3,4]},
+       {"extensions":{"KHR_lights_punctual":{"light":0}}},
+       {"extensions":{"KHR_lights_punctual":{"light":1}},"translation":[0.5,0.2,0],"extras":{"vehicleLight":{"role":"indicator","onIntensityCd":37.5}}},
+       {"extensions":{"KHR_lights_punctual":{"light":1}},"translation":[-0.5,0.2,0]},
+       {"extensions":{"KHR_lights_punctual":{"light":2}},"rotation":[0.70710678,0,0,0.70710678]},
+       {"extensions":{"KHR_lights_punctual":{"light":1}}}]})JSON";
+    auto verify=[&](const SceneAsset& s) {
+        const auto pose=sampleAnimation(s,-1,0,false);
+        check(s.lights.size()==4 && s.lights[0].light.intensity==1 && s.lights[0].light.radius==0,
+              "KHR active scene, shared instances, optional intensity and range");
+        const auto &i=s.lights.at(1);
+        const auto spot=gfx::transformPunctual(i.light,pose.at(i.node));
+        check(spot.intensity==0 && spot.radius==0 && spot.color.b==.7f && i.name=="test" &&
+              spot.outerCone==rf::pi/4 && spot.innerCone==0.f &&
+              rf::length(spot.position-V3{-2,2.1f,-3})<.0001f && spot.direction.z>.999f &&
+              i.extras.find("37.5")!=std::string::npos,"KHR nested spot and switch metadata");
+        const auto &j=s.lights.at(3);
+        const auto sun=gfx::transformPunctual(j.light,pose.at(j.node));
+        check(sun.type==gfx::LightType::Directional && sun.intensity==456.75f && sun.direction.y>.999f,
+              "KHR directional light and lux");
+    };
+    verify(loadGltf(path));
+    Document lights;
+    importModel(lights,path,temp/"cache");
+    exportModel(Document::fromJson(lights.json()),temp/"lights.glb");
+    verify(loadGltf(temp/"lights.glb"));
+ }
+
  {
      Image source{19,13,4,{}};
      for (int y=0;y<source.height;++y) for (int x=0;x<source.width;++x) {

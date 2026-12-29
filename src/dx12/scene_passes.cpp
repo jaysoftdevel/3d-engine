@@ -279,7 +279,9 @@ void renderScene(SceneState& state,SceneTargets& targets,const Frame& input,cons
     const bool vendorResolve=temporal && (&targets==&state.scene) && (state.dlssFrame || state.fsrFrame);
     const bool solarBloom=frame.resources[3]!=noIndex && frame.celestialOptions[1]>.5f &&
         frame.sunDirection[1]>0.f && frame.sunColorIntensity[3]>0.f;
-    const bool lateDepth=!depthPrepass && !depthBeforeTranslucency && (frame.postLens[2]>0.f || vendorResolve || solarBloom);
+    const bool speedDepth=frame.speedOptions[0]>.0001f || frame.speedOptions[1]>.0001f;
+    const bool lateDepth=!depthPrepass && !depthBeforeTranslucency &&
+        (speedDepth || frame.postLens[2]>0.f || vendorResolve || solarBloom);
     const bool traceRays=reflections && (frame.rayResources[2]&1u);
     const bool shadowRays=!queue.opaque.empty() && (frame.rayResources[2]&2u);
     const bool rayActive=state.prepareRays(shadowRays,traceRays,depthPrepass,motionBuffer,reflections);

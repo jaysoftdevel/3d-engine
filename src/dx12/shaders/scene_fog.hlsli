@@ -8,17 +8,22 @@ float3 fogLocalLights(uint2 range, float3 world, float3 ray, float directional) 
     [loop] for (uint j = 0; j < range.y; ++j) {
         LightParameters light = sceneLights[tileLights[range.x + j]];
         float power = light.colorIntensity.a * max(0.0, light.emitterCross.w);
-        float3 delta = light.positionRadius.xyz - world;
+        int shape = int(light.shape.y);
+        float3 delta = receiverToLight(shape,light.positionRadius.xyz - world,light.directionCone.xyz);
         float squared = dot(delta, delta);
         float radiusSquared = light.positionRadius.w * light.positionRadius.w;
-        if (squared >= radiusSquared || power <= 0.001) continue;
-        float3 direction = delta * rsqrt(max(squared, 0.001));
+        if ((radiusSquared > 0.0 && squared >= radiusSquared) || squared <= 0.0 || power <= 0.0) continue;
+        float3 direction = delta * rsqrt(squared);
         float coneWeight = lightAngularWeight(int(light.shape.y), -direction, light.directionCone.xyz,
             light.shape.x, light.directionCone.w);
         if (coneWeight <= 0.0) continue;
-        float radial = saturate(1.0 - (squared * squared) / (radiusSquared * radiusSquared));
-        float attenuation = (coneWeight * radial * radial) /
-            (light.shape.z > 0.5 ? max(squared, max(0.075, light.shape.w * light.shape.w)) : 1.0 + squared);
+        float attenuation;
+        if ((shape & 32) != 0) attenuation = coneWeight * punctualAttenuation(shape,squared,light.positionRadius.w);
+        else {
+            float radial = saturate(1.0 - (squared * squared) / (radiusSquared * radiusSquared));
+            attenuation = (coneWeight * radial * radial) /
+                (light.shape.z > 0.5 ? max(squared, max(0.075, light.shape.w * light.shape.w)) : 1.0 + squared);
+        }
         float phase = scatterPhase(dot(ray, direction), directional);
         result += light.colorIntensity.rgb * min(18.0, attenuation * power) * phase;
     }

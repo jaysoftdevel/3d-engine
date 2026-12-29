@@ -223,7 +223,7 @@ constexpr Plan postPlan(PostOptions o) {
         current=I::Lens;
     }
     if (o.speed) {
-        p.pass(I::Speed,{current,sharp},full);
+        p.pass(I::Speed,{current,sharp,I::Depth},full);
         current=I::Speed;
     }
     p.pass(I::Display,{current,sharp,I::Depth,I::Exposure,I::Bloom});

@@ -130,6 +130,7 @@ Instance packInstance(const auto& impl,const Candidate& candidate,std::span<cons
             lowest?0.f:m.anisotropy,lowest?0.f:std::max(m.thinTransmission,
                 impl.report.requested.subsurfaceScattering==Quality::Off?0.f:m.subsurface),m.subsurfaceRadius},
         color4(m.subsurfaceColor,decals && m.receivesTireDecals && m.alphaMode==AlphaMode::Opaque?1.f:0.f),
+        m.refinish,
         {textureIndex(sceneTexture(impl,m.albedoTexture)),textureIndex(normal),
             lowest?noIndex:textureIndex(sceneTexture(impl,m.ormTexture)),textureIndex(sceneTexture(impl,m.emissiveTexture))},
         {draw.fragmentMode(),static_cast<unsigned>(m.projection),
@@ -412,6 +413,9 @@ Frame makeFrame(const auto& impl,const Camera& camera,const Environment& env,con
         frame.exposureResources[2]=(settings.autoExposure?1u:0u)|(settings.localExposure>0.f?2u:0u);
         frame.occlusionResources[0]=static_cast<unsigned>(settings.ambientOcclusion);
     }
+    // The driving shutter also needs metric depth with depth of field off.
+    frame.postLensRange[0]=camera.nearPlane;
+    frame.postLens[3]=camera.nearPlane/(camera.farPlane>0.f?camera.farPlane:settings.viewDistance);
     const float defocus=camera.optics?camera.optics->defocusScale:1.f;
     if (!preview && !settings.wireframe && settings.depthOfField!=Quality::Off && settings.maximumBlur*defocus>.58f &&
         (camera.optics || settings.aperture>0.f)) {

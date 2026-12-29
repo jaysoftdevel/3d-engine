@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <iosfwd>
 #include "math.hpp"
 #include "optics.hpp"
@@ -14,7 +15,7 @@
 namespace rf { class Jobs; }
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.162";
+inline constexpr const char *Version = "0.5.167";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -138,6 +139,12 @@ struct Material {
     bool filterDistantEmission = false;
     // Quantized diffuse shading and an ink silhouette for character meshes.
     bool celShaded = false;
+    // Optional per-pixel replacement for a baked pigment. One float4 carries
+    // four exact integer payloads (up to 24 bits each) through all backends.
+    // RGB8 reference and target use sqrt(linear). The next RGB8 holds
+    // roughness/metal/coat. Last byte is coat roughness, high bits are
+    // effect (1 standard, 2 pearl, 3 shift), 4 match reference, 8 keep dye.
+    std::array<float,4> refinish{};
 };
 // Result of Renderer::pick: what the visibility buffer holds at one pixel, with the triangle's attributes rebuilt
 // analytically from the pixel ray. Displacement applied by the vertex shader (wind, water, tires, panel damage) is not
@@ -375,9 +382,11 @@ struct FogVolume {
     float density = .04f, noiseScale = .6f, anisotropy = .35f;
     V3 velocity{.1f, .2f, 0};
 };
-enum class LightType { Point, Spot };
-enum class LightFalloff { Legacy, InverseSquare };
+enum class LightType { Point, Spot, Directional };
+enum class LightFalloff { Legacy, InverseSquare, Punctual };
 enum class SpotPattern { Circular, LowBeam, TrafficLowBeam, Roadway };
+// Punctual uses linear RGB and unscaled cd (point/spot) or lux (directional).
+// Radius zero means unbounded only in this mode. Angles are half-angles in radians.
 struct Light {
     V3 position;
     float radius = 10;
@@ -751,7 +760,9 @@ class Renderer {
     }
     // Service the queued scene's visible mip and mesh requests in a loading
     // slice. Does not draw, present, or advance temporal rendering history.
-    void preloadSceneResources();
+    // Animated loaders can yield between upload slices. Diagnostics and
+    // offline captures keep the full throughput of the unpaced path.
+    void preloadSceneResources(bool paced=false);
     // Start a screen UI frame with a display-space clear color and skip the 3D pipeline.
     void beginUi(Color background);
     // A requested staged mesh can be submitted before its upload. A draw

@@ -95,7 +95,7 @@ struct Renderer::Impl {
     bool uiOnly{},rendered{};
     Color background{};
 
-    void stream(bool preload);
+    void stream(bool preload,bool paced=false);
     void upload(unsigned id,dx11::Mesh&);
     void upload(dx11::Texture&,int firstMip);
     TextureId addTexture(dx11::ComPtr<ID3D11Texture2D>,int,int,DXGI_FORMAT);

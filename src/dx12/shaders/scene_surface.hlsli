@@ -269,7 +269,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     // identical to the prepass and sign text in the driving corridor sharp.
     float2 lens = input.position.xy * sourceSize.zw * 2.0 - 1.0;
     float travelFootprint = 1.0 + ((!Cutout && d.modes.x == 0u) ? postMotion.w : 0.0) *
-        smoothstep(82.0, 265.0, rcp(max(0.00001, input.position.w))) *
+        (1.0 - smoothstep(12.0, 40.0, rcp(max(0.00001, input.position.w)))) *
         smoothstep(0.0324, 0.70, dot(lens, lens));
     float retained = 0.0, depression = -1.0;
     [branch] if (d.modes.y >= 2u) {
@@ -307,6 +307,11 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     orm.a = saturate(orm.a + retained);
     float rough = clamp(d.surface.x * saturate(orm.g - 0.22 * retained), 0.07, 1.0);
     float metallic = saturate(d.surface.y * orm.b);
+    if (d.refinish.w > 0.0) {
+        float3 paintView = normalizeOr(eyeTime.xyz - input.world, geometricNormal);
+        refinishSurface(d.refinish.xyz, d.refinish.w, dot(normal, paintView), input.color.a, base.rgb,
+                        rough, metallic, d.coating.x, d.coating.y);
+    }
     float occlusion = lerp(1.0, orm.r, d.surface.z);
     float drainage = lerp(0.74, 1.0, smoothstep(0.45, 0.96, abs(geometricNormal.y)));
     if ((d.modes.w & 2048) != 0 && !Cutout) {
@@ -538,28 +543,32 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     [loop] for (uint i = 0; i < range.y; ++i) {
         uint lightIndex = tileLights[range.x + i];
         LightParameters light = sceneLights[lightIndex];
-        float3 offset = light.positionRadius.xyz - input.world;
+        int shape = int(light.shape.y);
+        float3 offset = receiverToLight(shape,light.positionRadius.xyz - input.world,light.directionCone.xyz);
         float squared = dot(offset, offset);
         float radius = light.positionRadius.w;
-        if (squared >= radius * radius) continue;
-        float distanceMetres = sqrt(max(1e-5, squared));
+        if ((radius > 0.0 && squared >= radius * radius) || squared <= 0.0) continue;
+        float distanceMetres = sqrt(squared);
         float3 towards = offset / distanceMetres;
         float facing = dot(normal, towards);
         // Skip receivers outside both the BRDF and the thin scattering lobe before tracing shadows.
         if (facing + d.mapping.z * 0.6 <= 0.0 && (d.optics.z <= 0.0 || facing <= -0.5)) continue;
-        int shape = int(light.shape.y);
         int pattern = (shape >> 2) & 3;
         bool lowBeam = pattern == 1 || pattern == 2;
-        float radialRatio = squared / (radius * radius);
-        if (lowBeam) radialRatio *= radialRatio;
-        float weight = saturate(1.0 - radialRatio);
-        weight *= weight;
+        float weight;
+        if ((shape & 32) != 0) weight = punctualAttenuation(shape,squared,radius);
+        else {
+            float radialRatio = squared / (radius * radius);
+            if (lowBeam) radialRatio *= radialRatio;
+            weight = saturate(1.0 - radialRatio);
+            weight *= weight;
+            float sourceSquared = light.shape.w * light.shape.w +
+                (dot(light.emitter.xyz, light.emitter.xyz) + dot(light.emitterCross.xyz, light.emitterCross.xyz)) / 3.0;
+            weight *= light.shape.z > 0.5 ? 1.0 / max(0.08, squared + sourceSquared) : 0.11;
+        }
         weight *= lightAngularWeight(shape, -towards, light.directionCone.xyz,
             light.shape.x, light.directionCone.w);
-        float sourceSquared = light.shape.w * light.shape.w +
-            (dot(light.emitter.xyz, light.emitter.xyz) + dot(light.emitterCross.xyz, light.emitterCross.xyz)) / 3.0;
-        weight *= light.shape.z > 0.5 ? 1.0 / max(0.08, squared + sourceSquared) : 0.11;
-        if (weight <= (lowBeam ? 0.000001 : 0.00001)) continue;
+        if (weight <= ((shape & 32) != 0 ? 0.0 : (lowBeam ? 0.000001 : 0.00001))) continue;
         [branch] if ((d.modes.w & 2u) != 0u && light.emitter.w >= 0.08 && sceneFeatures.y != 0u) {
             // Keep the emitter and specular response even when its local
             // shadow is too faint to warrant another depth march.

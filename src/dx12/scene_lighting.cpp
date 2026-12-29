@@ -20,11 +20,9 @@ void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights
         if (light.intensity<=0.f) continue;
         const auto direction=normalized(light.direction);
         const auto position=transformPoint(view,light.position);
-        const auto volume=light.type==LightType::Spot?
-            detail::spotlightBounds(position,transformVector(view,direction),light.radius,light.outerCone):
-            VisibilityBounds{position,{light.radius,light.radius,light.radius}};
         const auto index=static_cast<unsigned>(queue.lights.size());
-        const auto projected=detail::projectLightVolume(index,volume,projection,nearPlane,farPlane,position,light.radius);
+        const auto projected=detail::projectEmitter(index,projection,nearPlane,farPlane,
+                                                     position,transformVector(view,direction),light);
         if (!projected) continue;
         bounds.push_back(*projected);
         queue.contactLight|=light.contactShadowReach>=.08f;
@@ -32,7 +30,7 @@ void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights
         queue.lights.push_back({vector4(light.position,light.radius),color4(light.color,light.intensity),
             vector4(direction,std::cos(light.outerCone)),
             {std::cos(light.innerCone),float(detail::packedLightShape(light)),
-                float(light.falloff==LightFalloff::InverseSquare),emitterRadius},
+                float(light.falloff!=LightFalloff::Legacy),punctual(light)?0.f:emitterRadius},
             vector4(light.sourceSpan,light.contactShadowReach),vector4(light.sourceCrossSpan,light.fogScattering)});
     }
     if (bounds.empty()) return;

@@ -1,3 +1,4 @@
+#include "frontier/punctual.hpp"
 #include "scene_state.hpp"
 #include "resource_state.hpp"
 #include <chrono>
@@ -98,12 +99,16 @@ const SettingsReport& Renderer::settings() const { return impl->report; }
 SettingsReport Renderer::setSettings(GraphicsSettings s) {
     const auto resolved=resolveSettings(s,impl->caps);
     if (resolved.effective!=impl->report.effective) {
-        impl->sceneState->prepareConfiguredPipelines(resolved.effective);
         // A timing-driven change in the internal render size keeps valid
         // display-sized history. drawScene checks whether history itself resized.
         auto previous=impl->report.effective;
         previous.renderScale=resolved.effective.renderScale;
-        if (previous!=resolved.effective) resetHistory(false);
+        if (previous!=resolved.effective) {
+            // Scale alone is not a pipeline variant. In particular do not
+            // re-enter both ray tracing warm-up paths during a drive.
+            impl->sceneState->prepareConfiguredPipelines(resolved.effective);
+            resetHistory(false);
+        }
     }
     impl->report=resolved;
     return impl->report;
@@ -192,8 +197,9 @@ void Renderer::primitive(Primitive primitive,const Transform& transform,const Ma
 }
 void Renderer::light(const Light& light) {
     if (inspection_.stage<InspectionStage::Lighting) return;
+    validatePunctual(light);
     auto& i=*impl;
-    if (!finite(light.position) || !finite(light.direction) || !(light.radius>0.f) ||
+    if (!finite(light.position) || !finite(light.direction) || (!(light.radius>0.f) && !punctual(light)) ||
         !(light.intensity>=0.f) || !std::isfinite(light.radius+light.intensity) ||
         !(light.sourceRadiusMetres>0.f) || !std::isfinite(light.sourceRadiusMetres) ||
         !finite(light.sourceSpan) || length(light.sourceSpan)>light.radius ||

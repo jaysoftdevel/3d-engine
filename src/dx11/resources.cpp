@@ -398,11 +398,11 @@ EnvironmentId Renderer::createEnvironment(int w,int h,std::span<const float> rgb
 }
 void Renderer::destroyEnvironment(EnvironmentId) {}
 
-void Renderer::preloadSceneResources() {
-    if (!impl->observer || !impl->observer->recordOnly) impl->stream(true);
+void Renderer::preloadSceneResources(bool paced) {
+    if (!impl->observer || !impl->observer->recordOnly) impl->stream(true,paced);
 }
 
-void Renderer::Impl::stream(bool preload) {
+void Renderer::Impl::stream(bool preload,bool paced) {
     const auto started=std::chrono::steady_clock::now();
     for (const auto& draw:draws) {
         if (const auto mesh=meshes.find(draw.mesh.value);mesh!=meshes.end())
@@ -431,7 +431,7 @@ void Renderer::Impl::stream(bool preload) {
         // a submitted draw keeps its same-frame fallback.
         const bool waitForDecode=!preload && mesh.drawFrame!=streamFrame && !meshArchive.ready(mesh.backing);
         if (allocations>=(preload?256u:28u) || mesh.bytes>meshBudget-meshUploads || waitForDecode ||
-            (!preload && allocations>=2u && std::chrono::steady_clock::now()>=meshDeadline)) {
+            ((!preload || paced) && allocations>=2u && std::chrono::steady_clock::now()>=meshDeadline)) {
             ++stats.pendingStreamedMeshes;
             continue;
         }
@@ -446,14 +446,20 @@ void Renderer::Impl::stream(bool preload) {
     if (stagedMeshBytes>meshLimit) {
         // Visit only uploaded, evictable meshes. Keep a little headroom
         // after a cold sweep so each new sign need not trigger another.
+        // Share one retirement allowance across both passes. Each
+        // eviction releases up to two COM buffers on the immediate thread.
+        unsigned retiredMeshes=0;
         const auto trim=[&](unsigned minAge,std::size_t target) {
             for (auto it=residentMeshes.begin();it!=residentMeshes.end() && stagedMeshBytes>target;) {
+                if (!preload && (retiredMeshes>=48u ||
+                    (retiredMeshes>=32u && std::chrono::steady_clock::now()>=meshDeadline))) break;
                 auto& mesh=meshes.at(*it);
                 if (streamFrame-mesh.lastUse<minAge) { ++it; continue; }
                 mesh.vertices.Reset();
                 mesh.indices.Reset();
                 stagedMeshBytes-=mesh.bytes;
                 it=residentMeshes.erase(it);
+                ++retiredMeshes;
             }
         };
         trim(60u,meshLimit-meshLimit/8u);
@@ -480,11 +486,14 @@ void Renderer::Impl::stream(bool preload) {
     if (!preload && stagedTextureBytes<=textureLimit)
         detail::retainTextureForecasts(textureRequestQueues,textureRequests,streamFrame,lookup,resident);
     detail::orderTextureRequests(textureRequestQueues,textureRequests,streamFrame,lookup,resident);
+    // Leave room for an animated loading shot even on cold texture caches.
+    const auto warmDeadline=std::chrono::steady_clock::now()+detail::textureBurstCpuTime;
     bool visibleWaiting=false;
     for (unsigned lane=0;lane<textureRequestQueues.size();++lane) {
         if (preload && lane==1u) break;
         const bool visible=lane==0u;
         for (const auto& entry:textureRequestQueues[lane]) {
+            if (paced && mipUploads && std::chrono::steady_clock::now()>=warmDeadline) break;
             auto& map=textures.at(entry.second);
             const auto target=std::max(map.demand.level,textureTarget(report.effective,map,cap));
             const auto wanted=detail::texturePromotionGoal(target,map.resident,textureTarget(report.effective,map,256),
