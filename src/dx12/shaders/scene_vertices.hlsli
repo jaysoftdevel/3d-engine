@@ -31,14 +31,19 @@ float4 panelBend(float3 relative,float radius,float3 displacement,float4 travel,
     tangent*=rsqrt(tangentSquared);
     float3 across=cross(inward,tangent);
     float span=dot(relative,across);
-    // Extend the neutral bend along the crease and through adjacent parts.
-    float3 metric=relative-.654*dot(relative,tangent)*tangent
-                        -.36*span*across-.45*dot(relative,inward)*inward;
+    // A pressure ridge bows along the loaded panel. Material folds
+    // either side of the ridge. The gradient also bends the specular
+    // normal, including on adjacent draws with duplicated seam vertices.
+    float along=dot(relative,tangent);
+    float3 metric=relative-.51*along*tangent-.30*span*across-.40*dot(relative,inward)*inward;
     float broad=max(0.,1.-dot(relative,metric)*inverseRadiusSquared);
-    float stripe=span/(.44*radius);
+    float stripe=(span+.12*along*along/radius)/(.44*radius);
     float crease=max(0.,1.-stripe*stripe);
-    float ridge=.80+.48*crease*crease;
-    float3 creaseGradient=across*(-1.92*crease*stripe/(.44*radius));
+    float shoulder=(stripe*stripe-1.10)*1.12;
+    float fold=max(0.,1.-shoulder*shoulder);
+    float ridge=.84+.44*crease*crease-.18*fold*fold;
+    float slope=stripe*(-1.76*crease+1.6128*fold*shoulder);
+    float3 creaseGradient=(across+tangent*(.24*along/radius))*(slope/(.44*radius));
     float3 broadGradient=metric*(-4.*broad*inverseRadiusSquared);
     return lerp(contactBend,float4(broadGradient*ridge+creaseGradient*broad*broad,broad*broad*ridge),travel.w);
 }

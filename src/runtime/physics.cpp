@@ -107,10 +107,49 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
         const JPH::ContactSettings& settings,Contact* impact=nullptr) const {
         if (!config.collectContactMotion || settings.mIsSensor)
             return {};
-        auto first=manifold.GetWorldSpaceContactPointOn1(0);
-        auto second=manifold.GetWorldSpaceContactPointOn2(0);
+        // Use a real pair of surface points for sliding. The impulse centroid
+        // can lie in the gap between two disjoint contact patches.
+        const auto gap=[&](JPH::uint i) {
+            return (manifold.mRelativeContactPointsOn2[i]-manifold.mRelativeContactPointsOn1[i])
+                .Dot(manifold.mWorldSpaceNormal);
+        };
+        JPH::uint deepest=0;
+        float separation=gap(0);
+        for (JPH::uint i=1;i<manifold.mRelativeContactPointsOn1.size();++i) {
+            const float distance=gap(i);
+            if (distance<separation) {
+                deepest=i;
+                separation=distance;
+            }
+        }
+        separation=std::max(separation,-manifold.mPenetrationDepth);
+        const auto localPoint=[](const JPH::Body& body,JPH::RVec3Arg point) {
+            const JPH::Vec3 offset(point-body.GetPosition());
+            return vec(body.GetRotation().Conjugated()*offset);
+        };
+        const auto onA=manifold.GetWorldSpaceContactPointOn1(deepest);
+        const auto onB=manifold.GetWorldSpaceContactPointOn2(deepest);
+        const auto relative=a.GetPointVelocity(onA)-b.GetPointVelocity(onB);
+        const auto normal=manifold.mWorldSpaceNormal;
+        const float closing=relative.Dot(normal);
+        const auto tangent=relative-closing*normal;
+        const auto position=onA+(onB-onA)*.5f;
         float impulse=0.f;
-        if (impact && (a.GetPointVelocity(first)-b.GetPointVelocity(second)).Dot(manifold.mWorldSpaceNormal)>.32f) {
+        // A spinning car may be compressing the other end of the contact
+        // patch while the deepest point is already separating.
+        bool compressing=closing>.32f;
+        if (impact && !compressing) {
+            for (JPH::uint i=0;i<manifold.mRelativeContactPointsOn1.size();++i) {
+                if (i==deepest) continue;
+                const auto velocity=a.GetPointVelocity(manifold.GetWorldSpaceContactPointOn1(i))-
+                    b.GetPointVelocity(manifold.GetWorldSpaceContactPointOn2(i));
+                if (velocity.Dot(normal)>.32f) {
+                    compressing=true;
+                    break;
+                }
+            }
+        }
+        if (impact && compressing) {
             JPH::CollisionEstimationResult hit;
             JPH::EstimateCollisionResponse(a,b,manifold,hit,settings,1.f,2);
             auto weightedA=JPH::Vec3::sZero(),weightedB=JPH::Vec3::sZero();
@@ -121,31 +160,27 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
                 impulse+=weight;
             }
             if (impulse>.001f) {
-                first=manifold.mBaseOffset+weightedA/impulse;
-                second=manifold.mBaseOffset+weightedB/impulse;
+                // Crush is driven by the resultant impulse, including the
+                // rotational velocity at its centre of pressure.
+                const auto first=manifold.mBaseOffset+weightedA/impulse;
+                const auto second=manifold.mBaseOffset+weightedB/impulse;
+                const auto velocity=a.GetPointVelocity(first)-b.GetPointVelocity(second);
+                const auto centroid=first+(second-first)*.5f;
+                const float speed=velocity.Dot(normal);
+                if (speed>.32f) {
+                    impact->closingSpeedMps=speed;
+                    impact->estimatedNormalImpulseNs=impulse;
+                    impact->tangent=vec(velocity-speed*normal);
+                    impact->localPointA=localPoint(a,first);
+                    impact->localPointB=localPoint(b,second);
+                    impact->position={float(centroid.GetX()),float(centroid.GetY()),float(centroid.GetZ())};
+                }
             }
         }
-        const auto relative=a.GetPointVelocity(first)-b.GetPointVelocity(second);
-        const float closing=relative.Dot(manifold.mWorldSpaceNormal);
-        const auto tangent=relative-closing*manifold.mWorldSpaceNormal;
-        const auto position=first+(second-first)*.5f;
-        if (impact && closing>.32f) {
-            const auto localPoint=[](const JPH::Body& body,JPH::RVec3Arg point) {
-                const JPH::Vec3 offset(point-body.GetPosition());
-                return vec(body.GetRotation().Conjugated()*offset);
-            };
-            impact->closingSpeedMps=closing;
-            impact->estimatedNormalImpulseNs=impulse;
-            impact->tangent=vec(tangent);
-            impact->localPointA=localPoint(a,first);
-            impact->localPointB=localPoint(b,second);
-            impact->position={float(position.GetX()),float(position.GetY()),float(position.GetZ())};
-        }
-        // Speculative contacts do not count as persistent scraping until the surfaces touch.
-        const float slide=manifold.mPenetrationDepth>=-.012f?tangent.Length():0.f;
+        const float slide=separation<=0.f?tangent.Length():0.f;
         return {{a.GetID().GetIndexAndSequenceNumber()},{b.GetID().GetIndexAndSequenceNumber()},
             {float(position.GetX()),float(position.GetY()),float(position.GetZ())},
-            impulse,slide,vec(manifold.mWorldSpaceNormal),vec(tangent)};
+            impulse,slide,vec(normal),vec(tangent),localPoint(a,onA),localPoint(b,onB),separation};
     }
     void appendContactMotion(const ContactMotion& motion) {
         if ((motion.normalImpulseNs>=30.f || motion.slidingSpeedMps>=.35f) && motions.size()<maxContactMotions)
