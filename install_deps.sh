@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 jsd_deps_root=$(cd -- "$(dirname -- "$0")" && pwd -P)
-python3 -B "$jsd_deps_root/tools/project_guard.py" source --root "$jsd_deps_root" --project jsd.engine --expected 0.5.172
+python3 -B "$jsd_deps_root/tools/project_guard.py" source --root "$jsd_deps_root" --project jsd.engine --expected 0.5.174
 jsd_admin=()
 if (( EUID != 0 )); then
     if ! command -v sudo >/dev/null; then
@@ -13,7 +13,7 @@ fi
 # These are OS/toolchain dependencies, not prebuilt engine, Jolt or SDL packages.
 if command -v apt-get >/dev/null; then
     "${jsd_admin[@]}" apt-get update
-    "${jsd_admin[@]}" apt-get install -y build-essential cmake ninja-build python3 pkg-config \
+    "${jsd_admin[@]}" apt-get install -y build-essential cmake ninja-build python3 python3-venv pkg-config \
         libgl-dev libegl-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
         libxfixes-dev libxi-dev libxss-dev libwayland-dev libwayland-bin wayland-protocols \
         libxkbcommon-dev libasound2-dev libpulse-dev libudev-dev

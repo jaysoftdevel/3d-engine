@@ -163,7 +163,7 @@ void main(){float depth=texture(depthMap,texcoord).r;vec4 q=invVP*vec4(texcoord*
     float range=max(1.-pow(dist/a.w,4.),0.);
     attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);
    }
-   attenuation*=lightAngularWeight(shape,-l/dist,c.xyz,d.x,c.w);
+   attenuation*=lightAngularWeight(shape,-l/dist,c.xyz,d.x,c.w,dd,a.w);
    if(attenuation<=0.)continue;
    incoming+=b.rgb*b.w*attenuation*phase(dot(ray,l/dist),g)*lampVisibility(j,p);
   }

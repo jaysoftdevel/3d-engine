@@ -4,6 +4,8 @@
 #include "../src/dx12/residency_budget.hpp"
 #include "../src/dx12/vapour_budget.hpp"
 #include "../src/dx12/upload_page_cache.hpp"
+#include <frontier/detail/light_clusters.hpp>
+#include <frontier/punctual.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -17,6 +19,53 @@ using namespace rf::gfx;
 namespace {
 void require(bool ok,const char* why) {
     if (!ok) throw std::runtime_error(why);
+}
+
+void lightCoverage() {
+    constexpr unsigned width=1280,height=720;
+    const auto projection=rf::perspective(1.1f,float(width)/height,.08f,800.f);
+    std::array<Light,5> lamps{};
+    std::vector<detail::ProjectedLight> bounds;
+    std::vector<detail::LightSliceClip> clips;
+    for (unsigned i=0;i<lamps.size();++i) {
+        auto& lamp=lamps[i];
+        lamp.position={float(i)-1.5f,-.5f,-4.f};
+        lamp.falloff=LightFalloff::Punctual;
+        lamp.type=i<3u?LightType::Spot:LightType::Point;
+        lamp.spotPattern=i<2u?SpotPattern::TrafficLowBeam:SpotPattern::Circular;
+        lamp.direction=rf::normalized({.08f,-.028f,-1.f});
+        lamp.outerCone=lowBeamHalfAngle;
+        lamp.radius=i==4u?0.f:i<3u?100.f:2.5f;
+        if (i==1u) lamp.sourceSpan={.24f,0.f,0.f};
+        const auto projected=detail::projectEmitter(i,projection,.08f,800.f,lamp.position,lamp.direction,lamp);
+        require(projected.has_value(),"test light outside the frustum");
+        bounds.push_back(*projected);
+        clips.emplace_back(*projected,lamp,lamp.direction,rf::Mat4::identity(),projection);
+    }
+    std::vector<std::array<unsigned,2>> ranges;
+    std::vector<unsigned> indices;
+    const auto before=detail::buildLightGrid(bounds,width,height,5,12,true,16384,ranges,indices,&projection);
+    const auto grid=detail::buildLightGrid(bounds,width,height,5,12,true,16384,ranges,indices,&projection,clips);
+    require(grid.shift==before.shift && grid.references<before.references,"beam clipping or tile budget changed");
+    // Sample both sides of tile and logarithmic depth boundaries. Each
+    // contributing receiver must still find its lamp in submission order.
+    std::array<unsigned,5> hits{};
+    for (float depth:{3.99f,4.01f,4.5f,6.f,7.99f,8.f,16.f,32.f,64.f}) {
+        for (unsigned y=0;y<height;y+=7) for (unsigned x=0;x<width;x+=9) {
+            const rf::V3 p{((float(x)+.5f)*2.f/width-1.f)*depth/projection.m[0],
+                (1.f-(float(y)+.5f)*2.f/height)*depth/projection.m[5],-depth};
+            const auto row=detail::lightDepthSlice(depth,grid.slices)*grid.rows+(y>>grid.shift);
+            const auto [first,count]=ranges.at(row*grid.columns+(x>>grid.shift));
+            require(first+count<=indices.size(),"light list outside the upload");
+            const auto list=std::span(indices).subspan(first,count);
+            require(std::is_sorted(list.begin(),list.end()),"light order changed");
+            for (unsigned i=0;i<lamps.size();++i) if (punctualWeight(lamps[i],p)>0.f) {
+                ++hits[i];
+                require(std::binary_search(list.begin(),list.end(),i),"contributing light removed");
+            }
+        }
+    }
+    for (auto count:hits) require(count>0u,"unexercised light");
 }
 
 void firstRequest() {
@@ -239,6 +288,7 @@ void pageCopies() {
 }
 }
 int main() {
+    lightCoverage();
     firstRequest();
     meshRecency();
     plumeCoverage();

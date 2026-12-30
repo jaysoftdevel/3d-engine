@@ -465,7 +465,8 @@ ID3D12PipelineState* SceneState::cameraDepthPipeline(unsigned index) {
     auto& handle=cameraDepthPipelines[(index&3u)+(index>=8u?4u:0u)];
     if (!handle) {
         const bool cutout=(index&2u)!=0;
-        handle=makePipeline(*this,"camera-depth-"+std::to_string(index),bytecode(sceneVs),
+        handle=makePipeline(*this,"camera-depth-"+std::to_string(index),
+            cutout?bytecode(sceneVs):bytecode(solidDepthVs),
             cutout?bytecode(cameraDepthPs):D3D12_SHADER_BYTECODE{},DXGI_FORMAT_UNKNOWN,Depth::Write,
             Blend::Opaque,true,(index&1u)!=0,index>=8u);
     }
@@ -475,8 +476,10 @@ ID3D12PipelineState* SceneState::cameraDepthPipeline(unsigned index) {
 ID3D12PipelineState* SceneState::motionPipeline(unsigned index) {
     auto& handle=motionPipelines[(index&3u)+(index>=8u?4u:0u)];
     if (!handle) {
-        const auto pixel=(index&2u)!=0?bytecode(motionMaskPs):bytecode(motionPs);
-        handle=makePipeline(*this,"camera-motion-"+std::to_string(index),bytecode(motionVs),pixel,hdrFormat,Depth::Write,
+        const bool cutout=(index&2u)!=0;
+        const auto vertex=cutout?bytecode(motionVs):bytecode(solidMotionVs);
+        const auto pixel=cutout?bytecode(motionMaskPs):bytecode(motionPs);
+        handle=makePipeline(*this,"camera-motion-"+std::to_string(index),vertex,pixel,hdrFormat,Depth::Write,
             Blend::Opaque,true,(index&1u)!=0,index>=8u);
     }
     return handle.Get();

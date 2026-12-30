@@ -63,8 +63,8 @@ struct Candidate {
 };
 struct VisibilityDecision {
     V3 halfExtent{};
-    unsigned trianglesSaved{};
-    bool culled{},nearby{},lod{};
+    unsigned trianglesSaved{},depthElements{};
+    bool culled{},nearby{},lod{},moving{};
 };
 struct Batch { const Mesh* mesh; unsigned first,count,pipeline; float nearDepth; };
 enum class ScenePass {
@@ -109,6 +109,7 @@ struct FrameScratch {
     std::vector<std::array<Float4,3>> packedDecals;
     std::vector<Uint4> damage;
     std::vector<detail::ProjectedLight> projectedLights;
+    std::vector<detail::LightSliceClip> lightClips;
     std::vector<std::pair<float,Sprite>> transparentSprites;
     std::vector<Sprite> additiveSprites;
 };

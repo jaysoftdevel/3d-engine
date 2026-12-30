@@ -300,6 +300,10 @@ TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain raw,bool srgb,
 }
 TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain raw,bool srgb,TextureBlocks bc,int coarse,
                                     PreparedMipChain packed) {
+    return consumeTextureMips(w,h,raw,srgb,bc,coarse,packed);
+}
+TextureId Renderer::consumeTextureMips(int w,int h,PreparedMipChain& raw,bool srgb,TextureBlocks bc,int coarse,
+                                       PreparedMipChain& packed) {
     detail::validateTextureMipChain(w,h,raw,srgb,bc,coarse,packed);
     auto& i=*impl;
     bc=detail::compatibleTextureBlocks(bc,raw,packed);

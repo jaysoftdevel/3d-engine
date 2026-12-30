@@ -90,6 +90,73 @@ inline std::optional<ProjectedLight> projectEmitter(unsigned index,const Mat4& p
     return projectLightVolume(index,volume,projection,nearPlane,farPlane,origin,reach+pad);
 }
 
+// Additional conservative bounds for perspective light lists. Intersect
+// each depth slab with the sphere's projected tangents and the four sides
+// of a pyramid enclosing the spotlight. All coordinates here are unjittered.
+struct LightSliceClip {
+    std::array<float,4> screen{-1.f,-1.f,1.f,1.f};
+    std::array<std::array<float,4>,4> planes{};
+    unsigned count{};
+
+    LightSliceClip(const ProjectedLight& light,const Light& source,V3 direction,
+        const Mat4& view,const Mat4& projection) {
+        const auto& m=projection.m;
+        if (!light.viewEdges || !(m[0]>0.f && m[5]>0.f) || m[11]!=-1.f || m[15]!=0.f ||
+            m[1]!=0.f || m[4]!=0.f || m[3]!=0.f || m[7]!=0.f || m[12]!=0.f || m[13]!=0.f) return;
+        const auto p=light.origin;
+        if (light.radius>0.f && -p.z>light.radius+.05f) {
+            std::array<float,4> bounds;
+            if (lightBounds(p,light.radius+.04f,0.f,m[0],m[5],bounds,-m[8],-m[9])) screen=bounds;
+        }
+        if (source.type!=LightType::Spot || !(source.outerCone>0.f && source.outerCone<pi*.5f-.002f) ||
+            dot(direction,direction)<.99f) return;
+        const auto right=normalized(V3{direction.z,0.f,-direction.x});
+        if (dot(right,right)<.99f) return;
+        const auto up=cross(direction,right);
+        // KHR strip lights can move the ray's origin up to the edge of the
+        // emitting aperture. Leave a further margin for world-space rounding.
+        const float pad=.04f+(source.falloff==LightFalloff::Punctual?
+            length(source.sourceSpan)+length(source.sourceCrossSpan):0.f);
+        const auto add=[&](V3 normal) {
+            const auto n=transformVector(view,normalized(normal));
+            const float x=n.x/m[0],y=n.y/m[5];
+            planes[count++]={x,y,x*m[8]+y*m[9]-n.z,pad-dot(n,p)};
+        };
+        const float slope=std::tan(source.outerCone+.001f);
+        add(direction*slope+right);
+        add(direction*slope-right);
+        // lightAngularWeight in light_distribution.inc gives dipped beams
+        // zero energy above -.005 + .003 + .008. Roadway optics use a
+        // symmetric 1.32 cutoff. Keep the larger cone margin for other lamps.
+        const bool dipped=source.spotPattern==SpotPattern::LowBeam || source.spotPattern==SpotPattern::TrafficLowBeam;
+        const float vertical=source.spotPattern==SpotPattern::Roadway?std::min(slope,1.321f):slope;
+        add(direction*vertical+up);
+        add(direction*(dipped?std::min(vertical,.007f):vertical)-up);
+    }
+
+    bool intersect(std::array<float,4>& rect,float front,float back) const {
+        rect[0]=std::max(rect[0],screen[0]);
+        rect[1]=std::max(rect[1],screen[1]);
+        rect[2]=std::min(rect[2],screen[2]);
+        rect[3]=std::min(rect[3],screen[3]);
+        for (unsigned i=0;i<count;++i) {
+            // In screen space the plane is a*x + b*y + c + d/depth >= 0.
+            // Maximize over the slab and the other axis to overestimate
+            // each edge. No depth sample or prior-frame visibility is needed.
+            const auto [a,b,c,d]=planes[i];
+            const float offset=c+d/(d>0.f?front:back)+.0001f;
+            const float x=a*(a>0.f?rect[2]:rect[0]);
+            const float y=b*(b>0.f?rect[3]:rect[1]);
+            if (offset+x+y<0.f) return false;
+            if (a>.0001f) rect[0]=std::max(rect[0],-(offset+y)/a);
+            if (a<-.0001f) rect[2]=std::min(rect[2],-(offset+y)/a);
+            if (b>.0001f) rect[1]=std::max(rect[1],-(offset+x)/b);
+            if (b<-.0001f) rect[3]=std::min(rect[3],-(offset+x)/b);
+        }
+        return rect[0]<=rect[2] && rect[1]<=rect[3];
+    }
+};
+
 struct LightGrid {
     unsigned columns, rows, shift, slices;
     std::size_t references;
@@ -102,21 +169,23 @@ inline unsigned lightDepthSlice(float viewDepth,unsigned slices) {
 
 inline LightGrid buildLightGrid(std::span<const ProjectedLight> lights,unsigned width,unsigned height,
     unsigned tileShift,unsigned slices,bool topDown,std::size_t referenceBudget,
-    std::vector<std::array<unsigned,2>>& ranges,std::vector<unsigned>& indices,const Mat4* projection=nullptr) {
+    std::vector<std::array<unsigned,2>>& ranges,std::vector<unsigned>& indices,const Mat4* projection=nullptr,
+    std::span<const LightSliceClip> clips={}) {
     referenceBudget=std::max({std::size_t{1},referenceBudget,lights.size()});
     slices=std::min(slices,unsigned(referenceBudget/std::max(std::size_t{1},lights.size())));
     struct Span { unsigned x0,x1,y0,y1,z0,z1; };
     struct PixelSpan { Span pixels; unsigned light; };
     // Keep scratch capacity on the render thread. Building grids for different
     // views is sequential on that thread, and each view rebuilds the spans.
-    thread_local std::vector<PixelSpan> spans;
+    thread_local std::vector<PixelSpan> spans,clipped;
     spans.clear();
-    const auto append=[&](unsigned light,const std::array<float,4>& screen,unsigned z0,unsigned z1) {
+    clipped.clear();
+    const auto append=[&](auto& list,unsigned light,const std::array<float,4>& screen,unsigned z0,unsigned z1) {
         const auto pixel=[](float ndc,unsigned resolution) {
             return std::min(resolution-1u,unsigned(std::clamp(ndc*.5f+.5f,0.f,1.f)*float(resolution)));
         };
         const auto [left,bottom,right,top]=screen;
-        spans.push_back({{pixel(left,width),pixel(right,width),pixel(topDown?-top:bottom,height),
+        list.push_back({{pixel(left,width),pixel(right,width),pixel(topDown?-top:bottom,height),
             pixel(topDown?-bottom:top,height),z0,z1},light});
     };
     for (const auto& light:lights) {
@@ -126,7 +195,8 @@ inline LightGrid buildLightGrid(std::span<const ProjectedLight> lights,unsigned 
         const unsigned z0=lightDepthSlice(light.nearDepth*(1.f-depthSlack),slices);
         const unsigned z1=lightDepthSlice(light.farDepth*(1.f+depthSlack),slices);
         if (!tighten || (z0==z1 && light.radius<=0.f)) {
-            append(light.index,light.screen,z0,z1);
+            append(spans,light.index,light.screen,z0,z1);
+            if (!clips.empty()) clipped.push_back(spans.back());
             continue;
         }
         for (unsigned z=z0;z<=z1;++z) {
@@ -148,8 +218,11 @@ inline LightGrid buildLightGrid(std::span<const ProjectedLight> lights,unsigned 
                 edges[3]=std::min(edges[3],p.y+reach);
                 if (edges[0]>edges[2] || edges[1]>edges[3]) continue;
             }
-            const auto screen=projectLightRectangle(edges,*projection,sliceFront,sliceBack);
-            if (visibleLightRectangle(screen)) append(light.index,screen,z,z);
+            auto screen=projectLightRectangle(edges,*projection,sliceFront,sliceBack);
+            if (!visibleLightRectangle(screen)) continue;
+            append(spans,light.index,screen,z,z);
+            if (!clips.empty() && (light.index>=clips.size() || clips[light.index].intersect(screen,sliceFront,sliceBack)))
+                append(clipped,light.index,screen,z,z);
         }
     }
     unsigned columns,rows;
@@ -157,21 +230,31 @@ inline LightGrid buildLightGrid(std::span<const ProjectedLight> lights,unsigned 
         const auto b=bin.pixels;
         return Span{b.x0>>tileShift,b.x1>>tileShift,b.y0>>tileShift,b.y1>>tileShift,b.z0,b.z1};
     };
+    const auto referenceCount=[&]() {
+        std::size_t count=0;
+        for (const auto& light:spans) {
+            const auto b=span(light);
+            count+=std::size_t(b.x1-b.x0+1u)*(b.y1-b.y0+1u)*(b.z1-b.z0+1u);
+        }
+        return count;
+    };
     std::size_t count,cells;
     for (;;) {
         const unsigned edge=1u<<tileShift;
         columns=(width+edge-1u)/edge;
         rows=(height+edge-1u)/edge;
         cells=std::size_t(columns)*rows*slices;
-        count=0;
-        for (const auto& light:spans) {
-            const auto b=span(light);
-            count+=std::size_t(b.x1-b.x0+1u)*(b.y1-b.y0+1u)*(b.z1-b.z0+1u);
-        }
+        count=referenceCount();
         // Widen the cells when upload storage is tight. A wider cell can add
         // candidates to the pixel's range test, and it preserves all valid lighting.
         if (count<=referenceBudget && cells<=referenceBudget) break;
         ++tileShift;
+    }
+    // Keep the existing tile size. Clipping before the budget test can
+    // quadruple the grid every time a headlight crosses the viewport edge.
+    if (!clips.empty()) {
+        spans.swap(clipped);
+        count=referenceCount();
     }
     ranges.assign(cells,{0u,0u});
     const auto visit=[&](auto&& record) {

@@ -335,11 +335,14 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
             float weight;
             if ((shape&32)!=0) weight=correction*punctualAttenuation(shape,square,extent);
             else {
-                float fade=saturate(1.0-square/(extent*extent));
+                float radialRatio=square/(extent*extent);
+                int pattern=(shape>>2)&3;
+                if (pattern==1 || pattern==2) radialRatio*=radialRatio;
+                float fade=saturate(1.0-radialRatio);
                 weight=fade*fade/max(lamp.shape.w*lamp.shape.w,square);
                 if (lamp.shape.z<.5) weight=fade*fade;
             }
-            weight*=lightAngularWeight((int)lamp.shape.y,-ray,lamp.directionCone.xyz,lamp.shape.x,lamp.directionCone.w);
+            weight*=lightAngularWeight((int)lamp.shape.y,-ray,lamp.directionCone.xyz,lamp.shape.x,lamp.directionCone.w,square,extent);
             if (weight<=0.0) continue;
             float3 highlight=ray;
             [branch] if ((shape&2)!=0) {

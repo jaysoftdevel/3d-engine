@@ -540,6 +540,11 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
     float2 lightPixel = input.position.xy - temporalOptions.xy * sourceSize.xy;
     uint2 range = lightClusterRange(lightPixel, mul(viewProjection, float4(input.world, 1.0)).w);
     float3 mirror = reflect(-view, detailedFilm ? coatNormal : normal);
+    // screenContactVisibility reaches exactly zero occlusion at 22/28 m.
+    // Skip contact setup for all local lights outside that range.
+    float contactLimit = shadowResources.z >= 2u ? 22.0 : 28.0;
+    bool receiveContacts = (d.modes.w & 2u) != 0u && sceneFeatures.y != 0u &&
+        sceneFeatures.x != noImage && dot(delta, delta) <= contactLimit * contactLimit;
     [loop] for (uint i = 0; i < range.y; ++i) {
         uint lightIndex = tileLights[range.x + i];
         LightParameters light = sceneLights[lightIndex];
@@ -547,9 +552,11 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         float3 centerRay = receiverToLight(shape,light.positionRadius.xyz - input.world,light.directionCone.xyz);
         float3 offset = centerRay;
         float correction = 1.0;
-        [branch] if (isRibbonLight(shape))
+        float squared = dot(centerRay, centerRay);
+        [branch] if (isRibbonLight(shape) && squared < light.shape.z) {
             offset = ribbonReceiverVector(shape, centerRay, light.directionCone.xyz, light.emitter.xyz, light.emitterCross.xyz, correction);
-        float squared = dot(offset, offset);
+            squared = dot(offset, offset);
+        }
         float radius = light.positionRadius.w;
         if ((radius > 0.0 && squared >= radius * radius) || squared <= 0.0) continue;
         float distanceMetres = sqrt(squared);
@@ -559,6 +566,9 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         if (facing + d.mapping.z * 0.6 <= 0.0 && (d.optics.z <= 0.0 || facing <= -0.5)) continue;
         int pattern = (shape >> 2) & 3;
         bool lowBeam = pattern == 1 || pattern == 2;
+        float angular = lightAngularWeight(shape, -towards, light.directionCone.xyz,
+            light.shape.x, light.directionCone.w, squared, radius);
+        if (angular <= 0.0) continue;
         float weight;
         if ((shape & 32) != 0) weight = correction * punctualAttenuation(shape,squared,radius);
         else {
@@ -566,14 +576,11 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
             if (lowBeam) radialRatio *= radialRatio;
             weight = saturate(1.0 - radialRatio);
             weight *= weight;
-            float sourceSquared = light.shape.w * light.shape.w +
-                (dot(light.emitter.xyz, light.emitter.xyz) + dot(light.emitterCross.xyz, light.emitterCross.xyz)) / 3.0;
-            weight *= light.shape.z > 0.5 ? 1.0 / max(0.08, squared + sourceSquared) : 0.11;
+            weight *= light.shape.z >= 0.0 ? 1.0 / max(0.08, squared + light.shape.z) : 0.11;
         }
-        weight *= lightAngularWeight(shape, -towards, light.directionCone.xyz,
-            light.shape.x, light.directionCone.w);
-        if (weight <= ((shape & 32) != 0 ? 0.0 : (lowBeam ? 0.000001 : 0.00001))) continue;
-        [branch] if ((d.modes.w & 2u) != 0u && light.emitter.w >= 0.08 && sceneFeatures.y != 0u) {
+        weight *= angular;
+        if (weight <= ((shape & 32) != 0 || lowBeam ? 0.0 : 0.00001)) continue;
+        [branch] if (receiveContacts && light.emitter.w >= 0.08) {
             // Keep the emitter and specular response even when its local
             // shadow is too faint to warrant another depth march.
             float energy = max(light.colorIntensity.r, max(light.colorIntensity.g, light.colorIntensity.b)) *

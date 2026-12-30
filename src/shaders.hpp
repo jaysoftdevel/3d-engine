@@ -452,7 +452,7 @@ if(localLightCount>0){
   float dd=dot(delta,delta);
   if((a.w>0. && dd>=a.w*a.w)||dd<=0.||dot(n,delta)<=0.)continue;
   vec3 l=delta/sqrt(dd);
-  float angular=lightAngularWeight(shape,-l,c.xyz,d.x,c.w);
+  float angular=lightAngularWeight(shape,-l,c.xyz,d.x,c.w,dd,a.w);
   if(angular<=0.)continue;
   float attenuation;
   if((shape&32)!=0)attenuation=correction*punctualAttenuation(shape,dd,a.w);

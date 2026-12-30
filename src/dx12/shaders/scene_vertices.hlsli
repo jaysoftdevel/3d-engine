@@ -43,6 +43,8 @@ float4 panelBend(float3 relative,float radius,float3 displacement,float4 travel,
     return lerp(contactBend,float4(broadGradient*ridge+creaseGradient*broad*broad,broad*broad*ridge),travel.w);
 }
 float3 deformPanel(Instance d, float3 origin, inout float3 normal) {
+    // A draw without damage has the identity deformation and normal matrix.
+    [branch] if (d.damage.y == 0u) return origin;
     float3 position = origin;
     float3 x = float3(1, 0, 0), y = float3(0, 1, 0), z = float3(0, 0, 1);
     [loop] for (uint j = 0; j < d.damage.y; ++j) {
@@ -120,6 +122,12 @@ SceneVertex sceneVs(VertexInput input, uint instanceID : SV_InstanceID) {
     float worldCap = 0.003 * temporalOptions.w / max(output.position.w, 0.001);
     output.position.z += bias * min(precision, worldCap);
     return output;
+}
+
+// Reuse the exact camera transform, deformation and depth bias. The
+// depth-only signature lets the compiler drop all unused surface attributes.
+float4 solidDepthVs(VertexInput input, uint instanceID : SV_InstanceID) : SV_Position {
+    return sceneVs(input, instanceID).position;
 }
 
 SceneVertex shadowVs(VertexInput input, uint instanceID : SV_InstanceID) {

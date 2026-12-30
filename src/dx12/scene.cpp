@@ -255,7 +255,13 @@ void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const D
                 decision.trianglesSaved=(mesh.count-selected->count)/3u;
             }
         }
-        decision.halfExtent=half;
+        // Keep the serial compaction pass off the much larger Draw stream.
+        // Selection already has the material, transform and chosen LOD hot.
+        if (considerDepth && inCamera && material.alphaMode==AlphaMode::Opaque) {
+            decision.halfExtent=half;
+            decision.depthElements=selected->count;
+        }
+        decision.moving=temporalState && inCamera && !blended && !draw.staticTransform && draw.objectId;
         const float sortDepth=draw.fragmentMode()==4u?std::numeric_limits<float>::max():viewDepth;
         output={&draw,selected,model,sortDepth,nearDepth,style(material,settings.wireframe),inCamera,casts,castsFar,blended};
     };
@@ -282,10 +288,9 @@ void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const D
         const auto& candidate=candidates[split?i:kept];
         if (!candidate.draw) continue;
         queue.nearbyReceiver|=decision.nearby;
-        const auto& draw=*candidate.draw;
-        if (considerDepth && candidate.inCamera && draw.material.alphaMode==AlphaMode::Opaque)
-            depthCost.add(decision.halfExtent,candidate.viewDepth,candidate.mesh->count);
-        if (temporalState && candidate.inCamera && !candidate.blended && !draw.staticTransform && draw.objectId)
+        if (decision.depthElements)
+            depthCost.add(decision.halfExtent,candidate.viewDepth,decision.depthElements);
+        if (decision.moving)
             scratch.movingCandidates.push_back(static_cast<unsigned>(kept));
         if (split && kept!=i) candidates[kept]=candidate;
         ++kept;
@@ -309,7 +314,9 @@ void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const D
 #endif
         const auto& candidate=candidates[index];
         const auto& draw=*candidate.draw;
-        const auto markId=draw.surfaceDamage.marks.value;
+        // Sorted slots can jump between unrelated city blocks. With no
+        // damage groups, only the packing workers need those Draw records.
+        const auto markId=damage.empty()?0u:draw.surfaceDamage.marks.value;
         if (markId && markId<=damage.size() && damage[markId-1][1]==0u) {
             const auto& group=impl.damageMarks[markId-1];
             damage[markId-1]={static_cast<unsigned>(queue.damage.size()),group.count,0u,0u};
@@ -318,9 +325,10 @@ void prepare(FrameScratch& scratch,Jobs& jobs,const auto& impl,std::span<const D
                     vector4(normalized(mark.travel),mark.crumple)});
         }
         if (!splitPacking) queue.instances[slot]=packInstance(impl,candidate,damage,settings,temporalState,decals,stage);
-        const auto alpha=draw.material.alphaMode;
         if (candidate.castsShadow || candidate.castsFarShadow) {
-            const unsigned pipeline=(draw.material.doubleSided?1u:0u)+(alpha==AlphaMode::Mask?2u:0u);
+            // style() stores the two-sided and mask bits in the low pair.
+            // Only opaque and masked materials enter the shadow passes.
+            const unsigned pipeline=candidate.pipeline&3u;
             if (candidate.castsShadow) accumulateBatch(queue.shadows,candidate.mesh,slot,pipeline,0.f);
             if (candidate.castsFarShadow) accumulateBatch(queue.farShadows,candidate.mesh,slot,pipeline,0.f);
         }

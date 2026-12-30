@@ -68,7 +68,16 @@ JSD_LIGHT_VECTOR emitterHighlight(JSD_LIGHT_VECTOR offset, JSD_LIGHT_VECTOR ray,
     return offset + span * clamp(t, -1.0, 1.0);
 }
 
-float lightAngularWeight(int shape, JSD_LIGHT_VECTOR ray, JSD_LIGHT_VECTOR forward, float inner, float outer) {
+// Applied only to dipped vehicle lights, after the common distance law.
+float lowBeamRangeWeight(float distance2, float radiusMetres) {
+    float roll = 1.0 / (1.0 + distance2 / (55.0 * 55.0));
+    if (radiusMetres <= 0.0) return roll;
+    float q = distance2 / (radiusMetres * radiusMetres);
+    return roll * (1.0 - smoothstep(0.0625, 1.0, q));
+}
+
+float lightAngularWeight(int shape, JSD_LIGHT_VECTOR ray, JSD_LIGHT_VECTOR forward, float inner, float outer,
+    float distance2, float radiusMetres) {
     if ((shape & 1) == 0) return 1.0;
     float alignment = dot(ray, forward);
     if (alignment <= outer) return 0.0;
@@ -90,18 +99,21 @@ float lightAngularWeight(int shape, JSD_LIGHT_VECTOR ray, JSD_LIGHT_VECTOR forwa
             (1.0 - smoothstep(0.35, 1.32, abs(elevation)));
         return pool * (0.44 + 2.02 * smoothstep(0.48, 3.65, along));
     }
-    // One continuous lobe per housing. Use the same distribution for
-    // authored projectors and fitted lamps, in air and on surfaces. The
-    // 45 degree half-angle bounds a broad feathered shoulder, while the
-    // much shallower vertical cutoff stays below the oncoming eye line.
-    // CPU mirror in frontier/punctual.hpp, also used by D3D11 mist.
+    // The projected lateral coordinate gives a broad band on the road
+    // independent of the shallow upper cutoff. Only feather the last few
+    // degrees against the conservative cone. Mirror in frontier/punctual.hpp.
     float flank = side * side;
-    float cutoff = -0.004 + 0.003 * smoothstep(0.04, 0.19, side) - 0.009 * flank;
-    float top = 1.0 - smoothstep(cutoff - 0.012, cutoff + 0.006, elevation);
-    float fringe = smoothstep(outer, outer + 0.210, alignment);
-    float width = 0.16 + 0.84 / (1.0 + 10.0 * flank);
-    float slope = (elevation + 0.014) * 26.0;
+    float rim2 = outer * outer;
+    float lateral2 = flank * rim2 / max(0.0001, 1.0 - rim2);
+    float shoulder = (1.0 - smoothstep(0.0, 1.0, lateral2)) / (1.0 + 4.5 * flank);
+    float edge = smoothstep(outer, outer + 0.025, alignment);
+    float cutoff = -0.005 + 0.003 * smoothstep(0.04, 0.19, side) - 0.007 * flank;
+    float top = 1.0 - smoothstep(cutoff - 0.012, cutoff + 0.008, elevation);
+    float slope = (elevation + 0.011) * 29.0;
     float vertical = 1.0 / (1.0 + slope * slope);
-    return top * fringe * width * vertical * vertical;
+    // Smooth foreground spill, bounded even close to the housing.
+    float apron = 0.038 / (1.0 + 25.0 * elevation * elevation);
+    return top * edge * shoulder * vertical * (0.962 * vertical + apron) *
+        lowBeamRangeWeight(distance2, radiusMetres);
 }
 )

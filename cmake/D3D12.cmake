@@ -119,7 +119,7 @@ function(jsd_dxil file entry profile)
     set(_jsd_dxil_files ${_jsd_dxil_files} "${_result}" PARENT_SCOPE)
 endfunction()
 
-foreach(_entry sceneVs shadowVs solidShadowVs fullscreenVs particleVs motionVs)
+foreach(_entry sceneVs shadowVs solidShadowVs fullscreenVs particleVs motionVs solidMotionVs solidDepthVs)
     jsd_dxil(scene.hlsl ${_entry} vs_6_6)
 endforeach()
 foreach(_entry dlssMotionPs dlssPublishPs scenePs sceneMaskPs shadowPs cameraDepthPs skyPs bloomPrefilterPs bloomPs resolvePs particlePs motionPs motionMaskPs temporalPs motionResolvePs

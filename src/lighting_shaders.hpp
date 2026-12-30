@@ -430,8 +430,10 @@ vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
   float range=max(1.-pow(dist/a.w,4.),0.);
   attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);
  }
- attenuation*=lightAngularWeight(shape,-delta/dist,c.xyz,d.x,c.w);
- if(attenuation<=0. || ((shape&32)==0 && attenuation<.000001))return vec3(0);
+ attenuation*=lightAngularWeight(shape,-delta/dist,c.xyz,d.x,c.w,dd,a.w);
+ // Preserve the feathered tails of fitted beams just like KHR lamps.
+ int optic=(shape>>2)&3;
+ if(attenuation<=0. || ((shape&32)==0 && optic!=1 && optic!=2 && attenuation<.000001))return vec3(0);
  emitterRadius=d.w;emitterDistance=dist;useAperture=d.w>0.||(shape&2)!=0;
  vec3 reflected=reflect(-v,n),source=emitterAlongRay(record,d.y,centerRay,reflected);
  vec3 towardRay=reflected*max(dot(source,reflected),0.)-source;
@@ -463,7 +465,7 @@ float lightWeight(int record,vec3 n,vec3 v,float r,float metal){
  if((int(d.y)&16)!=0)return 0.;
  vec3 delta=a.xyz-P;float dd=max(dot(delta,delta),.0001),dist=sqrt(dd),nl=max(dot(n,delta/dist),0.);
  float attenuation=pow(max(1.-pow(dist/a.w,4.),0.),2.)/(d.z>.5?max(dd,d.w*d.w):dd+1.);
- attenuation*=lightAngularWeight(int(d.y),-delta/dist,c.xyz,d.x,c.w);
+ attenuation*=lightAngularWeight(int(d.y),-delta/dist,c.xyz,d.x,c.w,dd,a.w);
  vec3 specDirection=safeNormal(emitterAlongRay(record,d.y,delta,reflect(-v,n)),delta/dist);
  vec3 h=safeNormal(v+specDirection,n);float nh=max(dot(n,h),0.),a2=pow(r,4.);
  float spec=a2/max(3.141593*pow(nh*nh*(a2-1.)+1.,2.),.000001);

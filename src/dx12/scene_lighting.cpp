@@ -13,6 +13,10 @@ void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights
     auto& queue=scratch.queue;
     auto& bounds=scratch.projectedLights;
     bounds.clear();
+    auto& clips=scratch.lightClips;
+    clips.clear();
+    const bool clip=projection.m[11]==-1.f && lights.size()>3u;
+    if (clip) clips.reserve(lights.size());
     frame.lightGrid={};
     queue.lights.reserve(lights.size());
     bounds.reserve(lights.size());
@@ -25,18 +29,25 @@ void tileLights(FrameScratch& scratch,Frame& frame,std::span<const Light> lights
                                                      position,transformVector(view,direction),light);
         if (!projected) continue;
         bounds.push_back(*projected);
+        if (clip) clips.emplace_back(*projected,light,direction,view,projection);
         queue.contactLight|=light.contactShadowReach>=.08f;
         const float emitterRadius=std::min(light.radius,std::max(.015f,light.sourceRadiusMetres));
+        // Invariant across all receivers. For KHR strips, bound the near
+        // field from ribbonReceiverVector, padding for CPU/GPU rounding.
+        // For finite inverse-square lamps, fold the area into the soft core.
+        const float span2=dot(light.sourceSpan,light.sourceSpan)+dot(light.sourceCrossSpan,light.sourceCrossSpan);
+        const float sourceMetric=punctual(light)?256.01f*span2:
+            light.falloff==LightFalloff::Legacy?-1.f:emitterRadius*emitterRadius+span2/3.f;
         queue.lights.push_back({vector4(light.position,light.radius),color4(light.color,light.intensity),
             vector4(direction,std::cos(light.outerCone)),
             {std::cos(light.innerCone),float(detail::packedLightShape(light)),
-                float(light.falloff!=LightFalloff::Legacy),punctual(light)?0.f:emitterRadius},
+                sourceMetric,punctual(light)?0.f:emitterRadius},
             vector4(light.sourceSpan,light.contactShadowReach),vector4(light.sourceCrossSpan,light.fogScattering)});
     }
     if (bounds.empty()) return;
     const bool depthSlices=projection.m[11]!=0.f && bounds.size()>3u;
     const auto grid=detail::buildLightGrid(bounds,targets.width,targets.height,5u,depthSlices?12u:1u,true,
-        1u<<20u,queue.tileRanges,queue.tileLights,&projection);
+        1u<<20u,queue.tileRanges,queue.tileLights,&projection,clips);
     frame.lightGrid={grid.columns,grid.rows,1u<<grid.shift,grid.slices};
     if (stats) {
         stats->lightClusterDepthSlices=grid.slices;

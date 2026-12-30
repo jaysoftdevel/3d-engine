@@ -59,14 +59,30 @@ inline float lowBeamWeight(V3 ray,V3 forward,float outerCosine) {
         const float u=clamp((x-lo)/(hi-lo));
         return u*u*(3.f-2.f*u);
     };
+    // A broad central band blends into the shoulders independently of
+    // the vertical cutoff. Only the final few degrees meet the cone bound.
     const float flank=side*side;
-    const float cutoff=-.004f+.003f*smooth(.04f,.19f,side)-.009f*flank;
-    const float top=1.f-smooth(cutoff-.012f,cutoff+.006f,elevation);
-    const float fringe=smooth(outerCosine,outerCosine+.210f,alignment);
-    const float width=.16f+.84f/(1.f+10.f*flank);
-    const float slope=(elevation+.014f)*26.f;
+    const float rim2=outerCosine*outerCosine;
+    const float lateral2=flank*rim2/std::max(.0001f,1.f-rim2);
+    const float shoulder=(1.f-smooth(0.f,1.f,lateral2))/(1.f+4.5f*flank);
+    const float edge=smooth(outerCosine,outerCosine+.025f,alignment);
+    const float cutoff=-.005f+.003f*smooth(.04f,.19f,side)-.007f*flank;
+    const float top=1.f-smooth(cutoff-.012f,cutoff+.008f,elevation);
+    const float slope=(elevation+.011f)*29.f;
     const float vertical=1.f/(1.f+slope*slope);
-    return top*fringe*width*vertical*vertical;
+    // Fill the foreground without a bright pool directly below the lens.
+    const float apron=.038f/(1.f+25.f*elevation*elevation);
+    return top*edge*shoulder*vertical*(.962f*vertical+apron);
+}
+
+// Additional optical falloff on top of inverse square attenuation. A missing
+// KHR range retains a continuous tail. A finite range fades to zero slope.
+inline float lowBeamRangeWeight(float distance2,float radiusMetres) {
+    const float roll=1.f/(1.f+distance2/(55.f*55.f));
+    if (radiusMetres<=0.f) return roll;
+    const float q=distance2/(radiusMetres*radiusMetres);
+    const float u=clamp((q-.0625f)/.9375f);
+    return roll*(1.f-u*u*(3.f-2.f*u));
 }
 
 // CPU mirror of the shared GLSL/HLSL photometry, also used by D3D11 mist.
@@ -100,8 +116,9 @@ inline float punctualWeight(const Light& l,V3 receiver) {
     }
     if (l.type==LightType::Spot) {
         const float rim=std::cos(l.outerCone);
-        if (vehicleLowBeam(l)) falloff*=lowBeamWeight(ray/std::sqrt(d2),l.direction,rim);
-        else {
+        if (vehicleLowBeam(l)) {
+            falloff*=lowBeamWeight(ray/std::sqrt(d2),l.direction,rim)*lowBeamRangeWeight(d2,l.radius);
+        } else {
             const float x=dot(ray,l.direction)/std::sqrt(d2);
             const float w=std::clamp((x-rim)/std::max(1.e-7f,std::cos(l.innerCone)-rim),0.f,1.f);
             falloff*=w*w;

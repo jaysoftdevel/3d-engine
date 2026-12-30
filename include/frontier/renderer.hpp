@@ -15,7 +15,7 @@
 namespace rf { class Jobs; }
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.172";
+inline constexpr const char *Version = "0.5.174";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -429,7 +429,8 @@ Light lowBeamLightCandela(V3 position,V3 direction,float candela,float rangeMetr
 // aperture, authored origin, range and photometry stay intact. The direction
 // of some authored spots aims at the brightest patch on the ground, while
 // the asymmetric optic below expects the axis of its upper cutoff.
-inline constexpr float lowBeamHalfAngle=pi*.25f;
+// Full horizontal spread of 76.5 degrees. Also bounds the traffic culler.
+inline constexpr float lowBeamHalfAngle=pi*(38.25f/180.f);
 inline void applyVehicleLowBeam(Light& light,bool traffic,const Mat4& chassis) {
     const auto forward=normalized(transformVector(chassis,{0,0,1}));
     const auto lateral=normalized(transformVector(chassis,{1,0,0}));
@@ -738,6 +739,11 @@ class Renderer {
     // on demand when hardware cannot consume it or project capture requires pixels.
     TextureId stageTextureMips(int width,int height,PreparedMipChain rgbaLevels,
                                bool srgb,TextureBlocks,int coarseEdge=32,PreparedMipChain compressed={});
+    // Same staging rules, but move only the levels the renderer consumes.
+    // A worker lending its chains for a synchronous render-thread call can
+    // then reclaim any unused raw or compressed storage on that worker.
+    TextureId consumeTextureMips(int width,int height,PreparedMipChain& rgbaLevels,
+                                 bool srgb,TextureBlocks,int coarseEdge,PreparedMipChain& compressed);
     // Power-of-two maps in albedo (sRGB), normal (linear), and ORM/retention (linear) order.
     // A zero handle means the context lacks GPU feedback support.
     VirtualTextureId stageVirtualTexture(int edge,std::array<PreparedMipChain,3>&& maps);

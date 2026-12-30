@@ -386,6 +386,10 @@ TextureId Renderer::stageTextureMips(int width,int height,PreparedMipChain level
 }
 TextureId Renderer::stageTextureMips(int width,int height,PreparedMipChain levels,bool srgb,TextureBlocks compression,
                                      int coarseEdge,PreparedMipChain prepared) {
+    return consumeTextureMips(width,height,levels,srgb,compression,coarseEdge,prepared);
+}
+TextureId Renderer::consumeTextureMips(int width,int height,PreparedMipChain& levels,bool srgb,TextureBlocks compression,
+                                       int coarseEdge,PreparedMipChain& prepared) {
     detail::validateTextureMipChain(width,height,levels,srgb,compression,coarseEdge,prepared);
     compression=detail::compatibleTextureBlocks(compression,levels,prepared);
     const TextureId id{impl->nextTexture++};

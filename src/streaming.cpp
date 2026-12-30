@@ -160,6 +160,10 @@ TextureId Renderer::stageTextureMips(int w,int h,std::vector<std::vector<unsigne
 
 TextureId Renderer::stageTextureMips(int w,int h,PreparedMipChain levels,bool srgb,TextureBlocks format,
                                       int coarseEdge,PreparedMipChain prepared) {
+    return consumeTextureMips(w,h,levels,srgb,format,coarseEdge,prepared);
+}
+TextureId Renderer::consumeTextureMips(int w,int h,PreparedMipChain& levels,bool srgb,TextureBlocks format,
+                                        int coarseEdge,PreparedMipChain& prepared) {
     detail::validateTextureMipChain(w,h,levels,srgb,format,coarseEdge,prepared);
     format=detail::compatibleTextureBlocks(format,levels,prepared);
     auto& i=*impl;

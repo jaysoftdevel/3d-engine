@@ -15,17 +15,41 @@ TemporalVertex motionVs(VertexInput input, uint instanceID : SV_InstanceID) {
     return result;
 }
 
-float4 projectedMotion(TemporalVertex input) {
-    float depth = input.oldClip.w;
-    float2 oldUv = input.oldClip.xy / max(depth, 1e-5) * float2(0.5, -0.5) + 0.5;
-    float2 currentUv = input.surface.position.xy * sourceSize.zw - temporalOptions.xy;
-    bool reusable = depth > 0.0 && instances[input.surface.instance].previousModel[3][3] != 0.0;
-    // Near-zero motion survives 16-bit storage more precisely than absolute UV coordinates.
-    return float4(reusable ? oldUv - currentUv : 0.0, reusable ? depth : 0.0, input.currentDepth);
+// The motion prepass only needs the two clip positions. Keep the full
+// varying set for masked surfaces and the fused color+motion pipelines.
+struct SolidMotionVertex {
+    float4 position : SV_Position;
+    float4 history : TEXCOORD0;  // previous x, y, w and current w
+};
+
+SolidMotionVertex solidMotionVs(VertexInput input, uint instanceID : SV_InstanceID) {
+    TemporalVertex full = motionVs(input, instanceID);
+    SolidMotionVertex result;
+    result.position = full.surface.position;
+    // History validity is constant across the instance. Invalid history
+    // has zero previous depth at all three vertices, including after clipping.
+    bool valid = instances[full.surface.instance].previousModel[3][3] != 0.0;
+    result.history = float4(valid ? full.oldClip.xyw : float3(0, 0, 0), full.currentDepth);
+    return result;
 }
 
-float4 motionPs(TemporalVertex input) : SV_Target {
-    return projectedMotion(input);
+float4 motionVector(float2 position, float3 oldXYW, float currentDepth, bool valid) {
+    float depth = oldXYW.z;
+    float2 oldUv = oldXYW.xy / max(depth, 1e-5) * float2(0.5, -0.5) + 0.5;
+    float2 currentUv = position * sourceSize.zw - temporalOptions.xy;
+    bool reusable = depth > 0.0 && valid;
+    // Near-zero motion survives 16-bit storage more precisely than absolute UV coordinates.
+    return float4(reusable ? oldUv - currentUv : 0.0, reusable ? depth : 0.0, currentDepth);
+}
+
+float4 projectedMotion(TemporalVertex input) {
+    return motionVector(input.surface.position.xy, input.oldClip.xyw, input.currentDepth,
+                        instances[input.surface.instance].previousModel[3][3] != 0.0);
+}
+
+[earlydepthstencil]
+float4 motionPs(SolidMotionVertex input) : SV_Target {
+    return motionVector(input.position.xy, input.history.xyz, input.history.w, true);
 }
 
 float4 motionMaskPs(TemporalVertex input, bool frontFace : SV_IsFrontFace) : SV_Target {

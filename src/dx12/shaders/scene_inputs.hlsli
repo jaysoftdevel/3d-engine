@@ -21,7 +21,9 @@ struct Instance {
     column_major float4x4 previousModel;
 };
 struct LightParameters {
-    // shape holds the inner cone cosine, packed light shape, inverse-square flag and emitter radius.
+    // shape = inner cosine, packed type, source metric, emitter radius.
+    // Metric is the padded near-field distance squared for KHR strips,
+    // the squared core radius for inverse-square lights, or -1 for legacy.
     float4 positionRadius, colorIntensity, directionCone, shape;
     float4 emitter;             // emitter half-span, contact shadow reach
     float4 emitterCross;        // perpendicular half-span, fog-scattering fraction

@@ -200,15 +200,26 @@ gfx::PreparedMipChain rigidBlocks(gfx::TextureBlocks format,int w,int h,bool srg
     return packed;
 }
 
-std::vector<gfx::Material> uploadMaterials(gfx::Renderer &renderer, const SceneAsset &asset,
+std::vector<gfx::Material> uploadMaterials(gfx::Renderer &renderer, SceneAsset &asset,
                                            std::vector<gfx::TextureId> &textures,
                                            RigidTextureStorage storage=RigidTextureStorage::Rgba) {
     using Format=gfx::TextureBlocks;
     std::map<std::tuple<int, bool, Format>, gfx::TextureId> uploaded;
+    // Rigid models discard source images after registration. Reuse an
+    // unshared top level instead of copying up to 64 MiB while driving.
+    // Shared images may still be needed with a different format or gamma.
+    const bool prepare=RigidUpload::active() && storage==RigidTextureStorage::Compressed;
+    std::vector<std::size_t> uses;
+    if (prepare) {
+        uses.resize(asset.images.size());
+        for (const auto& m:asset.materials)
+            for (const auto index:{m.albedo,m.normal,m.orm,m.emissive})
+                if (index>=0) ++uses.at(index);
+    }
     const auto texture = [&](int index, bool srgb,Format blocks=Format::None) {
         if (index < 0)
             return gfx::TextureId{};
-        const auto &image = asset.images.at(index);
+        auto &image = asset.images.at(index);
         const int edge=std::max(image.width,image.height);
         if (storage==RigidTextureStorage::Rgba || std::min(image.width,image.height)<4 || edge<128 || edge>4096)
             blocks=Format::None;
@@ -216,12 +227,12 @@ std::vector<gfx::Material> uploadMaterials(gfx::Renderer &renderer, const SceneA
         if (const auto it = uploaded.find(key); it != uploaded.end())
             return it->second;
         gfx::TextureId id{};
-        if (RigidUpload::active() && edge>=128 && edge<=4096 &&
-            storage==RigidTextureStorage::Compressed) {
+        if (prepare && edge>=128 && edge<=4096) {
             // Mip filtering and BC compression dominate cold imports. Do both
             // on the builder, retaining raw levels for adapters lacking BC.
             gfx::PreparedMipChain levels,packed;
-            levels.push_back(image.rgba);
+            if (uses[index]==1u) levels.push_back(std::move(image.rgba));
+            else levels.push_back(image.rgba);
             const int w=image.width,h=image.height;
             for (int x=w,y=h;x>1 || y>1;) {
                 RigidUpload::checkpoint();
@@ -232,8 +243,10 @@ std::vector<gfx::Material> uploadMaterials(gfx::Renderer &renderer, const SceneA
             }
             blocks=gfx::detail::compatibleTextureBlocks(blocks,levels,{});
             if (blocks!=Format::None) packed=rigidBlocks(blocks,w,h,srgb,levels);
+            // Return unused buffers to this worker. A discarded 4096-square
+            // RGBA chain alone would free over 85 MiB during a driving frame.
             RigidUpload::run([&]{
-                id=renderer.stageTextureMips(w,h,std::move(levels),srgb,blocks,128,std::move(packed));
+                id=renderer.consumeTextureMips(w,h,levels,srgb,blocks,128,packed);
             });
         } else {
             RigidUpload::run([&]{

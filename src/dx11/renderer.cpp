@@ -431,11 +431,12 @@ void Renderer::render() {
                         if (squared>lamp->radius*lamp->radius || squared<.0001f) continue;
                         float falloff=1.f-squared/(lamp->radius*lamp->radius);
                         if (vehicleLowBeam(*lamp)) {
-                            // Angular weight is already an intensity. The
-                            // distance envelope below is squared separately.
+                            // Use the surface shader's baseline radial fade.
+                            // The incident term below squares it once.
                             const float angular=lowBeamWeight(delta/std::sqrt(squared),
                                 normalized(lamp->direction),std::cos(lamp->outerCone));
-                            falloff*=std::sqrt(angular);
+                            const float q=squared/(lamp->radius*lamp->radius);
+                            falloff=(1.f-q*q)*std::sqrt(angular*lowBeamRangeWeight(squared,lamp->radius));
                         } else if (lamp->type==LightType::Spot) {
                             const float cosine=dot(lamp->direction,delta)/std::sqrt(squared);
                             const float rim=std::cos(lamp->outerCone);
