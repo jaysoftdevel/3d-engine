@@ -544,7 +544,11 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         uint lightIndex = tileLights[range.x + i];
         LightParameters light = sceneLights[lightIndex];
         int shape = int(light.shape.y);
-        float3 offset = receiverToLight(shape,light.positionRadius.xyz - input.world,light.directionCone.xyz);
+        float3 centerRay = receiverToLight(shape,light.positionRadius.xyz - input.world,light.directionCone.xyz);
+        float3 offset = centerRay;
+        float correction = 1.0;
+        [branch] if (isRibbonLight(shape))
+            offset = ribbonReceiverVector(shape, centerRay, light.directionCone.xyz, light.emitter.xyz, light.emitterCross.xyz, correction);
         float squared = dot(offset, offset);
         float radius = light.positionRadius.w;
         if ((radius > 0.0 && squared >= radius * radius) || squared <= 0.0) continue;
@@ -556,7 +560,7 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         int pattern = (shape >> 2) & 3;
         bool lowBeam = pattern == 1 || pattern == 2;
         float weight;
-        if ((shape & 32) != 0) weight = punctualAttenuation(shape,squared,radius);
+        if ((shape & 32) != 0) weight = correction * punctualAttenuation(shape,squared,radius);
         else {
             float radialRatio = squared / (radius * radius);
             if (lowBeam) radialRatio *= radialRatio;
@@ -583,13 +587,13 @@ float4 shadeScene(SceneVertex input, bool frontFace, out uint2 reflectionSurface
         float3 highlight = towards;
         float emitterDistance = distanceMetres;
         [branch] if ((shape & 2) != 0) {
-            float3 emitter = lightEmitterVector(light, offset, mirror);
+            float3 emitter = emitterHighlight(centerRay, mirror, light.emitter.xyz, light.emitterCross.xyz);
             float3 towardMirror = mirror * max(0.0, dot(emitter, mirror)) - emitter;
             float3 rounded = emitter + towardMirror * min(1.0, light.shape.w / max(length(towardMirror), 0.001));
             highlight = normalizeOr(rounded, towards);
             emitterDistance = length(emitter);
         }
-        float sourceAngle = light.shape.w / (emitterDistance + light.shape.w);
+        float sourceAngle = light.shape.w / max(1.e-6, emitterDistance + light.shape.w);
         float sourceVariance = min(0.28, 0.46 * sourceAngle);
         float3 response = surfaceReflectance(normal, coatNormal, uvTangent, d.optics.y, view, towards, highlight,
             baseLinear, metallic, saturate(roughAlpha + sourceVariance), coat,

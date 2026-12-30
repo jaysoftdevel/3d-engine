@@ -115,7 +115,7 @@ private:
         raw.resize(bytes);
         if (split) std::memcpy(raw.data(),vertices.data(),split);
         if (!indices.empty()) std::memcpy(raw.data()+split,indices.data(),bytes-split);
-        if (bytes>=2048u) packed=packShader(raw);
+        if (bytes>=2048u) packShaderInto(raw,packed);
         else packed.clear();
         const auto& payload=!packed.empty() && packed.size()<bytes?packed:raw;
         const auto size=payload.size();
@@ -187,6 +187,7 @@ private:
         Ref ref;
         Decoded data;
         std::exception_ptr error;
+        std::atomic_flag claimed{};
         std::atomic<bool> complete{};
         std::uint64_t stamp{};
     };
@@ -223,6 +224,17 @@ private:
         std::memcpy(output.vertices.data(),raw.data(),split);
         if (ref.indexCount) std::memcpy(output.indices.data(),raw.data()+split,ref.bytes()-split);
     }
+    // A visible draw or a loading slice may get here before the worker.
+    // Claim a queued job exactly once without waiting on the worker's I/O.
+    bool prepare(const Job& job,std::vector<unsigned char>& raw,std::vector<unsigned char>& packed) {
+        if (!job->claimed.test_and_set(std::memory_order_relaxed)) {
+            try { decode(job->ref,job->data,raw,packed); }
+            catch (...) { job->error=std::current_exception(); }
+            job->complete.store(true,std::memory_order_release);
+            return true;
+        }
+        return job->complete.load(std::memory_order_acquire);
+    }
     void run() {
         std::vector<unsigned char> raw,packed;
         Writer writer;
@@ -250,11 +262,7 @@ private:
                 write->done.store(true,std::memory_order_release);
                 continue;
             }
-            // A camera turn may have queued the active item again.
-            if (!job || job->complete.load(std::memory_order_relaxed)) continue;
-            try { decode(job->ref,job->data,raw,packed); }
-            catch (...) { job->error=std::current_exception(); }
-            job->complete.store(true,std::memory_order_release);
+            if (job) prepare(job,raw,packed);
         }
     }
 
@@ -283,7 +291,18 @@ public:
             room-=ref.bytes();
             if (!item->complete.load(std::memory_order_relaxed)) batch_.push_back(item);
         }
-        std::erase_if(prepared_,[&](const auto& entry) { return entry.second->stamp!=stamp_; });
+        // A brief camera reversal used to discard every decoded forecast.
+        // Retain completed work only in the spare slots and bytes left after
+        // this frame's requests. Never queue stale work or displace live jobs.
+        std::erase_if(prepared_,[&](const auto& entry) {
+            const auto& job=*entry.second;
+            if (job.stamp==stamp_) return false;
+            if (!slots || stamp_-job.stamp>32 || job.ref.bytes()>room ||
+                !job.complete.load(std::memory_order_acquire) || job.error) return true;
+            --slots;
+            room-=job.ref.bytes();
+            return false;
+        });
         if (!worker_.joinable()) {
             if (batch_.empty()) return;
             worker_=std::thread([this] { run(); });
@@ -312,10 +331,12 @@ public:
         }
         if (!ref.file) return {vertices,indices};
         auto it=prepared_.find(key(ref));
-        if (it!=prepared_.end() && it->second->complete.load(std::memory_order_acquire)) {
+        if (it!=prepared_.end() && prepare(it->second,raw_,packed_)) {
             if (it->second->error) std::rethrow_exception(it->second->error);
-            uploaded_=std::move(it->second->data);
-            prepared_.erase(it);
+            // Keep the borrowed spans valid even if the next prime evicts
+            // this immutable result before the next read.
+            borrowed_={it->second,&it->second->data};
+            return {borrowed_->vertices,borrowed_->indices};
         } else {
             // Explicit preload and a newly visible draw must still work
             // immediately even if the worker has not reached that mesh.

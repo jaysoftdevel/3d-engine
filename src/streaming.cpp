@@ -424,7 +424,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView,bool pa
             return stagedMeshes.at(id).distance;
         });
         stats.pendingStreamedMeshes=static_cast<unsigned>(meshRequests.size());
-        if (driving) meshArchive.prime(meshRequests,[&](unsigned id)->const auto& {
+        if (!preloadMeshes) meshArchive.prime(meshRequests,[&](unsigned id)->const auto& {
             return stagedMeshes.at(id).backing;
         });
         // A 3 MiB upload can displace hundreds of small sign and prop
@@ -480,7 +480,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView,bool pa
         (void)id;
         const bool loadingMip=preloadView && t.demand.frame==requestFrame &&
             t.demand.priority==TexturePriority::Visible;
-        if (!t.mipReveal.advance(loadingMip?.18f:environment.deltaSeconds)) continue;
+        if (!t.mipReveal.advanceFrame(environment.deltaSeconds,loadingMip)) continue;
         gl.BindTexture(GL_TEXTURE_2D,t.object);
         gl.TexParameterf(GL_TEXTURE_2D,textureMinLod,t.mipReveal.minLod());
     }
@@ -534,9 +534,13 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView,bool pa
     if (preloadView) streamLane(0u,mipBudget*12u);
     else detail::shareTextureBudget(textureRequestQueues,detail::uploadBudgetForFrame(mipBudget,environment.deltaSeconds),
         stats,streamLane);
-    if (!preloadView && textureRequestQueues[0].size()>=detail::textureBurstBacklog) {
-        burst=true;
-        streamLane(0u,detail::textureBurstAllowance(textureRequestQueues,mipBudget,stats));
+    if (!preloadView) {
+        const auto extra=detail::visibleTextureCatchup(textureRequestQueues,mipBudget,stats,
+            deadline,requestFrame,lookup,resident);
+        if (extra) {
+            burst=true;
+            streamLane(0u,extra);
+        }
     }
     detail::countPendingTextures(textureRequestQueues,requestFrame,stats,
         [&](unsigned id)->auto& { return textures.at(id).demand; },resident);

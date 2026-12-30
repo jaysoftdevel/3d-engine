@@ -104,7 +104,7 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView,bool pa
     sortMeshRequests(a.meshRequests,a.meshRequestPriorities,[&](unsigned id) {
         return a.meshes.at(id).distance;
     });
-    if (driving) a.meshArchive.prime(a.meshRequests,[&](unsigned id)->const auto& {
+    if (!preloadMeshes) a.meshArchive.prime(a.meshRequests,[&](unsigned id)->const auto& {
         return a.meshes.at(id).backing;
     });
     stats.pendingStreamedMeshes=static_cast<unsigned>(a.meshRequests.size());
@@ -222,8 +222,8 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView,bool pa
             for (auto& pending:a.pendingTextures)
                 if (pending && pending->id==id) cancelPending(pending);
             reduceTexture(id,source,allowed);
-        } else if (source.mipReveal.advance(preloadView && source.demand.frame==a.frame &&
-            source.demand.priority==TexturePriority::Visible?.18f:environment.deltaSeconds)) {
+        } else if (source.mipReveal.advanceFrame(environment.deltaSeconds,preloadView &&
+            source.demand.frame==a.frame && source.demand.priority==TexturePriority::Visible)) {
             updateTextureViews(gpu,textures.at(id),source,source.mipReveal.minLod());
         }
         if (source.residentTop<base) {
@@ -429,10 +429,13 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView,bool pa
     else if (policy.pressure) streamLane(0u,textureBudget);
     else detail::shareTextureBudget(a.textureRequestQueues,detail::uploadBudgetForFrame(textureBudget,uploadInterval),
         stats,streamLane);
-    if (!preloadView && !policy.pressure && !copyPressure &&
-        a.textureRequestQueues[0].size()>=detail::textureBurstBacklog) {
-        burst=true;
-        streamLane(0u,detail::textureBurstAllowance(a.textureRequestQueues,textureBudget,stats));
+    if (!preloadView && !policy.pressure && !copyPressure) {
+        const auto extra=detail::visibleTextureCatchup(a.textureRequestQueues,textureBudget,stats,
+            deadline,a.frame,lookup,resident);
+        if (extra) {
+            burst=true;
+            streamLane(0u,extra);
+        }
     }
     if (useCopyQueue) {
         const auto started=Clock::now();

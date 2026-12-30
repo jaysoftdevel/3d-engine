@@ -418,7 +418,7 @@ void Renderer::Impl::stream(bool preload,bool paced) {
     sortMeshRequests(meshRequests,meshRequestPriorities,[&](unsigned id) {
         return meshes.at(id).demand.distance;
     });
-    if (!preload) meshArchive.prime(meshRequests,[&](unsigned id)->const auto& {
+    meshArchive.prime(meshRequests,[&](unsigned id)->const auto& {
         return meshes.at(id).backing;
     });
     const auto meshDeadline=started+std::chrono::microseconds(2500);
@@ -493,7 +493,8 @@ void Renderer::Impl::stream(bool preload,bool paced) {
         if (preload && lane==1u) break;
         const bool visible=lane==0u;
         for (const auto& entry:textureRequestQueues[lane]) {
-            if (paced && mipUploads && std::chrono::steady_clock::now()>=warmDeadline) break;
+            if (mipUploads>=mipBudget ||
+                ((!preload || paced) && mipUploads && std::chrono::steady_clock::now()>=warmDeadline)) break;
             auto& map=textures.at(entry.second);
             const auto target=std::max(map.demand.level,textureTarget(report.effective,map,cap));
             const auto wanted=detail::texturePromotionGoal(target,map.resident,textureTarget(report.effective,map,256),
@@ -534,7 +535,7 @@ void Renderer::Impl::stream(bool preload,bool paced) {
     std::size_t totalBytes=0,compressedBytes=0;
     for (auto& [id,map]:textures) {
         if (map.mips.empty()) { totalBytes+=map.bytes; continue; }
-        if (map.promotedAt!=streamFrame && map.reveal.advance(preload?1.f:std::min(.06f,environment.deltaSeconds)))
+        if (map.promotedAt!=streamFrame && map.reveal.advanceFrame(environment.deltaSeconds,preload))
             gpu.context().SetResourceMinLOD(map.data.Get(),map.reveal.minLod());
         // Lowering quality must also affect visible textures that were
         // promoted on the previous preset. Spread recreations over frames.

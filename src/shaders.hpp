@@ -446,21 +446,23 @@ if(localLightCount>0){
   vec4 a=texelFetch(lightData,index);
   vec4 c=texelFetch(lightData,index+2),d=texelFetch(lightData,index+3);
   int shape=int(d.y);
-  vec3 delta=receiverToLight(shape,a.xyz-P,c.xyz);
+  vec3 centerRay=receiverToLight(shape,a.xyz-P,c.xyz);
+  float correction;
+  vec3 delta=localLightRay(index,shape,centerRay,c.xyz,correction);
   float dd=dot(delta,delta);
   if((a.w>0. && dd>=a.w*a.w)||dd<=0.||dot(n,delta)<=0.)continue;
   vec3 l=delta/sqrt(dd);
   float angular=lightAngularWeight(shape,-l,c.xyz,d.x,c.w);
   if(angular<=0.)continue;
   float attenuation;
-  if((shape&32)!=0)attenuation=punctualAttenuation(shape,dd,a.w);
+  if((shape&32)!=0)attenuation=correction*punctualAttenuation(shape,dd,a.w);
   else{
    float q=dd/(a.w*a.w),fall=max(1.-q*q,0.);
    attenuation=fall*fall/(d.z>.5?max(dd,d.w*d.w):dd+1.);
   }
   attenuation*=angular;
   vec4 b=texelFetch(lightData,index+1);
-  vec3 highlight=safe(emitterAlongRay(index,d.y,delta,reflected),l);
+  vec3 highlight=safe(emitterAlongRay(index,d.y,centerRay,reflected),l);
   vec3 response=shade(base.rgb,n,v,l,highlight,pr,pm,0.);
   if(coat>.001){
    // A narrow source across the road and a broader slope distribution

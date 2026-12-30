@@ -11,16 +11,73 @@ float punctualAttenuation(int shape, float distance2, float radiusMetres) {
     return max(0.0, 1.0 - q*q) / max(distance2, 1.e-10);
 }
 
+// Area bit + KHR photometry, excluding directional sources. Zero spans
+// remain exact KHR point/spot lights. Spans are world-space half vectors.
+bool isRibbonLight(int shape) { return (shape & (64 | 32 | 2)) == (32 | 2); }
+
+// One BRDF per strip. Project along the optical axis on raked lenses, so
+// even a narrow spot illuminates the full length of the guide up close.
+// Beyond eight aperture diagonals use the exact authored cone and power.
+JSD_LIGHT_VECTOR ribbonReceiverVector(int shape, JSD_LIGHT_VECTOR centerRay, JSD_LIGHT_VECTOR axis,
+    JSD_LIGHT_VECTOR span, JSD_LIGHT_VECTOR crossSpan, out float correction) {
+    float a = dot(span, span);
+    float b = dot(crossSpan, crossSpan);
+    float center2 = dot(centerRay, centerRay);
+    float far2 = 256.0 * (a + b);
+    correction = 1.0;
+    if (center2 >= far2) return centerRay;
+    JSD_LIGHT_VECTOR onPlane = centerRay;
+    if ((shape & 1) != 0) {
+        JSD_LIGHT_VECTOR plane = cross(span, crossSpan);
+        float denom = dot(plane, axis);
+        if (denom * denom > 0.0004 * dot(plane, plane))
+            onPlane -= axis * (dot(plane, centerRay) / denom);
+    }
+    JSD_LIGHT_VECTOR shift = span * clamp(dot(onPlane, span) / a, -1.0, 1.0) +
+        crossSpan * clamp(dot(onPlane, crossSpan) / max(b, 1.e-10), -1.0, 1.0);
+    float nearWeight = 1.0 - smoothstep(0.0, far2, center2);
+    JSD_LIGHT_VECTOR result = centerRay - shift * nearWeight;
+    // Replace the point singularity by the geometric mean of the two
+    // spreading terms. Use the same fade for angular and distance response.
+    float d2 = dot(result, result);
+    float spread = d2 / max(sqrt((d2 + a) * (d2 + b)), 1.e-10);
+    correction = 1.0 + nearWeight * (spread - 1.0);
+    return result;
+}
+
+// Specular response uses the full aperture, independently of the diffuse
+// vector. Closest point to a reflected ray on a rectangle or a segment.
+JSD_LIGHT_VECTOR emitterHighlight(JSD_LIGHT_VECTOR offset, JSD_LIGHT_VECTOR ray,
+    JSD_LIGHT_VECTOR span, JSD_LIGHT_VECTOR crossSpan) {
+    float spanSquared = dot(span, span);
+    float crossSquared = dot(crossSpan, crossSpan);
+    if (crossSquared >= 1.e-6) {
+        JSD_LIGHT_VECTOR plane = cross(span, crossSpan);
+        float denominator = dot(plane, ray);
+        if (abs(denominator) > length(plane) * 0.02) {
+            float distanceMetres = dot(plane, offset) / denominator;
+            if (distanceMetres > 0.0) {
+                JSD_LIGHT_VECTOR displacement = ray * distanceMetres - offset;
+                return offset + span * clamp(dot(displacement, span) / spanSquared, -1.0, 1.0) +
+                    crossSpan * clamp(dot(displacement, crossSpan) / crossSquared, -1.0, 1.0);
+            }
+        }
+    }
+    float along = dot(span, ray);
+    float t = (along * max(dot(offset, ray), 0.0) - dot(span, offset)) / max(spanSquared - along * along, 1.e-6);
+    return offset + span * clamp(t, -1.0, 1.0);
+}
+
 float lightAngularWeight(int shape, JSD_LIGHT_VECTOR ray, JSD_LIGHT_VECTOR forward, float inner, float outer) {
     if ((shape & 1) == 0) return 1.0;
     float alignment = dot(ray, forward);
     if (alignment <= outer) return 0.0;
-    if ((shape & 32) != 0) {
+    int pattern = (shape >> 2) & 3;
+    if (pattern == 0) {
+        if ((shape & 32) == 0) return smoothstep(outer, inner, alignment);
         float t = clamp((alignment-outer) / max(inner-outer,1.e-7),0.0,1.0);
         return t*t;
     }
-    int pattern = (shape >> 2) & 3;
-    if (pattern == 0) return smoothstep(outer, inner, alignment);
 
     JSD_LIGHT_VECTOR right = normalize(JSD_LIGHT_VECTOR(forward.z, 0.0, -forward.x));
     float side = dot(ray, right) / alignment;
@@ -33,32 +90,18 @@ float lightAngularWeight(int shape, JSD_LIGHT_VECTOR ray, JSD_LIGHT_VECTOR forwa
             (1.0 - smoothstep(0.35, 1.32, abs(elevation)));
         return pool * (0.44 + 2.02 * smoothstep(0.48, 3.65, along));
     }
-    if (pattern == 2) {
-        float width = 1.0 - smoothstep(0.048, 0.26, abs(side - 0.024));
-        float top = 1.0 - smoothstep(-0.014, -0.0025, elevation);
-        float reach = smoothstep(-0.25, -0.025, elevation);
-        return width * top * reach;
-    }
-
-    // Each low-beam projector has a long hot core, broad shoulder and
-    // diffuse foreground. Elliptical iso-intensity curves avoid hard corners.
-    float focus = elevation * 1.25;
-    float cutoff = -0.00725 + 0.0030 * smoothstep(0.04, 0.19, side) - 0.065 * side * side;
-    float top = 1.0 - smoothstep(cutoff - 0.0075, cutoff + 0.006, focus);
-    // Keep two resolvable footprints in the first few car lengths.
-    // Farther out, widen both cores towards the cutoff so the driver
-    // retains continuous illumination between them on a straight road.
-    float foreground = 1.0 - smoothstep(-0.049, -0.010, focus);
-    float coreX = (side - 0.003) * (18.0 + 16.0 * foreground);
-    float coreY = (focus + 0.029) * 22.0;
-    float shoulderX = (side - 0.008) * (7.5 + 6.5 * foreground);
-    float shoulderY = (elevation + 0.063) * 11.0;
-    float nearX = side * 8.3;
-    float nearY = (elevation + 0.143) * 12.0;
-    float core = exp2(-coreX * coreX - coreY * coreY);
-    float shoulder = exp2(-shoulderX * shoulderX - shoulderY * shoulderY);
-    float fill = exp2(-nearX * nearX - nearY * nearY);
-    float fringe = smoothstep(outer, outer + 0.042, alignment);
-    return top * fringe * (1.16 * core + 0.38 * shoulder + 0.090 * fill);
+    // One continuous lobe per housing. Use the same distribution for
+    // authored projectors and fitted lamps, in air and on surfaces. The
+    // 45 degree half-angle bounds a broad feathered shoulder, while the
+    // much shallower vertical cutoff stays below the oncoming eye line.
+    // CPU mirror in frontier/punctual.hpp, also used by D3D11 mist.
+    float flank = side * side;
+    float cutoff = -0.004 + 0.003 * smoothstep(0.04, 0.19, side) - 0.009 * flank;
+    float top = 1.0 - smoothstep(cutoff - 0.012, cutoff + 0.006, elevation);
+    float fringe = smoothstep(outer, outer + 0.210, alignment);
+    float width = 0.16 + 0.84 / (1.0 + 10.0 * flank);
+    float slope = (elevation + 0.014) * 26.0;
+    float vertical = 1.0 / (1.0 + slope * slope);
+    return top * fringe * width * vertical * vertical;
 }
 )

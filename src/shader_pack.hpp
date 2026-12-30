@@ -8,16 +8,19 @@
 namespace rf::gfx::detail {
 // Cache-local encoding. Literal runs store 1-128 bytes. A match stores 4-131
 // bytes using a little-endian distance to already decoded bytes.
-inline std::vector<unsigned char> packShader(std::span<const unsigned char> source) {
+inline void packShaderInto(std::span<const unsigned char> source,std::vector<unsigned char>& output) {
     constexpr std::size_t buckets=1u<<15;
     std::vector<int> seen(buckets,-1);
-    std::vector<unsigned char> output;
-    output.reserve(source.size()/2);
+    // Each match saves at least one byte, enough for the literal header
+    // preceding it. Only unbroken 128-byte runs need additional space.
+    output.resize(source.size()+(source.size()+127)/128);
+    std::size_t written=0;
     const auto literals=[&](std::size_t first,std::size_t end) {
         while (first<end) {
             const auto count=std::min<std::size_t>(end-first,128);
-            output.push_back(static_cast<unsigned char>(count-1));
-            output.insert(output.end(),source.begin()+first,source.begin()+first+count);
+            output[written++]=static_cast<unsigned char>(count-1);
+            std::memcpy(output.data()+written,source.data()+first,count);
+            written+=count;
             first+=count;
         }
     };
@@ -35,13 +38,19 @@ inline std::vector<unsigned char> packShader(std::span<const unsigned char> sour
         while (matched<length && source[std::size_t(previous)+matched]==source[at+matched]) ++matched;
         literals(start,at);
         const auto distance=at-std::size_t(previous);
-        output.push_back(static_cast<unsigned char>(128+matched-4));
-        output.push_back(static_cast<unsigned char>(distance&255));
-        output.push_back(static_cast<unsigned char>(distance>>8));
+        output[written++]=static_cast<unsigned char>(128+matched-4);
+        output[written++]=static_cast<unsigned char>(distance&255);
+        output[written++]=static_cast<unsigned char>(distance>>8);
         at+=matched;
         start=at;
     }
     literals(start,source.size());
+    output.resize(written);
+}
+
+inline std::vector<unsigned char> packShader(std::span<const unsigned char> source) {
+    std::vector<unsigned char> output;
+    packShaderInto(source,output);
     return output;
 }
 
@@ -60,7 +69,10 @@ inline bool unpackShader(std::span<const unsigned char> source,std::span<unsigne
             const unsigned distance=source[in]|(unsigned(source[in+1])<<8);
             in+=2;
             if (!distance || distance>out) return false;
-            for (unsigned n=0;n<count;++n) output[out+n]=output[out+n-distance];
+            if (distance>=count)
+                std::memcpy(output.data()+out,output.data()+out-distance,count);
+            else if (distance==1u) std::memset(output.data()+out,output[out-1],count);
+            else for (unsigned n=0;n<count;++n) output[out+n]=output[out+n-distance];
             out+=count;
         }
     }

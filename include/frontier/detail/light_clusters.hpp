@@ -57,6 +57,10 @@ inline std::optional<ProjectedLight> projectEmitter(unsigned index,const Mat4& p
     float nearPlane,float farPlane,V3 origin,V3 viewAxis,const Light& source) {
     const auto full=ProjectedLight{index,{-1.f,-1.f,1.f,1.f},nearPlane,farPlane};
     if (source.type==LightType::Directional) return full;
+    // Range and cone start at the emitting strip. Expand both the AABB
+    // and the per-slice sphere, including at the tip of a narrow cone.
+    const float pad=source.falloff==LightFalloff::Punctual && dot(source.sourceSpan,source.sourceSpan)>=1.e-6f?
+        length(source.sourceSpan)+length(source.sourceCrossSpan):0.f;
     float reach=source.radius;
     if (reach==0.f) {
         const auto& m=projection.m;
@@ -65,7 +69,7 @@ inline std::optional<ProjectedLight> projectEmitter(unsigned index,const Mat4& p
         const float w=std::abs(m[15])+std::abs(m[11])*farPlane;
         const float x=(w+std::abs(m[8])*farPlane+std::abs(m[12]))/std::abs(m[0]);
         const float y=(w+std::abs(m[9])*farPlane+std::abs(m[13]))/std::abs(m[5]);
-        reach=length(origin)+length(V3{x,y,farPlane});
+        reach=length(origin)+length(V3{x,y,farPlane})+pad;
         // A cone entirely facing the camera cannot extend beyond the near
         // plane. Conversely a forward cone can only reach the far plane.
         const float sine=std::sin(source.outerCone);
@@ -74,15 +78,16 @@ inline std::optional<ProjectedLight> projectEmitter(unsigned index,const Mat4& p
             const float edge=axial*std::cos(source.outerCone)-
                 sine*std::sqrt(std::max(0.f,1.f-axial*axial));
             const float depth=viewAxis.z>0.f?-nearPlane-origin.z:farPlane+origin.z;
-            if (edge>.0001f) reach=std::min(reach,std::max(0.f,depth)/(edge-.0001f));
+            if (edge>.0001f) reach=std::min(reach,std::max(0.f,depth+pad)/(edge-.0001f));
         }
         if (!std::isfinite(reach)) return full;
         reach=reach*1.0001f+.05f;
     }
-    const auto volume=source.type==LightType::Spot?
+    auto volume=source.type==LightType::Spot?
         spotlightBounds(origin,viewAxis,reach,source.outerCone):
         VisibilityBounds{origin,{reach,reach,reach}};
-    return projectLightVolume(index,volume,projection,nearPlane,farPlane,origin,reach);
+    volume.halfExtent=volume.halfExtent+V3{pad,pad,pad};
+    return projectLightVolume(index,volume,projection,nearPlane,farPlane,origin,reach+pad);
 }
 
 struct LightGrid {

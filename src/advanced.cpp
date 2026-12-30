@@ -258,6 +258,10 @@ unsigned Renderer::Impl::applyAtmosphere(unsigned source) {
             int slot=-1;for(int k=0;k<4;k++)if(localShadows[k].ready&&localShadows[k].light==int(order[j].index))slot=k;
             integer(fogProgram,("fogLightShadow["+std::to_string(j)+"]").c_str(),slot);
             vec4("fogLightPosition",j,l.position.x,l.position.y,l.position.z,l.radius);
+            if (punctual(l) && dot(l.sourceSpan,l.sourceSpan)>=1.e-6f) {
+                vector(fogProgram,("fogLightSpan["+std::to_string(j)+"]").c_str(),l.sourceSpan);
+                vector(fogProgram,("fogLightCrossSpan["+std::to_string(j)+"]").c_str(),l.sourceCrossSpan);
+            }
             vec4("fogLightColor",j,l.color.r,l.color.g,l.color.b,l.intensity*l.fogScattering);
             vec4("fogLightDirection",j,d.x,d.y,d.z,std::cos(l.outerCone));
             vec4("fogLightCone",j,std::cos(l.innerCone),float(detail::packedLightShape(l)),
@@ -478,7 +482,7 @@ void Renderer::light(const Light &light) {
         light.outerCone <= light.innerCone || light.outerCone >= pi ||
         (light.falloff != LightFalloff::Legacy && light.falloff != LightFalloff::InverseSquare && !punctual(light)) ||
         light.color.r < 0 || light.color.g < 0 || light.color.b < 0 || light.shadowStrength<0 || light.shadowStrength>1 ||
-        length(light.sourceSpan)>light.radius || length(light.sourceCrossSpan)>light.radius ||
+        (light.radius>0.f && (length(light.sourceSpan)>light.radius || length(light.sourceCrossSpan)>light.radius)) ||
         light.contactShadowReach<0.f || light.fogScattering<0.f || light.fogScattering>1.f ||
         light.lensFlare<0.f || light.lensFlare>4.f ||
         (light.type == LightType::Spot && length(light.direction) < 1e-8f) ||

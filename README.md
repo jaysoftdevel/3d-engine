@@ -1,4 +1,4 @@
-# JSD Game Engine 0.5.167
+# JSD Game Engine 0.5.171
 
 The glTF loader exposes active `KHR_lights_punctual` instances in `SceneAsset::lights`. Each instance references a scene node. `GpuScene::draw` samples the light transforms with the animation pose. Rigid models expose chassis-space lights through `GpuRigidModel::lights()`. Call `drawLights(root, idBase)` once per instance, or submit the individual sources yourself for switched circuits. Apex Relay handles its own vehicle circuits.
 

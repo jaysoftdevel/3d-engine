@@ -206,31 +206,6 @@ float localContactVisibility(float3 world, float3 normal, float3 direction, floa
     return screenContactVisibility(world, normal, direction, min(distanceMetres * 0.75, reach), length(eyeTime.xyz - world));
 }
 
-// Find the near point of the emitter to the reflected ray. Finite width gives
-// hood and glass highlights the shape of the fixture instead of a round spot.
-float3 lightEmitterVector(LightParameters light, float3 offset, float3 ray) {
-    float3 span = light.emitter.xyz;
-    float3 crossSpan = light.emitterCross.xyz;
-    float spanSquared = dot(span, span);
-    if (spanSquared < 1e-6) return offset;
-    float crossSquared = dot(crossSpan, crossSpan);
-    if (crossSquared >= 1e-6) {
-        float3 plane = cross(span, crossSpan);
-        float denominator = dot(plane, ray);
-        if (abs(denominator) > length(plane) * 0.02) {
-            float distanceMetres = dot(plane, offset) / denominator;
-            if (distanceMetres > 0) {
-                float3 displacement = ray * distanceMetres - offset;
-                return offset + span * clamp(dot(displacement, span) / spanSquared, -1.0, 1.0) +
-                    crossSpan * clamp(dot(displacement, crossSpan) / crossSquared, -1.0, 1.0);
-            }
-        }
-    }
-    float along = dot(span, ray);
-    float t = (along * max(dot(offset, ray), 0.0) - dot(span, offset)) / max(spanSquared - along * along, 1e-6);
-    return offset + span * clamp(t, -1.0, 1.0);
-}
-
 float3 fresnel(float3 f0, float cosine) {
     return f0 + (1.0 - f0) * pow(1.0 - saturate(cosine), 5.0);
 }

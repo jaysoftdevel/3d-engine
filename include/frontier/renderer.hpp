@@ -15,7 +15,7 @@
 namespace rf { class Jobs; }
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.167";
+inline constexpr const char *Version = "0.5.171";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -425,6 +425,31 @@ Light spotLightLumens(V3 position,V3 direction,float lumens,float rangeMetres,
 // Direction is the optical axis. Both patterns cut off above it and favour the right shoulder.
 Light lowBeamLightCandela(V3 position,V3 direction,float candela,float rangeMetres,Color color={},
                          SpotPattern pattern=SpotPattern::LowBeam);
+// Convert a selected vehicle projector at submission only. The fitted
+// aperture, authored origin, range and photometry stay intact. The direction
+// of some authored spots aims at the brightest patch on the ground, while
+// the asymmetric optic below expects the axis of its upper cutoff.
+inline constexpr float lowBeamHalfAngle=pi*.25f;
+inline void applyVehicleLowBeam(Light& light,bool traffic,const Mat4& chassis) {
+    const auto forward=normalized(transformVector(chassis,{0,0,1}));
+    const auto lateral=normalized(transformVector(chassis,{1,0,0}));
+    const auto up=normalized(transformVector(chassis,{0,1,0}));
+    const auto axis=light.type==LightType::Spot?normalized(light.direction):forward;
+    const auto toe=clamp(dot(axis,lateral),-.04f,.04f);
+    const auto dip=clamp(-dot(axis,up),.008f,.012f);
+    auto direction=normalized(forward+lateral*toe-up*dip);
+    // The azimuth of a vertical forward vector is undefined during a roll.
+    if (direction.x*direction.x+direction.z*direction.z<1.e-8f) {
+        light.intensity=0.f;
+        return;
+    }
+    light.type=LightType::Spot;
+    light.direction=direction;
+    light.innerCone=.04f;
+    light.outerCone=lowBeamHalfAngle;
+    light.spotPattern=traffic?SpotPattern::TrafficLowBeam:SpotPattern::LowBeam;
+    light.stableDirectLighting=true;
+}
 // Planckian emitter chromaticity in linear sRGB, normalized to unit luminance.
 Color lightColorTemperature(float kelvin);
 struct Terrain {

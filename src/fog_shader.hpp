@@ -67,6 +67,7 @@ uniform vec4 shadowSplits,shadowBlendStarts;uniform vec3 cameraForward;
 uniform float fogReferenceHeight;
 uniform vec4 volumePosition[8],volumeExtent[8],volumeColor[8],volumeEmission[8],volumeVelocity[8];
 uniform vec4 fogLightPosition[12],fogLightColor[12],fogLightDirection[12],fogLightCone[12];
+uniform vec3 fogLightSpan[12],fogLightCrossSpan[12];
 uniform mat4 localShadowMatrices[4];uniform int fogLightShadow[12];uniform vec4 localShadowBlend;
 )GLSL")+heightDensity+shadowAtlasAddressing+lightDistribution+R"GLSL(
 float lampVisibility(int j,vec3 p){int slot=fogLightShadow[j];if(slot<0)return 1.;
@@ -152,10 +153,12 @@ void main(){float depth=texture(depthMap,texcoord).r;vec4 q=invVP*vec4(texcoord*
   vec3 incoming=ambientColor;
   if(intensity>0.)incoming+=sunColor*intensity*mix(phase(solarCosine,g),forwardPhase,aerosol)*visibility(p);
   for(int j=0;j<12;j++){if(j>=lightCount)break;vec4 a=fogLightPosition[j],b=fogLightColor[j],c=fogLightDirection[j],d=fogLightCone[j];int shape=int(d.y);
-   vec3 l=receiverToLight(shape,a.xyz-p,c.xyz);float dd=dot(l,l);
+   vec3 l=receiverToLight(shape,a.xyz-p,c.xyz);float correction=1.;
+   if(isRibbonLight(shape))l=ribbonReceiverVector(shape,l,c.xyz,fogLightSpan[j],fogLightCrossSpan[j],correction);
+   float dd=dot(l,l);
    if((a.w>0. && dd>=a.w*a.w)||dd<=0.)continue;
    float dist=sqrt(dd),attenuation;
-   if((shape&32)!=0)attenuation=punctualAttenuation(shape,dd,a.w);
+   if((shape&32)!=0)attenuation=correction*punctualAttenuation(shape,dd,a.w);
    else{
     float range=max(1.-pow(dist/a.w,4.),0.);
     attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);

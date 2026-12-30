@@ -330,27 +330,15 @@ float shadow(vec3 n){
 )SHADOW";
 inline const std::string emitterShape=std::string(lightDistribution)+R"EMITTER(
 const int lightTexels=6;
-float closestEmitterOffset(vec3 delta,vec3 span,vec3 ray){
- float along=dot(span,ray),squared=dot(span,span);
- return clamp((along*max(dot(delta,ray),0.)-dot(span,delta))/max(squared-along*along,.000001),-1.,1.);
-}
 vec3 emitterAlongRay(int record,float flags,vec3 delta,vec3 ray){
  if((int(flags)&2)==0)return delta;
- vec3 span=texelFetch(lightData,record+4).xyz;
- vec3 crossSpan=texelFetch(lightData,record+5).xyz;
- if(dot(crossSpan,crossSpan)<.000001)
-  return delta+span*closestEmitterOffset(delta,span,ray);
- vec3 plane=cross(span,crossSpan);
- float denominator=dot(ray,plane);
- if(abs(denominator)>length(plane)*.02){
-  float distance=dot(delta,plane)/denominator;
-  if(distance>0.){
-   vec3 offset=ray*distance-delta;
-   return delta+span*clamp(dot(offset,span)/dot(span,span),-1.,1.)+
-    crossSpan*clamp(dot(offset,crossSpan)/dot(crossSpan,crossSpan),-1.,1.);
-  }
- }
- return delta+span*closestEmitterOffset(delta,span,ray);
+ return emitterHighlight(delta,ray,texelFetch(lightData,record+4).xyz,texelFetch(lightData,record+5).xyz);
+}
+vec3 localLightRay(int record,int shape,vec3 centerRay,vec3 axis,out float correction){
+ if(isRibbonLight(shape))
+  return ribbonReceiverVector(shape,centerRay,axis,texelFetch(lightData,record+4).xyz,texelFetch(lightData,record+5).xyz,correction);
+ correction=1.;
+ return centerRay;
 }
 )EMITTER";
 inline const char* direct=R"DIRECT(
@@ -432,23 +420,25 @@ vec3 evaluateLocal(int index,vec3 base,vec3 n,vec3 v,float r,float metal){
  vec4 a=texelFetch(lightData,record);
  vec4 b=texelFetch(lightData,record+1),c=texelFetch(lightData,record+2),d=texelFetch(lightData,record+3);
  int shape=int(d.y);
- vec3 delta=receiverToLight(shape,a.xyz-P,c.xyz);float dd=dot(delta,delta);
+ vec3 centerRay=receiverToLight(shape,a.xyz-P,c.xyz);
+ float correction;
+ vec3 delta=localLightRay(record,shape,centerRay,c.xyz,correction);float dd=dot(delta,delta);
  if((a.w>0. && dd>=a.w*a.w)||dd<=0.||dot(n,delta)<=0.)return vec3(0);
  float dist=sqrt(dd),attenuation;
- if((shape&32)!=0)attenuation=punctualAttenuation(shape,dd,a.w);
+ if((shape&32)!=0)attenuation=correction*punctualAttenuation(shape,dd,a.w);
  else{
   float range=max(1.-pow(dist/a.w,4.),0.);
   attenuation=d.z>.5?range*range/max(dd,d.w*d.w):range*range/(dd+1.);
  }
  attenuation*=lightAngularWeight(shape,-delta/dist,c.xyz,d.x,c.w);
  if(attenuation<=0. || ((shape&32)==0 && attenuation<.000001))return vec3(0);
- emitterRadius=d.w;emitterDistance=dist;
- vec3 reflected=reflect(-v,n),source=emitterAlongRay(record,d.y,delta,reflected);
+ emitterRadius=d.w;emitterDistance=dist;useAperture=d.w>0.||(shape&2)!=0;
+ vec3 reflected=reflect(-v,n),source=emitterAlongRay(record,d.y,centerRay,reflected);
  vec3 towardRay=reflected*max(dot(source,reflected),0.)-source;
  emitterSpecular=safeNormal(source+towardRay*min(1.,d.w/max(length(towardRay),.0001)),delta/dist);
  if(coatAmount>0.){
   vec3 ray=reflect(-v,coatNormal);
-  vec3 center=emitterAlongRay(record,d.y,delta,ray);
+  vec3 center=emitterAlongRay(record,d.y,centerRay,ray);
   vec3 offset=ray*max(dot(center,ray),0.)-center;
   coatEmitterSpecular=safeNormal(center+offset*min(1.,d.w/max(length(offset),.0001)),delta/dist);
  }
@@ -579,6 +569,7 @@ vec3 layerTangent,geometricNormal,coatNormal;
 float coatAmount,coatRoughness;
 float pavementPool=-1.;
 float emitterRadius=0.,emitterDistance=1.;
+bool useAperture=false;
 vec3 emitterSpecular=vec3(0,1,0),coatEmitterSpecular=vec3(0,1,0);
 void layerFrame(vec3 n){
  vec3 fallback=safeNormal(cross(abs(n.y)<.95?vec3(0,1,0):vec3(1,0,0),n),vec3(1,0,0));
@@ -586,7 +577,7 @@ void layerFrame(vec3 n){
  layerTangent=safeNormal(flow-n*dot(n,flow),fallback);
 }
 vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal,float wrap,float solarWidth){
- vec3 specularL=emitterRadius>0.?emitterSpecular:l,h=safeNormal(v+specularL,n);float cosine=dot(n,l),nl=max(cosine,0.),specularNl=max(dot(n,specularL),0.),nv=clamp(dot(n,v),.001,1.),nh=clamp(dot(n,h),0.,1.),vh=clamp(dot(v,h),0.,1.);
+ vec3 specularL=useAperture?emitterSpecular:l,h=safeNormal(v+specularL,n);float cosine=dot(n,l),nl=max(cosine,0.),specularNl=max(dot(n,specularL),0.),nv=clamp(dot(n,v),.001,1.),nh=clamp(dot(n,h),0.,1.),vh=clamp(dot(v,h),0.,1.);
  float sourceWidth=emitterRadius/max(2.*emitterDistance,.001)+solarWidth;
  float a=min(1.,max(r*r,.0036)+sourceWidth),a2=a*a,denom=nh*nh*(a2-1.)+1.;
  float D=a2/max(3.14159265*denom*denom,1.e-10);
@@ -603,7 +594,7 @@ vec3 layeredBrdf(vec3 base,vec3 n,vec3 v,vec3 l,float r,float metal,float wrap,f
  float diffuseTransmission=1.,specularTransmission=1.,coated=0.;
  if(coatAmount>0.){
   // Bevy's clear coat evaluates its own GGX lobe and Kelemen visibility.
-  vec3 coatLight=emitterRadius>0.?coatEmitterSpecular:l;
+  vec3 coatLight=useAperture?coatEmitterSpecular:l;
   vec3 coatHalf=safeNormal(v+coatLight,coatNormal);
   float lightHalf=clamp(dot(coatLight,coatHalf),0.,1.);
   float coatAlpha=min(1.,coatRoughness*coatRoughness+sourceWidth);

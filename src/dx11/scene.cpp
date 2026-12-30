@@ -122,7 +122,7 @@ void StructuredUpload::update(Device& gpu,const void* source,unsigned count,unsi
 }
 
 Scene::Scene(Device& device):gpu(device) {
-    static_assert(sizeof(Frame)%16==0 && sizeof(Instance)%16==0 && sizeof(Lamp)==64);
+    static_assert(sizeof(Frame)%16==0 && sizeof(Instance)%16==0 && sizeof(Lamp)==96);
     vertex=vertexShader(gpu,"sceneVs");
     shadowVertex=vertexShader(gpu,"shadowVs");
     fullscreen=vertexShader(gpu,"screenVs");
@@ -194,7 +194,8 @@ void Scene::lights(Frame& constants,std::span<const Light> sources,const Mat4& v
         const unsigned shape=detail::packedLightShape(source);
         lamps.push_back({vector(source.position,source.radius),rgba(source.color,source.intensity),
             vector(direction,std::cos(source.outerCone)),{std::cos(source.innerCone),float(shape),
-            source.falloff!=LightFalloff::Legacy?1.f:0.f,punctual(source)?0.f:std::max(.08f,source.sourceRadiusMetres)}});
+            source.falloff!=LightFalloff::Legacy?1.f:0.f,punctual(source)?0.f:std::max(.08f,source.sourceRadiusMetres)},
+            vector(source.sourceSpan,0.f),vector(source.sourceCrossSpan,0.f)});
         projected.push_back(*screen);
     }
     if (lamps.empty()) return;

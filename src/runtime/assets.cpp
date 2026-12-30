@@ -1,8 +1,10 @@
 #include <frontier/punctual.hpp>
 #include "jsd/filesystem.hpp"
 #include "jsd/assets.hpp"
+#include "jsd/detail/json.hpp"
 #include "jsd/rigid_batches.hpp"
 #include "jsd/rigid_upload.hpp"
+#include "jsd/texture_build_cache.hpp"
 #include "frontier/jobs.hpp"
 #include "../texture_filter.hpp"
 #include "../texture_blocks.hpp"
@@ -25,6 +27,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 namespace jsd {
@@ -99,6 +102,36 @@ std::vector<Mat4> worldMatrices(const SceneAsset &a, std::vector<Mat4> local) {
         visit(i);
     return local;
 }
+// Decoding and mip packing share a fixed pool, even when vehicle builds overlap.
+rf::Jobs* rigidTextureHelpers() {
+    static const auto helpers=[]()->std::unique_ptr<rf::Jobs>{
+        const unsigned cpus=rf::availableHardwareThreads();
+        if (cpus<4u) return {};
+        try { return std::make_unique<rf::Jobs>(cpus>=6u?2u:1u); }
+        catch (const std::system_error&) { return {}; }
+    }();
+    return helpers.get();
+}
+
+// Borrow only embedded maps. External file reads and their package accounting
+// stay on the caller. Oversized, tiny or malformed maps use the serial path.
+std::span<const unsigned char> batchImage(const cgltf_image& image) {
+#ifdef STBI_THREAD_LOCAL
+    if (!image.uri && image.buffer_view) {
+        const auto size=image.buffer_view->size;
+        const auto* p=cgltf_buffer_view_data(image.buffer_view);
+        int width=0,height=0,channels=0;
+        if (p && size>0 && size<=std::size_t(std::numeric_limits<int>::max()) &&
+            stbi_info_from_memory(p,static_cast<int>(size),&width,&height,&channels) &&
+            width>0 && height>0 && width<=4096 && height<=4096 && width*height>=256*256)
+            return {p,size};
+    }
+#else
+    (void)image;
+#endif
+    return {};
+}
+
 // Independent BC blocks can be encoded in parallel with no changes to
 // their bitstream. Keep the display thread free and cap extra workers even
 // on many-core systems. Small maps do not need a pool or intermediate copy.
@@ -107,12 +140,7 @@ std::vector<unsigned char> packRigidMip(gfx::TextureBlocks format,int width,int 
     RigidUpload::checkpoint();
     if (pixels.size()<256u*1024u || height<8)
         return gfx::compressTextureBlocks(format,width,height,pixels);
-    static auto helpers=[]()->std::unique_ptr<rf::Jobs>{
-        const unsigned cpus=rf::availableHardwareThreads();
-        if (cpus<4u) return {};
-        try { return std::make_unique<rf::Jobs>(cpus>=6u?2u:1u); }
-        catch (const std::system_error&) { return {}; }
-    }();
+    auto* helpers=rigidTextureHelpers();
     const auto stride=gfx::detail::textureBlockBytes(format,width,4);
     const auto rows=(std::size_t(height)+3u)/4u;
     std::vector<unsigned char> packed(rows*stride);
@@ -132,6 +160,43 @@ std::vector<unsigned char> packRigidMip(gfx::TextureBlocks format,int width,int 
         if (helpers) helpers->parallelFor(count,std::max<std::size_t>(1,4096u/unsigned(width)),encode);
         else encode(0,count);
     }
+    return packed;
+}
+
+// Direct-mapped slots bound disk use even when the garage changes. Keep
+// uncompressed levels for the observer and for adapters without the format.
+gfx::PreparedMipChain rigidBlocks(gfx::TextureBlocks format,int w,int h,bool srgb,
+                                   const gfx::PreparedMipChain& levels) {
+    gfx::PreparedMipChain packed;
+    packed.reserve(levels.size());
+    const auto pixels=levels.front().size()/4u;
+    const auto dir=pixels>=(1u<<20)?texture_build::directory():std::filesystem::path{};
+    std::optional<texture_build::Slot> cache;
+    if (!dir.empty()) {
+        // Bump the encoder revision if block fitting or mip generation changes.
+        const auto hash=texture_build::checksum(levels.front());
+        const auto large=pixels>(4u<<20);
+        const auto slot=std::string(large?"large-":"medium-")+std::to_string(hash%(large?16u:32u));
+        cache.emplace(dir,slot,texture_build::Key{0x4a53444243000001ull,hash,
+            (std::uint64_t(w)<<32)|unsigned(h),std::uint64_t(format)*2u+unsigned(srgb)});
+    }
+    if (cache && cache->present()) {
+        int x=w,y=h;
+        for (std::size_t i=0;i<levels.size();++i) {
+            packed.emplace_back(gfx::detail::textureBlockBytes(format,x,y));
+            x=std::max(1,x/2);
+            y=std::max(1,y/2);
+        }
+        if (cache->load(packed)) return packed;
+        packed.clear();
+    }
+    for (const auto& rgba:levels) {
+        packed.push_back(packRigidMip(format,w,h,rgba));
+        w=std::max(1,w/2);
+        h=std::max(1,h/2);
+    }
+    RigidUpload::checkpoint();
+    if (cache) cache->save(packed);
     return packed;
 }
 
@@ -166,14 +231,7 @@ std::vector<gfx::Material> uploadMaterials(gfx::Renderer &renderer, const SceneA
                 y=ny;
             }
             blocks=gfx::detail::compatibleTextureBlocks(blocks,levels,{});
-            if (blocks!=Format::None) {
-                int x=w,y=h;
-                for (const auto& pixels:levels) {
-                    packed.push_back(packRigidMip(blocks,x,y,pixels));
-                    x=std::max(1,x/2);
-                    y=std::max(1,y/2);
-                }
-            }
+            if (blocks!=Format::None) packed=rigidBlocks(blocks,w,h,srgb,levels);
             RigidUpload::run([&]{
                 id=renderer.stageTextureMips(w,h,std::move(levels),srgb,blocks,128,std::move(packed));
             });
@@ -279,8 +337,32 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
     // Accessors may reuse a buffer many times. Bound the total decoded
     // geometry before reserving any new primitive, independently of file size.
     std::size_t remainingGeometry = std::size_t{2} * 1024u * 1024u * 1024u;
-    for (size_t i = 0; i < raw->images_count; i++) {
+    out.images.resize(raw->images_count);
+    for (size_t i = 0; i < raw->images_count; ++i) {
         RigidUpload::checkpoint();
+        if (large && i+1<raw->images_count) {
+            // At most one map per lane per batch. Each decode has the usual
+            // validation and its own output. All workers finish before the
+            // cgltf buffer can be released or a cancellation can unwind it.
+            std::array<std::span<const unsigned char>,3> batch;
+            size_t count=0;
+            while (count<batch.size() && i+count<raw->images_count) {
+                batch[count]=batchImage(raw->images[i+count]);
+                if (batch[count].empty()) break;
+                ++count;
+            }
+            if (count>=2) {
+                if (auto* pool=rigidTextureHelpers()) {
+                    count=std::min<size_t>(count,pool->count()+1u);
+                    pool->parallelFor(count,1,[&](size_t lo,size_t hi) {
+                        for (auto j=lo;j<hi;++j) out.images[i+j]=decode(batch[j]);
+                    });
+                    RigidUpload::checkpoint();
+                    i+=count-1;
+                    continue;
+                }
+            }
+        }
         auto &image = raw->images[i];
         std::vector<unsigned char> data;
         if (image.uri) {
@@ -297,11 +379,11 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
             if (!p)
                 throw std::runtime_error("missing image data");
             // The encoded GLB and cgltf buffers outlive this synchronous decode.
-            out.images.push_back(decode({p, image.buffer_view->size}));
+            out.images[i]=decode({p, image.buffer_view->size});
             continue;
         } else
             throw std::runtime_error("empty glTF image");
-        out.images.push_back(decode(data));
+        out.images[i]=decode(data);
     }
     auto imageIndex = [&](const cgltf_texture_view &v) {
         return v.texture && v.texture->image ? int(v.texture->image - raw->images) : -1;
@@ -486,6 +568,27 @@ SceneAsset loadGltf(const std::filesystem::path &path, const std::filesystem::pa
             if (l.type==gfx::LightType::Spot) {
                 l.innerCone=k.spot_inner_cone_angle;
                 l.outerCone=k.spot_outer_cone_angle;
+            }
+            if (n.extras.data && l.type!=gfx::LightType::Directional) {
+                using Json=nlohmann::json;
+                const auto extras=Json::parse(n.extras.data,nullptr,false);
+                const auto& meta=extras.is_object() && extras.contains("vehicleLight") ?
+                    extras.at("vehicleLight"):extras;
+                // Optional node-local LED aperture. A missing or malformed pair
+                // leaves the original KHR source intact, including its beam profile.
+                const auto halfAxis=[&](const char* key) -> rf::V3 {
+                    const auto v=meta.find(key);
+                    if (v==meta.end() || !v->is_array() || v->size()!=3 ||
+                        !std::all_of(v->begin(),v->end(),[](const auto& c){return c.is_number();})) return {};
+                    const rf::V3 a{v->at(0).get<float>(),v->at(1).get<float>(),v->at(2).get<float>()};
+                    return std::isfinite(rf::length(a))?a:rf::V3{};
+                };
+                const auto u=halfAxis("sourceSpan"),v=halfAxis("sourceCrossSpan");
+                if (rf::length(u)>0.f && rf::length(v)>0.f &&
+                    rf::length(rf::cross(u,v))>1.e-5f*rf::length(u)*rf::length(v)) {
+                    l.sourceSpan=u;
+                    l.sourceCrossSpan=v;
+                }
             }
             l.contactShadowReach=0.f;
             l.stableDirectLighting=true;

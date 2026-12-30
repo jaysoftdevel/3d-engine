@@ -29,7 +29,7 @@ Texture2D<float> shadowMap : register(t4);
 Texture2D<float4> overlayImage : register(t5);
 Texture2D<float4> filmImage : register(t6);
 Texture2D<float4> hdrImage : register(t7);
-struct Lamp { float4 positionRadius, colorIntensity, directionCone, shape; };
+struct Lamp { float4 positionRadius, colorIntensity, directionCone, shape, emitter, emitterCross; };
 StructuredBuffer<Lamp> lamps : register(t8);
 StructuredBuffer<uint2> tileRanges : register(t9);
 StructuredBuffer<uint> tileLights : register(t10);
@@ -169,17 +169,17 @@ float3 skyRadiance(float3 direction) {
     return lerp(horizonTint,upper,smoothstep(-.18,.52,direction.y)) +
         horizonRadiance(direction,horizonDirection.xyz,horizonLight.rgb);
 }
-float3 lightResponse(float3 base,float3 normal,float3 coatNormal,float3 towardEye,float3 towardLight,
+float3 lightResponse(float3 base,float3 normal,float3 coatNormal,float3 towardEye,float3 towardLight,float3 highlight,
                      float rough,float metal,float coat,float coatRough,float pavementPool) {
     float wrap=finish.w;
     float diffuse=saturate((dot(normal,towardLight)+wrap)/(1.0+wrap));
-    float3 halfway=safeNormalize(towardEye+towardLight,normal);
+    float3 halfway=safeNormalize(towardEye+highlight,normal);
     float gloss=pow(saturate(dot(normal,halfway)),lerp(104.0,3.0,rough));
     float3 f0=lerp(float3(.04,.04,.04),base,metal);
     [branch] if (pavementPool>=0.0) {
         float fresnel=coat*pavementFresnel(dot(halfway,towardEye),pavementPool);
         float through=1.0-fresnel;
-        float top=fresnel*pavementSpecular(coatNormal,towardEye,towardLight,halfway,coatRough*coatRough,pavementPool);
+        float top=fresnel*pavementSpecular(coatNormal,towardEye,highlight,halfway,coatRough*coatRough,pavementPool);
         return (base*(1.0-metal)*.76+f0*gloss*lerp(2.2,.3,rough)*through)*(through*diffuse)+top;
     }
     float fresnel=coat*(.04+.96*pow(1.0-saturate(dot(halfway,towardEye)),5.0));
@@ -303,7 +303,7 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     if (sun.w>0 && (nDotSun+finish.w>0 || scatterTint.a>0)) {
         float glint=solarGlint(normal,coatNormal,view,sun.xyz,rough*rough,metal,
             coat,coatRough*coatRough,pane,starBasisZ.w);
-        float3 response=lightResponse(color,normal,coatNormal,view,sun.xyz,rough,metal,coat,coatRough,pavementPool)+glint;
+        float3 response=lightResponse(color,normal,coatNormal,view,sun.xyz,sun.xyz,rough,metal,coat,coatRough,pavementPool)+glint;
         if (scatterTint.a>0) {
             float path=.0032/(max(.0005,weather.w)*max(.28,abs(nDotSun)));
             float wrap=saturate((nDotSun+.35)/1.35)-saturate(nDotSun);
@@ -323,21 +323,33 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
         [loop] for (uint index=0;index<range.y;++index) {
             Lamp lamp=lamps[tileLights[range.x+index]];
             int shape=(int)lamp.shape.y;
-            float3 delta=receiverToLight(shape,lamp.positionRadius.xyz-input.world,lamp.directionCone.xyz);
+            float3 centerRay=receiverToLight(shape,lamp.positionRadius.xyz-input.world,lamp.directionCone.xyz);
+            float3 delta=centerRay;
+            float correction=1.0;
+            [branch] if (isRibbonLight(shape))
+                delta=ribbonReceiverVector(shape,centerRay,lamp.directionCone.xyz,lamp.emitter.xyz,lamp.emitterCross.xyz,correction);
             float square=dot(delta,delta);
             float extent=lamp.positionRadius.w;
             if ((extent>0 && square>=extent*extent) || square<=0.0) continue;
             float3 ray=delta*rsqrt(square);
             float weight;
-            if ((shape&32)!=0) weight=punctualAttenuation(shape,square,extent);
+            if ((shape&32)!=0) weight=correction*punctualAttenuation(shape,square,extent);
             else {
                 float fade=saturate(1.0-square/(extent*extent));
                 weight=fade*fade/max(lamp.shape.w*lamp.shape.w,square);
                 if (lamp.shape.z<.5) weight=fade*fade;
             }
             weight*=lightAngularWeight((int)lamp.shape.y,-ray,lamp.directionCone.xyz,lamp.shape.x,lamp.directionCone.w);
+            if (weight<=0.0) continue;
+            float3 highlight=ray;
+            [branch] if ((shape&2)!=0) {
+                float3 mirror=reflect(-view,detailedFilm?coatNormal:normal);
+                float3 source=emitterHighlight(centerRay,mirror,lamp.emitter.xyz,lamp.emitterCross.xyz);
+                float3 towardsMirror=mirror*max(0.0,dot(source,mirror))-source;
+                highlight=safeNormalize(source+towardsMirror*min(1.0,lamp.shape.w/max(length(towardsMirror),.001)),ray);
+            }
             local+=lamp.colorIntensity.rgb*(lamp.colorIntensity.w*weight)*
-                lightResponse(color,normal,coatNormal,view,ray,rough,metal,coat,coatRough,pavementPool);
+                lightResponse(color,normal,coatNormal,view,ray,highlight,rough,metal,coat,coatRough,pavementPool);
         }
         lit+=local/(1.0+max(max(local.r,local.g),local.b)*.075);
     }

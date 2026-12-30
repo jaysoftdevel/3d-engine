@@ -10,15 +10,19 @@ float3 fogLocalLights(uint2 range, float3 world, float3 ray, float directional) 
         float power = light.colorIntensity.a * max(0.0, light.emitterCross.w);
         int shape = int(light.shape.y);
         float3 delta = receiverToLight(shape,light.positionRadius.xyz - world,light.directionCone.xyz);
+        if (power <= 0.0) continue;
+        float correction = 1.0;
+        [branch] if (isRibbonLight(shape))
+            delta = ribbonReceiverVector(shape, delta, light.directionCone.xyz, light.emitter.xyz, light.emitterCross.xyz, correction);
         float squared = dot(delta, delta);
         float radiusSquared = light.positionRadius.w * light.positionRadius.w;
-        if ((radiusSquared > 0.0 && squared >= radiusSquared) || squared <= 0.0 || power <= 0.0) continue;
+        if ((radiusSquared > 0.0 && squared >= radiusSquared) || squared <= 0.0) continue;
         float3 direction = delta * rsqrt(squared);
         float coneWeight = lightAngularWeight(int(light.shape.y), -direction, light.directionCone.xyz,
             light.shape.x, light.directionCone.w);
         if (coneWeight <= 0.0) continue;
         float attenuation;
-        if ((shape & 32) != 0) attenuation = coneWeight * punctualAttenuation(shape,squared,light.positionRadius.w);
+        if ((shape & 32) != 0) attenuation = coneWeight * correction * punctualAttenuation(shape,squared,light.positionRadius.w);
         else {
             float radial = saturate(1.0 - (squared * squared) / (radiusSquared * radiusSquared));
             attenuation = (coneWeight * radial * radial) /

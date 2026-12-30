@@ -202,8 +202,8 @@ void Renderer::light(const Light& light) {
     if (!finite(light.position) || !finite(light.direction) || (!(light.radius>0.f) && !punctual(light)) ||
         !(light.intensity>=0.f) || !std::isfinite(light.radius+light.intensity) ||
         !(light.sourceRadiusMetres>0.f) || !std::isfinite(light.sourceRadiusMetres) ||
-        !finite(light.sourceSpan) || length(light.sourceSpan)>light.radius ||
-        !finite(light.sourceCrossSpan) || length(light.sourceCrossSpan)>light.radius ||
+        !finite(light.sourceSpan) || !finite(light.sourceCrossSpan) ||
+        (light.radius>0.f && (length(light.sourceSpan)>light.radius || length(light.sourceCrossSpan)>light.radius)) ||
         !(light.contactShadowReach>=0.f) || !std::isfinite(light.contactShadowReach) ||
         !(light.fogScattering>=0.f && light.fogScattering<=1.f))
         throw std::invalid_argument("Invalid light");

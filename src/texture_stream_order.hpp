@@ -109,6 +109,26 @@ inline std::size_t textureBurstAllowance(const TextureQueues& queues,std::size_t
     return std::min(base,2u*base-std::min(2u*base,stats.mipUploadBytes));
 }
 
+// Even a single 4K texture can saturate many frames of uploads. Allow a
+// *renewed* visible request to reuse the existing burst allowance if the
+// normal uploads took less than half the time slice. A fresh request alone
+// cannot trigger this. Look-ahead keeps its reserved share in the first pass.
+template<class Lookup,class Resident>
+std::size_t visibleTextureCatchup(const TextureQueues& queues,std::size_t base,const Statistics& stats,
+                                  std::chrono::steady_clock::time_point deadline,
+                                  std::uint64_t frame,Lookup lookup,Resident resident) {
+    if (queues[0].empty() || stats.mipUploadBytes<base-base/16u || stats.mipUploadBytes>=2u*base)
+        return 0u;
+    if (queues[0].size()>=textureBurstBacklog) return textureBurstAllowance(queues,base,stats);
+    if (std::chrono::steady_clock::now()+textureBurstCpuTime/2>deadline) return 0u;
+    for (const auto& entry:queues[0]) {
+        const auto* request=lookup(entry.second);
+        if (request && request->age(frame)>0u && request->waiting(resident(entry.second)))
+            return std::min(base,2u*base-stats.mipUploadBytes);
+    }
+    return 0u;
+}
+
 template<class Lookup,class Resident>
 void orderTextureRequests(TextureQueues& queues,const std::vector<unsigned>& requested,
                           std::uint64_t frame,Lookup lookup,Resident resident) {

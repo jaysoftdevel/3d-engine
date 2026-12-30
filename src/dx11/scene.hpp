@@ -31,7 +31,7 @@ struct Instance {
     Float4 optics,weather,scatterTint,refinish;
 };
 struct DamageMark { Float4 centerRadius,offsetAbrasion,travelCrumple; };
-struct Lamp { Float4 positionRadius,colorIntensity,directionCone,shape; };
+struct Lamp { Float4 positionRadius,colorIntensity,directionCone,shape,emitter,emitterCross; };
 struct Candidate {
     const Draw* draw;
     const Mesh* mesh;

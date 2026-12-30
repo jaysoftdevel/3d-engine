@@ -35,7 +35,7 @@ Light lowBeamLightCandela(V3 position,V3 direction,float candela,float range,Col
     light.intensity=candela;
     light.innerCone=.04f;
     // Conservative envelope around the angular profile, used for tile and camera culling.
-    light.outerCone=pattern==SpotPattern::TrafficLowBeam?.43f:.55f;
+    light.outerCone=lowBeamHalfAngle;
     light.spotPattern=pattern;
     light.contactShadowReach=0.f;
     light.fogScattering=0.f;

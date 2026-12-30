@@ -144,6 +144,8 @@ void Renderer::light(const Light& light) {
     if (inspection_.stage<InspectionStage::Lighting) return;
     validatePunctual(light);
     if (!finite(light.position) || !finite(light.direction) || (!(light.radius>0.f) && !punctual(light)) ||
+        !finite(light.sourceSpan) || !finite(light.sourceCrossSpan) ||
+        (light.radius>0.f && (length(light.sourceSpan)>light.radius || length(light.sourceCrossSpan)>light.radius)) ||
         !(light.intensity>=0.f) || !std::isfinite(light.radius+light.intensity))
         throw std::invalid_argument("Invalid Direct3D 11 light");
     if (impl->observer) impl->observer->lightSubmitted(light);
@@ -428,7 +430,13 @@ void Renderer::render() {
                         const float squared=dot(delta,delta);
                         if (squared>lamp->radius*lamp->radius || squared<.0001f) continue;
                         float falloff=1.f-squared/(lamp->radius*lamp->radius);
-                        if (lamp->type==LightType::Spot) {
+                        if (vehicleLowBeam(*lamp)) {
+                            // Angular weight is already an intensity. The
+                            // distance envelope below is squared separately.
+                            const float angular=lowBeamWeight(delta/std::sqrt(squared),
+                                normalized(lamp->direction),std::cos(lamp->outerCone));
+                            falloff*=std::sqrt(angular);
+                        } else if (lamp->type==LightType::Spot) {
                             const float cosine=dot(lamp->direction,delta)/std::sqrt(squared);
                             const float rim=std::cos(lamp->outerCone);
                             falloff*=std::clamp((cosine-rim)/std::max(.01f,std::cos(lamp->innerCone)-rim),0.f,1.f);
