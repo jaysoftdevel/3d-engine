@@ -117,15 +117,16 @@ struct RenderInspection {
         return true;
     }
 
-    bool filter(Draw& d) const {
+    bool filter(Draw& d,MeshId surface={}) const {
         if (stage==Stage::Full) return true;
         if (!d.drawInCamera && (stage<Stage::Lighting ||
             (stage<Stage::Screen && !d.material.castShadow))) return false;
         if (!material(d.material)) return false;
         if (stage==Stage::Solid) {
-            // Stable grey values separate adjacent meshes without using any
-            // textures, normals, lighting, or a changing frame/instance ID.
-            const float value=.18f+.53f*float((d.mesh.value*2654435761u)>>24)/255.f;
+            // Distinguish logical surfaces, never the triangle ordering or the
+            // upload budget used to split one surface into smaller chunks.
+            const auto key=surface.value ? surface.value : d.mesh.value;
+            const float value=.18f+.53f*float((key*2654435761u)>>24)/255.f;
             d.material.emissive={value*.92f,value*.96f,value,1};
         }
         if (stage<Stage::Vertex) {

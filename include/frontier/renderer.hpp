@@ -15,7 +15,7 @@
 namespace rf { class Jobs; }
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.174";
+inline constexpr const char *Version = "0.5.175";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;
@@ -798,10 +798,13 @@ class Renderer {
     void beginUi(Color background);
     // A requested staged mesh can be submitted before its upload. A draw
     // whose mesh is still absent after streaming is skipped for this frame.
-    void submit(const Draw &draw) {
+    void submit(const Draw &draw) { submitGrouped(draw,{}); }
+    // The logical mesh affects only the solid inspection tint. Always use
+    // the real mesh for visibility, streaming, submission and motion history.
+    void submitGrouped(const Draw &draw,MeshId surface) {
         if (inspection_.stage==InspectionStage::Full) return submitScene(draw);
         auto copy=draw;
-        if (inspection_.filter(copy)) submitScene(copy);
+        if (inspection_.filter(copy,surface)) submitScene(copy);
     }
     void lines(std::span<const LineSegment> segments,const Mat4& transform=Mat4::identity());
     void primitive(Primitive, const Transform &, const Material &material = {});
