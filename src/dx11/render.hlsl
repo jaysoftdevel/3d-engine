@@ -53,49 +53,73 @@ struct Surface {
     float viewDepth : TEXCOORD3;
     float3 local : TEXCOORD4;
 };
-float3 damagePosition(float3 position) {
-    float3 result=position;
-    [loop] for (uint j=0;j<(uint)car.x;++j) {
-        DamageMark mark=damageMarks[j];
-        float3 relative=position-mark.centerRadius.xyz;
-        float radius=mark.centerRadius.w;
-        float radius2=max(1e-10,radius*radius);
-        float distance2=dot(relative,relative)/radius2;
-        if (distance2>=2.9) continue;
-        float narrow=saturate(1.0-distance2);
-        float weight=narrow*narrow;
-        float3 offset=mark.offsetAbrasion.xyz;
-        float depth2=dot(offset,offset);
-        if (mark.travelCrumple.w>0 && depth2>=1e-10) {
-            float3 inward=offset*rsqrt(depth2);
-            float3 tangent=mark.travelCrumple.xyz-inward*dot(mark.travelCrumple.xyz,inward);
-            float square=dot(tangent,tangent);
-            if (square>=1e-6) {
-                tangent*=rsqrt(square);
-                float3 across=cross(inward,tangent);
-                float span=dot(relative,across);
-                float3 metric=relative-.654*tangent*dot(relative,tangent)-.36*across*span-.45*inward*dot(relative,inward);
-                float broad=saturate(1.0-dot(relative,metric)/radius2);
-                float stripe=span/(.44*radius);
-                float crease=saturate(1.0-stripe*stripe);
-                weight=lerp(weight,broad*broad*(.80+.48*crease*crease),mark.travelCrumple.w);
-            }
-        }
-        result+=offset*weight;
-    }
-    return result;
+// The return vector holds the weight gradient and the displacement weight.
+float4 panelBend(float3 relative,float radius,float3 displacement,float4 travel,float narrow) {
+    float inverseRadiusSquared=1./max(1e-12,radius*radius);
+    float depthSquared=dot(displacement,displacement);
+    float3 narrowGradient=relative*(-4.*narrow*inverseRadiusSquared);
+    float4 contactBend=float4(narrowGradient,narrow*narrow);
+    if (travel.w<=0. || depthSquared<1e-10) return contactBend;
+
+    float3 inward=displacement*rsqrt(depthSquared);
+    float3 tangent=travel.xyz-inward*dot(travel.xyz,inward);
+    float tangentSquared=dot(tangent,tangent);
+    if (tangentSquared<1e-6) return contactBend;
+    tangent*=rsqrt(tangentSquared);
+    float3 across=cross(inward,tangent);
+    float span=dot(relative,across);
+    // A pressure ridge bows along the loaded panel. Material folds
+    // either side of the ridge. The gradient also bends the specular
+    // normal, including on adjacent draws with duplicated seam vertices.
+    float along=dot(relative,tangent);
+    float3 metric=relative-.51*along*tangent-.30*span*across-.40*dot(relative,inward)*inward;
+    float broad=max(0.,1.-dot(relative,metric)*inverseRadiusSquared);
+    float stripe=(span+.12*along*along/radius)/(.44*radius);
+    float crease=max(0.,1.-stripe*stripe);
+    float shoulder=(stripe*stripe-1.10)*1.12;
+    float fold=max(0.,1.-shoulder*shoulder);
+    float ridge=.84+.44*crease*crease-.18*fold*fold;
+    float slope=stripe*(-1.76*crease+1.6128*fold*shoulder);
+    float3 creaseGradient=(across+tangent*(.24*along/radius))*(slope/(.44*radius));
+    float3 broadGradient=metric*(-4.*broad*inverseRadiusSquared);
+    return lerp(contactBend,float4(broadGradient*ridge+creaseGradient*broad*broad,broad*broad*ridge),travel.w);
 }
+float3 damagePosition(float3 origin, inout float3 normal) {
+    // A draw without damage has the identity deformation and normal matrix.
+    [branch] if ((uint)car.x == 0u) return origin;
+    float3 position = origin;
+    float3 x = float3(1, 0, 0), y = float3(0, 1, 0), z = float3(0, 0, 1);
+    [loop] for (uint j = 0; j < (uint)car.x; ++j) {
+        DamageMark mark = damageMarks[j];
+        float3 relative = origin - mark.centerRadius.xyz;
+        float radius = mark.centerRadius.w;
+        float rangeSquared = dot(relative, relative) / max(1e-12, radius * radius);
+        if (rangeSquared >= 2.9) continue;
+        float3 offset = mark.offsetAbrasion.xyz;
+        float4 bend = panelBend(relative, radius, offset, mark.travelCrumple, max(0.0, 1.0 - rangeSquared));
+        position += offset * bend.w;
+        x += offset * bend.x;
+        y += offset * bend.y;
+        z += offset * bend.z;
+    }
+    float3 bentNormal = cross(y, z) * normal.x + cross(z, x) * normal.y + cross(x, y) * normal.z;
+    if (dot(bentNormal, bentNormal) > 1e-10) normal = bentNormal;
+    return position;
+}
+
 Surface worldVertex(Vertex input) {
     Surface result;
     result.local=input.position;
-    result.world=mul(model,float4(damagePosition(input.position),1)).xyz;
+    float3 localNormal=input.normal;
+    float3 deformed=damagePosition(input.position,localNormal);
+    result.world=mul(model,float4(deformed,1)).xyz;
     if (car.z>0 && car.w>0) {
         float3 hub=mul(model,float4(0,0,0,1)).xyz;
         float3 axle=mul((float3x3)model,float3(1,0,0));
         float3 vertical=normalize(float3(0,1,0)-axle*(axle.y/max(1e-8,dot(axle,axle))));
         result.world+=vertical*max(0.0,car.w-car.z-dot(result.world-hub,vertical));
     }
-    result.normal=mul((float3x3)normalModel,input.normal);
+    result.normal=mul((float3x3)normalModel,localNormal);
     result.uv=input.uv*options.x;
     result.color=input.color*albedo;
     if (movement.x>0.0) {
@@ -187,6 +211,107 @@ float3 lightResponse(float3 base,float3 normal,float3 coatNormal,float3 towardEy
     return diffuse*((base*(1.0-metal)*.76+f0*gloss*lerp(2.2,.3,rough))*(1.0-fresnel)+
         fresnel*lobe*lerp(9.0,1.3,coatRough));
 }
+float filteredCut(float distance, float width, float footprint) {
+    footprint = max(0.0004, footprint);
+    return (1.0 - smoothstep(max(0.0, width - 0.5 * footprint), width + 0.5 * footprint, distance)) *
+        min(1.0, 2.0 * width / footprint);
+}
+
+// A measured stroke has a leading edge and a feathered exit. Keep the
+// middle groove on the sampled path even for a very short contact.
+float4 paintLayers(float2 p,float radius,float abrasion,float coverage,float seed,float footprint) {
+    float run=p.x/max(.001,radius);
+    float taper=smoothstep(-1.,-.78,run)*(1.-smoothstep(.45,1.,run));
+    float across=p.y+.00115*sin(p.x*39.+seed*6.)+.00055*sin(p.x*94.+seed*13.);
+    float pitch=.006+.005*abrasion;
+    float lane=floor(across/pitch+.5);
+    float grain=frac(abs(lane)*.579+lane*.219+seed*.739);
+    float wander=clamp(abs(lane),0.,1.)*(grain-.5)*pitch*.48;
+    float gap=abs(across-lane*pitch-wander);
+    float width=(.00065+.00105*abrasion)*(.8+.6*grain)*(1.-.34*run);
+    float scratch=filteredCut(gap,width,footprint);
+    float grainFade=1.-smoothstep(.003,.016,footprint);
+    float grainLine=sin(p.x*55.+across*81.+seed*11.);
+    float streak=coverage*taper*(.83+.17*grainFade*grainLine);
+    float scuff=streak*(.24+.39*scratch);
+    float transfer=streak*(.12+.40*scratch)*(.7+.3*grainLine*grainFade);
+    float primer=streak*scratch*smoothstep(.15,.55,abrasion);
+    float substrate=streak*filteredCut(gap,width*.55,footprint)*smoothstep(.53,.9,abrasion)*
+        (.44+.56*grain);
+    return float4(scuff,transfer,primer,substrate);
+}
+float fracturedGlass(float2 p, float coverage, float seed, float footprint) {
+    float radius = length(p);
+    float angle = atan2(p.y, p.x + 0.00001);
+    float spokes = abs(sin(angle * 6.0 + 0.23 * sin(angle * 11.0 + seed * 6.0))) * radius * 0.166667;
+    float spacing = 0.034 + 0.015 * seed;
+    float ring = abs(frac((radius + 0.006 * sin(angle * 7.0)) / spacing + seed) - 0.5) * spacing;
+    float branches = filteredCut(ring, 0.0016, footprint) * (0.26 + 0.36 * sin(angle * 9.0 + radius * 31.0));
+    return coverage * max(filteredCut(spokes, 0.0014, footprint), branches);
+}
+
+float panelWear(bool brittle, float3 localPoint, inout float4 base, inout float rough, inout float metal) {
+    [branch] if ((uint)car.x == 0) return 0.0;
+    float3 dx = ddx(localPoint), dy = ddy(localPoint);
+    float3 plane=cross(dx,dy);
+    float plane2=dot(plane,plane);
+    plane*=rsqrt(max(plane2,1e-30));
+    float4 wear = 0.0;
+    float cracks = 0.0;
+    [loop] for (uint i = 0; i < (uint)car.x; ++i) {
+        DamageMark mark = damageMarks[i];
+        float4 sphere = mark.centerRadius;
+        float3 delta = localPoint - sphere.xyz;
+        float4 impact=mark.offsetAbrasion;
+        float depth2=dot(impact.xyz,impact.xyz);
+        if(impact.w<=.001 || depth2<1e-10 || dot(delta,delta)>sphere.w*sphere.w) continue;
+        float3 inward=impact.xyz*rsqrt(depth2);
+        // Reject perpendicular seams and other layers behind the contacted skin.
+        float facing=abs(dot(plane,inward));
+        float thickness=abs(dot(delta,inward));
+        if(facing<=.32 || thickness>=.048) continue;
+        float coverage=impact.w*smoothstep(.32,.68,facing)*(1.-smoothstep(.012,.048,thickness));
+        float3 travel=mark.travelCrumple.xyz;
+        float3 projected=travel-inward*dot(travel,inward);
+        if(dot(projected,projected)<1e-6) continue;
+        float3 axis=normalize(projected);
+        float3 across=cross(axis,inward);
+        float2 p=float2(dot(delta,axis),dot(delta,across));
+        float seed=frac(dot(sphere.xyz,float3(.697,.271,.459))+.324);
+        float footprint=abs(dot(dx,across))+abs(dot(dy,across));
+        // A crush has a small pressure patch. Only paint-depth grooves
+        // carry a sliding track. A secondary buckle has no abrasion.
+        if(depth2>1e-6) {
+            float patchWidth=min(.078,sphere.w*.17);
+            float contact=coverage*(1.-smoothstep(.15,1.,length(p)/patchWidth));
+            if(brittle)
+                cracks=max(cracks,fracturedGlass(p,contact,seed,length(dx)+length(dy)));
+            else
+                wear=max(wear,float4(.55,.18,.0,.0)*contact);
+        } else {
+            float halfWidth=min(.009+.025*impact.w,sphere.w*.72);
+            if(abs(p.y)>=halfWidth) continue;
+            coverage*=1.-smoothstep(.28,1.,abs(p.y)/halfWidth);
+            float4 cut=paintLayers(p,sphere.w,impact.w,coverage,seed,footprint);
+            if(brittle) cracks=max(cracks,cut.z*.65);
+            else wear=max(wear,cut);
+        }
+    }
+    if (brittle) {
+        base.rgb = lerp(base.rgb, float3(0.70, 0.77, 0.81), min(0.87, cracks * 1.34));
+        rough = lerp(rough, 0.68, cracks);
+        base.a += max(0.0, 1.0 - base.a) * cracks * 0.78;
+        return cracks;
+    }
+    base.rgb = lerp(base.rgb, base.rgb * float3(0.72, 0.76, 0.80), wear.x);
+    base.rgb = lerp(base.rgb, float3(0.13, 0.115, 0.096), wear.y * 0.77);
+    base.rgb = lerp(base.rgb, float3(0.23, 0.22, 0.20), wear.z * 0.91);
+    base.rgb = lerp(base.rgb, float3(0.53, 0.55, 0.57), wear.w * 0.96);
+    rough = lerp(rough, 0.86, max(wear.x * 0.78, wear.z));
+    metal = lerp(lerp(metal, 0.05, wear.z * 0.86), 0.83, wear.w);
+    return saturate(max(wear.x * 0.82, wear.z + wear.w * 0.28));
+}
+
 float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     [branch] if (irradianceCells.w<3u) return float4(emission.rgb,1);
     [branch] if (irradianceCells.w==3u) return float4(.5+.5*safeNormalize(input.normal,float3(0,1,0)),1);
@@ -274,15 +399,10 @@ float4 scenePs(Surface input,bool front : SV_IsFrontFace) : SV_Target {
     }
     float rough=sqrt(saturate(pow(clamp(dryRough*(1.0-.47*wet),.095,1.0),2.0)+variance));
     color*=1.0-film.darkening;
-    [loop] for (uint j=0;j<(uint)car.x;++j) {
-        DamageMark mark=damageMarks[j];
-        float3 relative=input.local-mark.centerRadius.xyz;
-        float distance2=dot(relative,relative)/max(1e-10,mark.centerRadius.w*mark.centerRadius.w);
-        float abrasion=saturate(1.0-distance2)*mark.offsetAbrasion.w;
-        color=lerp(color,color*.47+float3(.025,.027,.028),abrasion);
-        rough=lerp(rough,.9,abrasion);
-        coat*=1.0-.82*abrasion;
-    }
+    float4 damagedBase=float4(color,base.a);
+    coat*=1.0-.91*panelWear(car.y<-.5,input.local,damagedBase,rough,metal);
+    color=damagedBase.rgb;
+    base.a=damagedBase.a;
     [branch] if (irradianceCells.w==4u)
         return float4(color*orm.r*(.82+.12*rough+.06*metal)+.035*(normal*.5+.5)+.01*coat,1);
     float pane=max(0.0,weather.y-.04)*orm.a*(1.0-metal);

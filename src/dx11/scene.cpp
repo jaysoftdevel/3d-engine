@@ -505,7 +505,7 @@ void Renderer::Impl::drawScene(std::span<const Draw> submitted,const Camera& cam
             {m.roughness,m.metallic,m.wetness,m.diffuseWrap},
             {float(item.draw->fragmentMode()),m.receiveShadow?1.f:0.f,m.alphaCutoff,!casting && !cameraDepth && boundNormal && boundNormal->normalXY?1.f:0.f},
             {m.textureScale,m.depthBias,m.normalTexture.value?m.normalScale:0.f,float(m.projection)},
-            {float(markCount),sprite,item.draw->tireContact.radius,item.draw->tireContact.compression},
+            {float(markCount),shape.brittle?-1.f:sprite,item.draw->tireContact.radius,item.draw->tireContact.compression},
             {m.windStrength,m.windWeightFromAlpha?1.f:0.f,float(m.waterMotion),m.waveStrength},
             {m.clearcoat,m.clearcoatRoughness,m.wetnessVariation,m.grazingOpacity},
             // The compatibility path can shade detailed water even without SSR.

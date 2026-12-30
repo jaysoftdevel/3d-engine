@@ -47,12 +47,18 @@ V3 deformSurfacePoint(V3 point, std::span<const SurfaceMark> marks) {
                 const auto tangent=projected/std::sqrt(tangentSquared);
                 const auto across=cross(inward,tangent);
                 const float span=dot(relative,across);
-                const auto metric=relative-tangent*(.654f*dot(relative,tangent))
-                    -across*(.36f*span)-inward*(.45f*dot(relative,inward));
+                // Match panelBend on all three rendering paths so the
+                // mounted lights and plate move with the folded metal.
+                const float along=dot(relative,tangent);
+                const auto metric=relative-tangent*(.51f*along)-across*(.30f*span)
+                    -inward*(.40f*dot(relative,inward));
                 const float broad=std::max(0.f,1.f-dot(relative,metric)/radiusSquared);
-                const float stripe=span/(.44f*mark.radius);
+                const float stripe=(span+.12f*along*along/mark.radius)/(.44f*mark.radius);
                 const float crease=std::max(0.f,1.f-stripe*stripe);
-                weight=std::lerp(weight,broad*broad*(.80f+.48f*crease*crease),mark.crumple);
+                const float shoulder=(stripe*stripe-1.10f)*1.12f;
+                const float fold=std::max(0.f,1.f-shoulder*shoulder);
+                const float ridge=.84f+.44f*crease*crease-.18f*fold*fold;
+                weight=std::lerp(weight,broad*broad*ridge,mark.crumple);
             }
         }
         result+=mark.offset*weight;

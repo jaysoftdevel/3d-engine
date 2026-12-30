@@ -72,14 +72,19 @@ vec4 panelBend(vec3 relative,float radius,vec3 displacement,vec4 travel,float na
     tangent*=inversesqrt(tangentSquared);
     vec3 across=cross(inward,tangent);
     float span=dot(relative,across);
-    // Extend the neutral bend along the crease and through adjacent parts.
-    vec3 metric=relative-.654*dot(relative,tangent)*tangent
-                        -.36*span*across-.45*dot(relative,inward)*inward;
+    // A pressure ridge bows along the loaded panel. Material folds
+    // either side of the ridge. The gradient also bends the specular
+    // normal, including on adjacent draws with duplicated seam vertices.
+    float along=dot(relative,tangent);
+    vec3 metric=relative-.51*along*tangent-.30*span*across-.40*dot(relative,inward)*inward;
     float broad=max(0.,1.-dot(relative,metric)*inverseRadiusSquared);
-    float stripe=span/(.44*radius);
+    float stripe=(span+.12*along*along/radius)/(.44*radius);
     float crease=max(0.,1.-stripe*stripe);
-    float ridge=.80+.48*crease*crease;
-    vec3 creaseGradient=across*(-1.92*crease*stripe/(.44*radius));
+    float shoulder=(stripe*stripe-1.10)*1.12;
+    float fold=max(0.,1.-shoulder*shoulder);
+    float ridge=.84+.44*crease*crease-.18*fold*fold;
+    float slope=stripe*(-1.76*crease+1.6128*fold*shoulder);
+    vec3 creaseGradient=(across+tangent*(.24*along/radius))*(slope/(.44*radius));
     vec3 broadGradient=metric*(-4.*broad*inverseRadiusSquared);
     return mix(local,vec4(broadGradient*ridge+creaseGradient*broad*broad,broad*broad*ridge),travel.w);
 }
@@ -92,7 +97,7 @@ vec3 damagedPanel(vec3 point,int first,inout vec3 normal) {
         vec4 sphere=texelFetch(panelMarks,index);
         vec3 relative=point-sphere.xyz;
         float rangeSquared=dot(relative,relative)/max(1e-12,sphere.w*sphere.w);
-        // The broad field has a maximum reach of 1.7 radii.
+        // A conservative early out for the broad field.
         if(rangeSquared>=2.9) continue;
         float narrow=max(0.,1.-rangeSquared);
         vec4 impact=texelFetch(panelMarks,index+1);
@@ -123,21 +128,27 @@ float filteredCut(float distance,float width,float footprint) {
     return (1.-smoothstep(max(0.,width-.5*footprint),width+.5*footprint,distance))*
         min(1.,2.*width/footprint);
 }
+// A measured stroke has a leading edge and a feathered exit. Keep the
+// middle groove on the sampled path even for a very short contact.
 vec4 paintLayers(vec2 p,float radius,float abrasion,float coverage,float seed,float footprint) {
-    float across=p.y+.0024*sin(p.x*31.+seed*6.)+.0011*sin(p.x*84.+seed*13.);
-    float pitch=clamp(radius*.17,.014,.049);
-    float track=across/pitch+seed*3.;
-    float grain=fract(floor(track)*.517+seed*.773);
-    float distance=abs(fract(track)-(.32+.36*grain))*pitch;
-    float run=radius*(.54+.43*grain);
-    float taper=1.-smoothstep(run*.58,run,abs(p.x+radius*(grain-.5)*.26));
-    float scratch=filteredCut(distance,.0014+.0038*abrasion*grain,footprint)*taper;
-    float scuff=coverage*(.62+.38*sin(p.x*59.+across*81.+seed*11.)*
-        (1.-smoothstep(.003,.018,footprint)));
-    float transfer=coverage*smoothstep(.22,.86,.54+.31*sin(p.x*23.+across*36.+seed*8.));
-    float primer=coverage*scratch*smoothstep(.13,.57,abrasion);
-    float substrate=coverage*filteredCut(distance,.0006+.0018*abrasion*grain,footprint)*
-        taper*smoothstep(.53,.91,abrasion)*smoothstep(.18,.72,grain);
+    float run=p.x/max(.001,radius);
+    float taper=smoothstep(-1.,-.78,run)*(1.-smoothstep(.45,1.,run));
+    float across=p.y+.00115*sin(p.x*39.+seed*6.)+.00055*sin(p.x*94.+seed*13.);
+    float pitch=.006+.005*abrasion;
+    float lane=floor(across/pitch+.5);
+    float grain=fract(abs(lane)*.579+lane*.219+seed*.739);
+    float wander=clamp(abs(lane),0.,1.)*(grain-.5)*pitch*.48;
+    float gap=abs(across-lane*pitch-wander);
+    float width=(.00065+.00105*abrasion)*(.8+.6*grain)*(1.-.34*run);
+    float scratch=filteredCut(gap,width,footprint);
+    float grainFade=1.-smoothstep(.003,.016,footprint);
+    float grainLine=sin(p.x*55.+across*81.+seed*11.);
+    float streak=coverage*taper*(.83+.17*grainFade*grainLine);
+    float scuff=streak*(.24+.39*scratch);
+    float transfer=streak*(.12+.40*scratch)*(.7+.3*grainLine*grainFade);
+    float primer=streak*scratch*smoothstep(.15,.55,abrasion);
+    float substrate=streak*filteredCut(gap,width*.55,footprint)*smoothstep(.53,.9,abrasion)*
+        (.44+.56*grain);
     return vec4(scuff,transfer,primer,substrate);
 }
 float fracturedGlass(vec2 p,float coverage,float seed,float footprint) {
@@ -152,7 +163,9 @@ float fracturedGlass(vec2 p,float coverage,float seed,float footprint) {
 float panelWear(ivec2 damage,vec3 point,inout vec3 base,inout float rough,inout float metal,inout float opacity) {
     if(damage.x<0) return 0.;
     vec3 dx=dFdx(point),dy=dFdy(point);
-    // Local impact coordinates keep the four paint layers registered on moving panels.
+    vec3 plane=cross(dx,dy);
+    float plane2=dot(plane,plane);
+    plane*=inversesqrt(max(plane2,1e-30));
     vec4 wear=vec4(0.);
     float cracks=0.;
     int count=int(texelFetch(panelMarks,damage.x).x);
@@ -160,23 +173,40 @@ float panelWear(ivec2 damage,vec3 point,inout vec3 base,inout float rough,inout 
         int index=damage.x+1+3*i;
         vec4 sphere=texelFetch(panelMarks,index);
         vec3 delta=point-sphere.xyz;
-        float falloff=1.-dot(delta,delta)/(sphere.w*sphere.w);
-        if(falloff<=0.) continue;
         vec4 impact=texelFetch(panelMarks,index+1);
-        if(impact.w<=.001) continue;
-        vec3 inward=wearUnit(impact.xyz,vec3(0,1,0));
+        float depth2=dot(impact.xyz,impact.xyz);
+        if(impact.w<=.001 || depth2<1e-10 || dot(delta,delta)>sphere.w*sphere.w) continue;
+        vec3 inward=impact.xyz*inversesqrt(depth2);
+        // Reject perpendicular seams and other layers behind the contacted skin.
+        float facing=abs(dot(plane,inward));
+        float thickness=abs(dot(delta,inward));
+        if(facing<=.32 || thickness>=.048) continue;
+        float coverage=impact.w*smoothstep(.32,.68,facing)*(1.-smoothstep(.012,.048,thickness));
         vec3 travel=texelFetch(panelMarks,index+2).xyz;
-        vec3 fallback=abs(inward.y)<.8?vec3(0,1,0):vec3(1,0,0);
-        vec3 axis=wearUnit(travel-inward*dot(travel,inward),normalize(cross(fallback,inward)));
+        vec3 projected=travel-inward*dot(travel,inward);
+        if(dot(projected,projected)<1e-6) continue;
+        vec3 axis=normalize(projected);
         vec3 across=cross(axis,inward);
         vec2 p=vec2(dot(delta,axis),dot(delta,across));
-        float coverage=impact.w*smoothstep(0.,.66,falloff);
         float seed=fract(dot(sphere.xyz,vec3(.697,.271,.459))+.324);
         float footprint=abs(dot(dx,across))+abs(dot(dy,across));
-        if(damage.y!=0)
-            cracks=max(cracks,fracturedGlass(p,coverage,seed,length(dx)+length(dy)));
-        else
-            wear=max(wear,paintLayers(p,sphere.w,impact.w,coverage,seed,footprint));
+        // A crush has a small pressure patch. Only paint-depth grooves
+        // carry a sliding track. A secondary buckle has no abrasion.
+        if(depth2>1e-6) {
+            float patchWidth=min(.078,sphere.w*.17);
+            float contact=coverage*(1.-smoothstep(.15,1.,length(p)/patchWidth));
+            if(damage.y!=0)
+                cracks=max(cracks,fracturedGlass(p,contact,seed,length(dx)+length(dy)));
+            else
+                wear=max(wear,vec4(.55,.18,.0,.0)*contact);
+        } else {
+            float halfWidth=min(.009+.025*impact.w,sphere.w*.72);
+            if(abs(p.y)>=halfWidth) continue;
+            coverage*=1.-smoothstep(.28,1.,abs(p.y)/halfWidth);
+            vec4 cut=paintLayers(p,sphere.w,impact.w,coverage,seed,footprint);
+            if(damage.y!=0) cracks=max(cracks,cut.z*.65);
+            else wear=max(wear,cut);
+        }
     }
     if(damage.y!=0) {
         base=mix(base,vec3(.70,.77,.81),min(.87,cracks*1.34));

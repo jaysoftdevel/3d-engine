@@ -4,24 +4,29 @@ float filteredCut(float distance, float width, float footprint) {
         min(1.0, 2.0 * width / footprint);
 }
 
-float4 paintLayers(float2 p, float radius, float abrasion, float coverage, float seed, float footprint) {
-    float across = p.y + 0.0024 * sin(p.x * 31.0 + seed * 6.0) + 0.0011 * sin(p.x * 84.0 + seed * 13.0);
-    float pitch = clamp(radius * 0.17, 0.014, 0.049);
-    float track = across / pitch + seed * 3.0;
-    float grain = frac(floor(track) * 0.517 + seed * 0.773);
-    float distance = abs(frac(track) - (0.32 + 0.36 * grain)) * pitch;
-    float run = radius * (0.54 + 0.43 * grain);
-    float taper = 1.0 - smoothstep(run * 0.58, run, abs(p.x + radius * (grain - 0.5) * 0.26));
-    float scratch = filteredCut(distance, 0.0014 + 0.0038 * abrasion * grain, footprint) * taper;
-    float scuff = coverage * (0.62 + 0.38 * sin(p.x * 59.0 + across * 81.0 + seed * 11.0) *
-        (1.0 - smoothstep(0.003, 0.018, footprint)));
-    float transfer = coverage * smoothstep(0.22, 0.86, 0.54 + 0.31 * sin(p.x * 23.0 + across * 36.0 + seed * 8.0));
-    float primer = coverage * scratch * smoothstep(0.13, 0.57, abrasion);
-    float substrate = coverage * filteredCut(distance, 0.0006 + 0.0018 * abrasion * grain, footprint) *
-        taper * smoothstep(0.53, 0.91, abrasion) * smoothstep(0.18, 0.72, grain);
-    return float4(scuff, transfer, primer, substrate);
+// A measured stroke has a leading edge and a feathered exit. Keep the
+// middle groove on the sampled path even for a very short contact.
+float4 paintLayers(float2 p,float radius,float abrasion,float coverage,float seed,float footprint) {
+    float run=p.x/max(.001,radius);
+    float taper=smoothstep(-1.,-.78,run)*(1.-smoothstep(.45,1.,run));
+    float across=p.y+.00115*sin(p.x*39.+seed*6.)+.00055*sin(p.x*94.+seed*13.);
+    float pitch=.006+.005*abrasion;
+    float lane=floor(across/pitch+.5);
+    float grain=frac(abs(lane)*.579+lane*.219+seed*.739);
+    float wander=clamp(abs(lane),0.,1.)*(grain-.5)*pitch*.48;
+    float gap=abs(across-lane*pitch-wander);
+    float width=(.00065+.00105*abrasion)*(.8+.6*grain)*(1.-.34*run);
+    float scratch=filteredCut(gap,width,footprint);
+    float grainFade=1.-smoothstep(.003,.016,footprint);
+    float grainLine=sin(p.x*55.+across*81.+seed*11.);
+    float streak=coverage*taper*(.83+.17*grainFade*grainLine);
+    float scuff=streak*(.24+.39*scratch);
+    float transfer=streak*(.12+.40*scratch)*(.7+.3*grainLine*grainFade);
+    float primer=streak*scratch*smoothstep(.15,.55,abrasion);
+    float substrate=streak*filteredCut(gap,width*.55,footprint)*smoothstep(.53,.9,abrasion)*
+        (.44+.56*grain);
+    return float4(scuff,transfer,primer,substrate);
 }
-
 float fracturedGlass(float2 p, float coverage, float seed, float footprint) {
     float radius = length(p);
     float angle = atan2(p.y, p.x + 0.00001);
@@ -35,28 +40,49 @@ float fracturedGlass(float2 p, float coverage, float seed, float footprint) {
 float panelWear(Instance d, float3 localPoint, inout float4 base, inout float rough, inout float metal) {
     [branch] if (d.damage.y == 0) return 0.0;
     float3 dx = ddx(localPoint), dy = ddy(localPoint);
-    // Compose scuff, paint transfer, primer and exposed metal across overlapping impacts.
+    float3 plane=cross(dx,dy);
+    float plane2=dot(plane,plane);
+    plane*=rsqrt(max(plane2,1e-30));
     float4 wear = 0.0;
     float cracks = 0.0;
     [loop] for (uint i = 0; i < d.damage.y; ++i) {
         Mark mark = marks[d.damage.x + i];
         float4 sphere = mark.centerRadius;
         float3 delta = localPoint - sphere.xyz;
-        float falloff = 1.0 - dot(delta, delta) / (sphere.w * sphere.w);
-        if (falloff <= 0.0 || mark.offsetAbrasion.w <= 0.001) continue;
-        float3 inward = normalizeOr(mark.offsetAbrasion.xyz, float3(0, 1, 0));
-        float3 travel = mark.travel.xyz;
-        float3 fallback = abs(inward.y) < 0.8 ? float3(0, 1, 0) : float3(1, 0, 0);
-        float3 axis = normalizeOr(travel - inward * dot(travel, inward), normalize(cross(fallback, inward)));
-        float3 across = cross(axis, inward);
-        float2 p = float2(dot(delta, axis), dot(delta, across));
-        float coverage = mark.offsetAbrasion.w * smoothstep(0.0, 0.66, falloff);
-        float seed = frac(dot(sphere.xyz, float3(0.697, 0.271, 0.459)) + 0.324);
-        float footprint = abs(dot(dx, across)) + abs(dot(dy, across));
-        if (d.damage.z != 0)
-            cracks = max(cracks, fracturedGlass(p, coverage, seed, length(dx) + length(dy)));
-        else
-            wear = max(wear, paintLayers(p, sphere.w, mark.offsetAbrasion.w, coverage, seed, footprint));
+        float4 impact=mark.offsetAbrasion;
+        float depth2=dot(impact.xyz,impact.xyz);
+        if(impact.w<=.001 || depth2<1e-10 || dot(delta,delta)>sphere.w*sphere.w) continue;
+        float3 inward=impact.xyz*rsqrt(depth2);
+        // Reject perpendicular seams and other layers behind the contacted skin.
+        float facing=abs(dot(plane,inward));
+        float thickness=abs(dot(delta,inward));
+        if(facing<=.32 || thickness>=.048) continue;
+        float coverage=impact.w*smoothstep(.32,.68,facing)*(1.-smoothstep(.012,.048,thickness));
+        float3 travel=mark.travel.xyz;
+        float3 projected=travel-inward*dot(travel,inward);
+        if(dot(projected,projected)<1e-6) continue;
+        float3 axis=normalize(projected);
+        float3 across=cross(axis,inward);
+        float2 p=float2(dot(delta,axis),dot(delta,across));
+        float seed=frac(dot(sphere.xyz,float3(.697,.271,.459))+.324);
+        float footprint=abs(dot(dx,across))+abs(dot(dy,across));
+        // A crush has a small pressure patch. Only paint-depth grooves
+        // carry a sliding track. A secondary buckle has no abrasion.
+        if(depth2>1e-6) {
+            float patchWidth=min(.078,sphere.w*.17);
+            float contact=coverage*(1.-smoothstep(.15,1.,length(p)/patchWidth));
+            if(d.damage.z != 0u)
+                cracks=max(cracks,fracturedGlass(p,contact,seed,length(dx)+length(dy)));
+            else
+                wear=max(wear,float4(.55,.18,.0,.0)*contact);
+        } else {
+            float halfWidth=min(.009+.025*impact.w,sphere.w*.72);
+            if(abs(p.y)>=halfWidth) continue;
+            coverage*=1.-smoothstep(.28,1.,abs(p.y)/halfWidth);
+            float4 cut=paintLayers(p,sphere.w,impact.w,coverage,seed,footprint);
+            if(d.damage.z != 0u) cracks=max(cracks,cut.z*.65);
+            else wear=max(wear,cut);
+        }
     }
     if (d.damage.z != 0) {
         base.rgb = lerp(base.rgb, float3(0.70, 0.77, 0.81), min(0.87, cracks * 1.34));

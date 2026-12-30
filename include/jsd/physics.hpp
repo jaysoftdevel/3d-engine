@@ -39,6 +39,10 @@ struct ContactMotion {
     V3 position;
     float normalImpulseNs{}, slidingSpeedMps{};
     V3 normal{}, tangent{}; // Normal from a to b and sliding velocity of a relative to b.
+    // Paired surface points in each body's local frame before the solver.
+    // A positive gap identifies speculative contacts, even when an impulse is predicted.
+    V3 localPointA{},localPointB{};
+    float separationMetres{};
 };
 struct QueryFilter {
     Body ignore{};
