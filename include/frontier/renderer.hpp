@@ -15,7 +15,7 @@
 namespace rf { class Jobs; }
 
 namespace rf::gfx {
-inline constexpr const char *Version = "0.5.171";
+inline constexpr const char *Version = "0.5.172";
 struct MeshId {
     unsigned value = 0;
     bool operator==(const MeshId &) const = default;

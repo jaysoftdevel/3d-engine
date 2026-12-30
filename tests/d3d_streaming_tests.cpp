@@ -150,6 +150,36 @@ void localResidency() {
     }
 }
 
+void visibleCopies() {
+    using namespace dx12;
+    constexpr auto mib=detail::streamMiB;
+    constexpr auto room=copyAllowance(32*mib,0,0,false);
+    constexpr auto busy=copyAllowance(32*mib,2,0,false);
+    constexpr auto loading=copyWork(true,true,true,false,false,room,10,20);
+    constexpr auto remainder=copyWork(false,false,true,false,false,room,10,0);
+    static_assert(loading==CopyWork::Loading && remainder==CopyWork::Remainder);
+    static_assert(copyWork(false,false,true,false,false,room,10,1)==CopyWork::Forecast);
+    static_assert(copyWork(true,false,true,false,false,room,10,20)==CopyWork::Disabled);
+    static_assert(copyWork(true,true,false,false,false,room,10,20)==CopyWork::Disabled);
+    static_assert(copyWork(true,true,true,false,false,busy,10,20)==CopyWork::Disabled);
+    static_assert(copyWork(true,true,true,true,false,room,10,20)==CopyWork::Disabled);
+    static_assert(copyWork(true,true,true,false,true,room,10,20)==CopyWork::Disabled);
+    static_assert(copyWork(true,true,true,false,false,room,3,20)==CopyWork::Disabled);
+    static_assert(!copyCandidate(loading,true,4,0,0,16*mib));
+    static_assert(!copyCandidate(loading,false,4,2,0,4*mib));
+    static_assert(!copyCandidate(loading,false,4,0,0,64*1024u));
+    static_assert(copyCandidate(loading,false,4,0,0,16*mib));
+    static_assert(!copyCandidate(remainder,false,0,0,0,0)); // already handled by DIRECT
+    static_assert(copyCandidate(remainder,true,1,0,0,4*mib));
+    static_assert(copyCandidate(CopyWork::Forecast,true,4,2,0,4*mib));
+    std::vector<std::pair<float,unsigned>> requests(24u);
+    const auto oneMiB=[](unsigned){ return detail::streamMiB; };
+    require(!exceedsDirectSlice(requests,24u*mib,oneMiB),"a final direct batch must finish this pass");
+    require(exceedsDirectSlice(requests,24u*mib-1u,oneMiB),"large view should permit parallel copies");
+    requests.resize(loadingTextureAllocations+1);
+    require(exceedsDirectSlice(requests,80u*mib,oneMiB),"direct allocation limit ignored");
+}
+
 void uploadLifetime() {
     using namespace dx12;
     using Clock=std::chrono::steady_clock;
@@ -213,6 +243,7 @@ int main() {
     meshRecency();
     plumeCoverage();
     localResidency();
+    visibleCopies();
     pageCopies();
     uploadLifetime();
     std::cout<<"Request order, residency limits, copy backpressure, eviction, recycling and draw boundaries passed\n";

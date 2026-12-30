@@ -149,4 +149,42 @@ constexpr CopyAllowance copyAllowance(std::size_t rate,unsigned batches,std::siz
     return {bytes,remainingBytes(rate*5u/2u,pending)};
 }
 
+// Only prepared, currently requested mips may use COPY. A live loader
+// can overlap a busy visible queue with the direct list. A drive gives
+// forecasts priority, then uses spare bandwidth after the direct pass.
+enum class CopyWork { Disabled, Loading, Forecast, Remainder };
+
+constexpr CopyWork copyWork(bool preloadView,bool paced,bool ready,bool pressure,bool waited,
+                            CopyAllowance allowance,std::size_t visible,std::size_t forecast) {
+    if (!ready || !allowance.upload || !allowance.destinations || pressure) return CopyWork::Disabled;
+    if (!preloadView && forecast) return CopyWork::Forecast;
+    if (waited || visible<4u) return CopyWork::Disabled;
+    if (preloadView) return paced?CopyWork::Loading:CopyWork::Disabled;
+    return CopyWork::Remainder;
+}
+
+inline constexpr unsigned loadingTextureAllocations=48u;
+
+// A small final batch should finish in this pass without waiting another
+// frame to collect COPY completions. Stop counting as soon as it cannot.
+template<class Requests,class Bytes>
+bool exceedsDirectSlice(const Requests& requests,std::size_t budget,Bytes pendingBytes) {
+    if (requests.size()>loadingTextureAllocations) return true;
+    for (const auto& entry:requests) {
+        const auto bytes=pendingBytes(entry.second);
+        if (bytes>budget) return true;
+        budget-=bytes;
+    }
+    return false;
+}
+
+// Never dispatch a partially prepared visible target, nor trade a small
+// upload for a second fence and publication pass. During loading leave
+// the highest-priority item on DIRECT to guarantee independent progress.
+constexpr bool copyCandidate(CopyWork work,bool first,int oldTop,int top,int goal,std::size_t bytes) {
+    if (work==CopyWork::Disabled || top>=oldTop) return false;
+    if (work==CopyWork::Forecast) return true;
+    return !(work==CopyWork::Loading && first) && top==goal && bytes>=256u*1024u;
+}
+
 } // namespace rf::gfx::dx12
