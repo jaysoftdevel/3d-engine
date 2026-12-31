@@ -122,7 +122,21 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
                 separation=distance;
             }
         }
-        separation=std::max(separation,-manifold.mPenetrationDepth);
+        // A vertical wall often touches both ends of a box edge equally.
+        // Prefer the lower witness on that edge. The upper one may sit
+        // above a sloping bonnet, and Jolt can swap their order each tick.
+        // Never interpolate across a gap between disjoint patches.
+        if (separation<=0.f && std::abs(manifold.mWorldSpaceNormal.GetY())<.35f) {
+            const auto upper=manifold.mRelativeContactPointsOn1[deepest];
+            const float allowed=std::min(0.f,separation+.002f);
+            for (JPH::uint i=0;i<manifold.mRelativeContactPointsOn1.size();++i) {
+                const auto p=manifold.mRelativeContactPointsOn1[i];
+                if (p.GetY()>=manifold.mRelativeContactPointsOn1[deepest].GetY() || gap(i)>allowed) continue;
+                const auto d=p-upper;
+                if (d.GetX()*d.GetX()+d.GetZ()*d.GetZ()<.0016f) deepest=i;
+            }
+        }
+        separation=std::max(gap(deepest),-manifold.mPenetrationDepth);
         const auto localPoint=[](const JPH::Body& body,JPH::RVec3Arg point) {
             const JPH::Vec3 offset(point-body.GetPosition());
             return vec(body.GetRotation().Conjugated()*offset);
@@ -135,6 +149,10 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
         const auto tangent=relative-closing*normal;
         const auto position=onA+(onB-onA)*.5f;
         float impulse=0.f;
+        // A glancing scrape may become a hard impact without a new contact
+        // callback. Only estimate a second impulse for real, rapid closing.
+        // Steady rubbing and speculative pairs stay on the cheap path.
+        if (impact && !impact->began && (separation>0.f || closing<2.45f)) impact=nullptr;
         // A spinning car may be compressing the other end of the contact
         // patch while the deepest point is already separating.
         bool compressing=closing>.32f;
@@ -197,8 +215,12 @@ struct PhysicsWorld::Impl:JPH::ContactListener{
     }
     void OnContactPersisted(const JPH::Body& a,const JPH::Body& b,const JPH::ContactManifold& m,JPH::ContactSettings& settings) override {
         if (!config.collectContactMotion) return;
-        const auto motion=sampleContact(a,b,m,settings);
-        if (motion.slidingSpeedMps<.35f) return;
+        Contact renewed{};
+        renewed.began=false;
+        auto motion=sampleContact(a,b,m,settings,&renewed);
+        if (renewed.closingSpeedMps>=2.45f)
+            motion.renewedClosingSpeedMps=renewed.closingSpeedMps;
+        if (motion.slidingSpeedMps<.35f && motion.renewedClosingSpeedMps==0.f) return;
         std::lock_guard lock(mutex);
         appendContactMotion(motion);
     }

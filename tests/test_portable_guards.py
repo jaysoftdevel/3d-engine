@@ -11,11 +11,29 @@ import project_guard as guard
 
 class PortableGuards(unittest.TestCase):
     def test_source_identity(self):
-        self.assertEqual(guard.source(ROOT, 'jsd.engine', '0.5.176')['api_version'], 1)
+        self.assertEqual(guard.source(ROOT, 'jsd.engine', '0.5.178')['api_version'], 1)
         with self.assertRaises(guard.GuardError):
             guard.source(ROOT, 'jsd.engine', '0.5.6')
         with self.assertRaises(guard.GuardError):
             guard.source(ROOT, 'jsd.editor')
+
+    def test_game_engine_pin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'VERSION').write_text('0.2.4')
+            (root / 'ENGINE_VERSION').write_text('0.5.178')
+            project = 'project(ApexRelay VERSION "${APEX_RELAY_VERSION}" LANGUAGES C CXX)\n'
+            (root / 'CMakeLists.txt').write_text(project +
+                'file(READ "${CMAKE_CURRENT_SOURCE_DIR}/ENGINE_VERSION" APEX_RELAY_ENGINE_VERSION)\n'
+                'if(NOT ENGINE_VERSION STREQUAL APEX_RELAY_ENGINE_VERSION)\nendif()\n')
+            def pin():
+                return guard.source(root, 'apex.relay', '0.2.4')['engine_version']
+            self.assertEqual(pin(), '0.5.178')
+            (root / 'ENGINE_VERSION').write_text('invalid')
+            with self.assertRaises(guard.GuardError):
+                pin()
+            (root / 'CMakeLists.txt').write_text(project + 'if(NOT ENGINE_VERSION STREQUAL "0.5.176")\nendif()\n')
+            self.assertEqual(pin(), '0.5.176')
 
     def test_lock_contention_and_release(self):
         code = '''

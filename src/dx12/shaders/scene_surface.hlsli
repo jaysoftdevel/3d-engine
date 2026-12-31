@@ -10,21 +10,23 @@ float4 paintLayers(float2 p,float radius,float abrasion,float coverage,float see
     float run=p.x/max(.001,radius);
     float taper=smoothstep(-1.,-.78,run)*(1.-smoothstep(.45,1.,run));
     float across=p.y+.00115*sin(p.x*39.+seed*6.)+.00055*sin(p.x*94.+seed*13.);
-    float pitch=.006+.005*abrasion;
+    float pitch=.008+.006*abrasion;
     float lane=floor(across/pitch+.5);
     float grain=frac(abs(lane)*.579+lane*.219+seed*.739);
     float wander=clamp(abs(lane),0.,1.)*(grain-.5)*pitch*.48;
     float gap=abs(across-lane*pitch-wander);
-    float width=(.00065+.00105*abrasion)*(.8+.6*grain)*(1.-.34*run);
-    float scratch=filteredCut(gap,width,footprint);
+    float width=(.0011+.0016*abrasion)*(.75+.60*grain)*(1.-.28*run);
+    // Once several grooves occupy a pixel, keep their mean coverage.
+    // A hard sub-pixel test makes the scratches vanish in the chase view.
+    float resolved=filteredCut(gap,width,footprint);
+    float scratch=lerp(resolved,min(1.,2.*width/pitch),smoothstep(.48,1.,footprint/pitch));
     float grainFade=1.-smoothstep(.003,.016,footprint);
     float grainLine=sin(p.x*55.+across*81.+seed*11.);
     float streak=coverage*taper*(.83+.17*grainFade*grainLine);
-    float scuff=streak*(.24+.39*scratch);
-    float transfer=streak*(.12+.40*scratch)*(.7+.3*grainLine*grainFade);
-    float primer=streak*scratch*smoothstep(.15,.55,abrasion);
-    float substrate=streak*filteredCut(gap,width*.55,footprint)*smoothstep(.53,.9,abrasion)*
-        (.44+.56*grain);
+    float scuff=streak*(.47+.48*scratch);
+    float transfer=streak*(.43+.42*scratch)*(.8+.2*grainLine*grainFade);
+    float primer=streak*(.18+.82*scratch)*smoothstep(.14,.55,abrasion);
+    float substrate=streak*scratch*smoothstep(.42,.85,abrasion)*(.50+.50*grain);
     return float4(scuff,transfer,primer,substrate);
 }
 float fracturedGlass(float2 p, float coverage, float seed, float footprint) {
@@ -69,14 +71,15 @@ float panelWear(Instance d, float3 localPoint, inout float4 base, inout float ro
         // A crush has a small pressure patch. Only paint-depth grooves
         // carry a sliding track. A secondary buckle has no abrasion.
         if(depth2>1e-6) {
-            float patchWidth=min(.078,sphere.w*.17);
-            float contact=coverage*(1.-smoothstep(.15,1.,length(p)/patchWidth));
+            float patchWidth=min(.136,sphere.w*.20);
+            float chipped=sin(p.x*129.+seed*21.)*sin(p.y*165.-seed*3.);
+            float contact=coverage*(1.-smoothstep(.15,1.,length(p)/patchWidth+.12*chipped));
             if(d.damage.z != 0u)
                 cracks=max(cracks,fracturedGlass(p,contact,seed,length(dx)+length(dy)));
             else
-                wear=max(wear,float4(.55,.18,.0,.0)*contact);
+                wear=max(wear,float4(.84,.55,.44,.17)*contact);
         } else {
-            float halfWidth=min(.009+.025*impact.w,sphere.w*.72);
+            float halfWidth=min(.013+.034*impact.w,sphere.w*.48);
             if(abs(p.y)>=halfWidth) continue;
             coverage*=1.-smoothstep(.28,1.,abs(p.y)/halfWidth);
             float4 cut=paintLayers(p,sphere.w,impact.w,coverage,seed,footprint);
@@ -90,10 +93,10 @@ float panelWear(Instance d, float3 localPoint, inout float4 base, inout float ro
         base.a += max(0.0, 1.0 - base.a) * cracks * 0.78;
         return cracks;
     }
-    base.rgb = lerp(base.rgb, base.rgb * float3(0.72, 0.76, 0.80), wear.x);
-    base.rgb = lerp(base.rgb, float3(0.13, 0.115, 0.096), wear.y * 0.77);
-    base.rgb = lerp(base.rgb, float3(0.23, 0.22, 0.20), wear.z * 0.91);
-    base.rgb = lerp(base.rgb, float3(0.53, 0.55, 0.57), wear.w * 0.96);
+    base.rgb = lerp(base.rgb, base.rgb * float3(0.50, 0.54, 0.58), wear.x);
+    base.rgb = lerp(base.rgb, float3(0.068, 0.063, 0.056), wear.y * 0.92);
+    base.rgb = lerp(base.rgb, float3(0.45, 0.44, 0.41), wear.z * 0.97);
+    base.rgb = lerp(base.rgb, float3(0.71, 0.74, 0.78), wear.w * 0.96);
     rough = lerp(rough, 0.86, max(wear.x * 0.78, wear.z));
     metal = lerp(lerp(metal, 0.05, wear.z * 0.86), 0.83, wear.w);
     return saturate(max(wear.x * 0.82, wear.z + wear.w * 0.28));

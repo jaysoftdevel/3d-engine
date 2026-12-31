@@ -1,8 +1,10 @@
-# JSD Game Engine 0.5.176
+# JSD Game Engine 0.5.178
 
 The glTF loader exposes active `KHR_lights_punctual` instances in `SceneAsset::lights`. Each instance references a scene node. `GpuScene::draw` samples the light transforms with the animation pose. Rigid models expose chassis-space lights through `GpuRigidModel::lights()`. Call `drawLights(root, idBase)` once per instance, or submit the individual sources yourself for switched circuits. Apex Relay handles its own vehicle circuits.
 
 The renderer accepts `LightFalloff::Punctual` for point and spot sources and `LightType::Directional` for parallel illumination. The optional range uses zero internally for unbounded emission. `frontier/punctual.hpp` provides the CPU transform, validation and attenuation helpers. Imported project objects carry the `khrPunctual` component. For these objects the serialized brightness field stores candela or lux directly.
+
+Dense light grids store a single ordered index list for adjacent tiles in the same row and depth slice when their contributors match. Read each tile through its own offset and count. The statistic `lightTileReferences` counts logical references, while the uploaded index buffer can be smaller. Small or narrow light footprints still use the direct layout.
 
 The driving shutter uses linear camera depth on all three backends. Nearby pavement and scenery receive speed blur. Blur fades from 12 to 40 metres, with a matching cutoff for individual samples and speed-sensitive material filtering. The optical focus control is independent.
 
