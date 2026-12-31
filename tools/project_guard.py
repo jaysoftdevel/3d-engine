@@ -58,8 +58,16 @@ def source(root, project_id, expected=None):
             require(ver == expected, f'Expected Apex Relay {expected}, found {ver}')
         cmake = (root / 'CMakeLists.txt').read_text(encoding='utf-8')
         requirement = re.search(r'\bENGINE_VERSION\s+STREQUAL\s+"(\d+\.\d+\.\d+)"', cmake)
-        require(requirement, f'Missing required JSD engine version at {root}')
-        return {'project_id': project_id, 'version': ver, 'cmake_project': name, 'engine_version': requirement[1]}
+        if requirement:
+            engine_version = requirement[1]
+        else:
+            # Current game checkouts read the engine pin from ENGINE_VERSION.
+            require(re.search(r'\bENGINE_VERSION\s+STREQUAL\s+APEX_RELAY_ENGINE_VERSION\b', cmake)
+                    and re.search(r'file\(READ\s+"\$\{CMAKE_CURRENT_SOURCE_DIR\}/ENGINE_VERSION"\s+APEX_RELAY_ENGINE_VERSION\)', cmake),
+                    f'Missing required JSD engine version at {root}')
+            engine_version = (root / 'ENGINE_VERSION').read_text(encoding='utf-8').strip()
+            version(engine_version)
+        return {'project_id': project_id, 'version': ver, 'cmake_project': name, 'engine_version': engine_version}
     meta = read_json(root / 'JSD_PROJECT.json')
     require(meta.get('format') == 'jsd-project' and meta.get('schema') == 1, f'Unsupported project identity: {root}')
     require(meta.get('project_id') == project_id and meta.get('kind') == 'source', f'Wrong project at {root}; expected {project_id}')

@@ -159,7 +159,7 @@ struct LightSliceClip {
 
 struct LightGrid {
     unsigned columns, rows, shift, slices;
-    std::size_t references;
+    std::size_t references; // Logical tile visits. Identical runs can share stored indices.
     unsigned peakLights;
 };
 
@@ -230,11 +230,15 @@ inline LightGrid buildLightGrid(std::span<const ProjectedLight> lights,unsigned 
         const auto b=bin.pixels;
         return Span{b.x0>>tileShift,b.x1>>tileShift,b.y0>>tileShift,b.y1>>tileShift,b.z0,b.z1};
     };
+    std::size_t rowVisits=0;
     const auto referenceCount=[&]() {
+        rowVisits=0;
         std::size_t count=0;
         for (const auto& light:spans) {
             const auto b=span(light);
-            count+=std::size_t(b.x1-b.x0+1u)*(b.y1-b.y0+1u)*(b.z1-b.z0+1u);
+            const auto across=std::size_t(b.y1-b.y0+1u)*(b.z1-b.z0+1u);
+            rowVisits+=across;
+            count+=across*(b.x1-b.x0+1u);
         }
         return count;
     };
@@ -257,6 +261,68 @@ inline LightGrid buildLightGrid(std::span<const ProjectedLight> lights,unsigned 
         count=referenceCount();
     }
     ranges.assign(cells,{0u,0u});
+    // Keep tile dimensions, depth slices, budgeting and candidate order
+    // identical. While no rectangle starts or ends, all cells on the row
+    // reference the very same ordered light list. Share that list on the GPU.
+    // Tiny, sparse or narrow lists are cheaper to scatter directly.
+    if (count>=8192u && columns>=8u && count>=cells/2u && rowVisits<=count/4u) {
+        struct Row { unsigned first,limit; };
+        thread_local std::vector<Row> occupied;
+        occupied.assign(std::size_t(rows)*slices,Row{columns,0u});
+        const auto eachRow=[&](auto&& record) {
+            for (const auto& bin:spans) {
+                const auto b=span(bin);
+                for (unsigned z=b.z0;z<=b.z1;++z) for (unsigned y=b.y0;y<=b.y1;++y) {
+                    const auto row=std::size_t(z)*rows+y;
+                    record(row,ranges.data()+row*columns,b.x0,b.x1,bin.light);
+                }
+            }
+        };
+        // Temporary use of the output buffer as inclusive begin/end counts.
+        eachRow([&](std::size_t row,auto* tiles,unsigned left,unsigned right,unsigned) {
+            ++tiles[left][0];
+            ++tiles[right][1];
+            auto& extent=occupied[row];
+            extent.first=std::min(extent.first,left);
+            extent.limit=std::max(extent.limit,right+1u);
+        });
+        unsigned packed=0,peak=0;
+        for (std::size_t row=0;row<occupied.size();++row) {
+            auto* tiles=ranges.data()+row*columns;
+            const auto [first,limit]=occupied[row];
+            unsigned active=0;
+            for (auto x=first;x<limit;) {
+                active+=tiles[x][0];
+                unsigned end=x+1u;
+                // Split even when equal numbers of lights leave and enter.
+                while (end<limit && !tiles[end-1u][1] && !tiles[end][0]) ++end;
+                const auto closing=tiles[end-1u][1];
+                tiles[x]={packed,end};
+                peak=std::max(peak,active);
+                packed+=active;
+                active-=closing;
+                x=end;
+            }
+        }
+        indices.resize(packed);
+        eachRow([&](std::size_t,auto* tiles,unsigned left,unsigned right,unsigned light) {
+            for (auto x=left;x<=right;x=tiles[x][1]) indices[tiles[x][0]++]=light;
+        });
+        // The write cursor now points just past each list. Restore normal
+        // (offset,count) pairs for all consumers, including fog and probes.
+        unsigned offset=0;
+        for (std::size_t row=0;row<occupied.size();++row) {
+            auto* tiles=ranges.data()+row*columns;
+            const auto [first,limit]=occupied[row];
+            for (auto x=first;x<limit;) {
+                const auto [next,end]=tiles[x];
+                std::fill(tiles+x,tiles+end,std::array{offset,next-offset});
+                offset=next;
+                x=end;
+            }
+        }
+        return {columns,rows,tileShift,slices,count,peak};
+    }
     const auto visit=[&](auto&& record) {
         for (const auto& light:spans) {
             const auto b=span(light);
