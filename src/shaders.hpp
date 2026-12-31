@@ -134,23 +134,21 @@ vec4 paintLayers(vec2 p,float radius,float abrasion,float coverage,float seed,fl
     float run=p.x/max(.001,radius);
     float taper=smoothstep(-1.,-.78,run)*(1.-smoothstep(.45,1.,run));
     float across=p.y+.00115*sin(p.x*39.+seed*6.)+.00055*sin(p.x*94.+seed*13.);
-    float pitch=.008+.006*abrasion;
+    float pitch=.006+.005*abrasion;
     float lane=floor(across/pitch+.5);
     float grain=fract(abs(lane)*.579+lane*.219+seed*.739);
     float wander=clamp(abs(lane),0.,1.)*(grain-.5)*pitch*.48;
     float gap=abs(across-lane*pitch-wander);
-    float width=(.0011+.0016*abrasion)*(.75+.60*grain)*(1.-.28*run);
-    // Once several grooves occupy a pixel, keep their mean coverage.
-    // A hard sub-pixel test makes the scratches vanish in the chase view.
-    float resolved=filteredCut(gap,width,footprint);
-    float scratch=mix(resolved,min(1.,2.*width/pitch),smoothstep(.48,1.,footprint/pitch));
+    float width=(.00065+.00105*abrasion)*(.8+.6*grain)*(1.-.34*run);
+    float scratch=filteredCut(gap,width,footprint);
     float grainFade=1.-smoothstep(.003,.016,footprint);
     float grainLine=sin(p.x*55.+across*81.+seed*11.);
     float streak=coverage*taper*(.83+.17*grainFade*grainLine);
-    float scuff=streak*(.47+.48*scratch);
-    float transfer=streak*(.43+.42*scratch)*(.8+.2*grainLine*grainFade);
-    float primer=streak*(.18+.82*scratch)*smoothstep(.14,.55,abrasion);
-    float substrate=streak*scratch*smoothstep(.42,.85,abrasion)*(.50+.50*grain);
+    float scuff=streak*(.24+.39*scratch);
+    float transfer=streak*(.12+.40*scratch)*(.7+.3*grainLine*grainFade);
+    float primer=streak*scratch*smoothstep(.15,.55,abrasion);
+    float substrate=streak*filteredCut(gap,width*.55,footprint)*smoothstep(.53,.9,abrasion)*
+        (.44+.56*grain);
     return vec4(scuff,transfer,primer,substrate);
 }
 float fracturedGlass(vec2 p,float coverage,float seed,float footprint) {
@@ -195,15 +193,14 @@ float panelWear(ivec2 damage,vec3 point,inout vec3 base,inout float rough,inout 
         // A crush has a small pressure patch. Only paint-depth grooves
         // carry a sliding track. A secondary buckle has no abrasion.
         if(depth2>1e-6) {
-            float patchWidth=min(.136,sphere.w*.20);
-            float chipped=sin(p.x*129.+seed*21.)*sin(p.y*165.-seed*3.);
-            float contact=coverage*(1.-smoothstep(.15,1.,length(p)/patchWidth+.12*chipped));
+            float patchWidth=min(.078,sphere.w*.17);
+            float contact=coverage*(1.-smoothstep(.15,1.,length(p)/patchWidth));
             if(damage.y!=0)
                 cracks=max(cracks,fracturedGlass(p,contact,seed,length(dx)+length(dy)));
             else
-                wear=max(wear,vec4(.84,.55,.44,.17)*contact);
+                wear=max(wear,vec4(.55,.18,.0,.0)*contact);
         } else {
-            float halfWidth=min(.013+.034*impact.w,sphere.w*.48);
+            float halfWidth=min(.009+.025*impact.w,sphere.w*.72);
             if(abs(p.y)>=halfWidth) continue;
             coverage*=1.-smoothstep(.28,1.,abs(p.y)/halfWidth);
             vec4 cut=paintLayers(p,sphere.w,impact.w,coverage,seed,footprint);
@@ -217,10 +214,10 @@ float panelWear(ivec2 damage,vec3 point,inout vec3 base,inout float rough,inout 
         opacity+=max(0.,1.-opacity)*cracks*.78;
         return cracks;
     }
-    base=mix(base,base*vec3(.50,.54,.58),wear.x);
-    base=mix(base,vec3(.068,.063,.056),wear.y*.92);
-    base=mix(base,vec3(.45,.44,.41),wear.z*.97);
-    base=mix(base,vec3(.71,.74,.78),wear.w*.96);
+    base=mix(base,base*vec3(.72,.76,.80),wear.x);
+    base=mix(base,vec3(.13,.115,.096),wear.y*.77);
+    base=mix(base,vec3(.23,.22,.20),wear.z*.91);
+    base=mix(base,vec3(.53,.55,.57),wear.w*.96);
     rough=mix(rough,.86,max(wear.x*.78,wear.z));
     metal=mix(mix(metal,.05,wear.z*.86),.83,wear.w);
     return clamp(max(wear.x*.82,wear.z+wear.w*.28),0.,1.);

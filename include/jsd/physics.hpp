@@ -43,9 +43,6 @@ struct ContactMotion {
     // A positive gap identifies speculative contacts, even when an impulse is predicted.
     V3 localPointA{},localPointB{};
     float separationMetres{};
-    // Renewed compression on a persisting contact. Zero at first touch
-    // (reported via Contact), for sliding alone and across a positive gap.
-    float renewedClosingSpeedMps{};
 };
 struct QueryFilter {
     Body ignore{};
