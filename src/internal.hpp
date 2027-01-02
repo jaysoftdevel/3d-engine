@@ -1,5 +1,7 @@
 #pragma once
 #include "mesh_archive.hpp"
+#include "gl/compact_vertex.hpp"
+#include "gl/compact_frame.hpp"
 #include "mesh_residency.hpp"
 #include "particle_sample.hpp"
 #include "mip_backing.hpp"
@@ -53,7 +55,7 @@ public:
 IndexedTriangles packGlTriangles(std::span<const Vertex>);
 struct GpuMesh {
     unsigned vbo = 0, ibo = 0;
-    // Small indexed meshes keep indices at byte zero, followed by vertices.
+    // Combined indexed meshes keep indices at byte zero, followed by vertices.
     std::size_t vertexOffset() const noexcept {
         return ibo && ibo==vbo?std::size_t(count)*sizeof(unsigned):0u;
     }
@@ -67,6 +69,13 @@ struct GpuMesh {
     float lodError = 0, lodPixelError = 1.5f;
     // Meshlet-ordered copy of the index buffer with one bounding sphere and normal cone per cluster of triangles.
     unsigned meshletVao = 0, meshletIbo = 0, meshletBuffer = 0, meshletCount = 0;
+    bool compactVertices=false;
+    std::size_t vertexStride() const noexcept {
+        return compactVertices?sizeof(detail::CompactVertex):sizeof(Vertex);
+    }
+    std::size_t payloadBytes() const noexcept {
+        return std::size_t(uniqueVertices)*vertexStride()+(ibo?std::size_t(count)*sizeof(unsigned):0u);
+    }
 };
 using DrawBounds=VisibilityBounds;
 inline bool outsideFrustum(const DrawBounds &bounds, const FrustumPlanes &planes) {
@@ -163,9 +172,10 @@ struct Renderer::Impl {
     SettingsReport report;
     Statistics stats;
     std::map<unsigned, GpuMesh> meshes;
-    // The vertex format is common to all regular draws. Cache only a bounded
+    std::vector<std::byte> meshUploadScratch;
+    // Cache a bounded
     // set of recently used array bindings, keyed by each mesh's unique VBO.
-    struct VertexBinding { unsigned vao{},vbo{}; };
+    struct VertexBinding { unsigned vao{},vbo{}; bool compact{}; };
     std::array<VertexBinding,4096> meshBindings{};
     std::map<unsigned, GpuTexture> textures;
     unsigned nextMesh = 1, nextTexture = 1;
@@ -640,7 +650,7 @@ struct Renderer::Impl {
     void destroy(Tile &);
     GpuMesh upload(std::span<const Vertex>);
     GpuMesh upload(std::span<const Vertex>, std::span<const unsigned>);
-    void describeVertexArray(unsigned vao, unsigned vbo, unsigned ibo, std::size_t offset=0);
+    void describeVertexArray(unsigned vao, unsigned vbo, unsigned ibo, std::size_t offset=0, bool compact=false);
     void bindMesh(const GpuMesh &);
     void releaseMeshBuffers(GpuMesh &);
     void upload(GpuTexture &);
@@ -655,9 +665,12 @@ struct Renderer::Impl {
         float distance=0;
         bool requested=false;
         detail::MeshResidency::Ticket residency{};
+        // Only used while resident. The archive retains the full source.
+        std::size_t residentBytes{};
     };
     std::unordered_map<unsigned,StreamMesh> stagedMeshes;
     detail::MeshResidency residentStreamedMeshes;
+    detail::MeshReadAhead meshReadAhead;
     std::vector<unsigned> meshRequests, textureRequests;
     std::vector<std::pair<float,unsigned>> meshRequestPriorities;
     detail::TextureQueues textureRequestQueues;

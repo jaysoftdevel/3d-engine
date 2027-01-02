@@ -41,7 +41,11 @@ bool Renderer::Impl::buildMeshlets(GpuMesh &m) {
     std::vector<unsigned> indices(std::size_t(m.count));
     std::vector<Vertex> vertices(m.uniqueVertices);
     gl.GetNamedBufferSubData(m.ibo,0,GLsizeiptr(indices.size()*sizeof(unsigned)),indices.data());
-    gl.GetNamedBufferSubData(m.vbo,GLintptr(m.vertexOffset()),GLsizeiptr(vertices.size()*sizeof(Vertex)),vertices.data());
+    if (m.compactVertices) {
+        std::vector<detail::CompactVertex> packed(m.uniqueVertices);
+        gl.GetNamedBufferSubData(m.vbo,GLintptr(m.vertexOffset()),GLsizeiptr(packed.size()*sizeof(packed[0])),packed.data());
+        for (std::size_t i=0;i<packed.size();++i) vertices[i]=packed[i].unpack();
+    } else gl.GetNamedBufferSubData(m.vbo,GLintptr(m.vertexOffset()),GLsizeiptr(vertices.size()*sizeof(Vertex)),vertices.data());
     const std::size_t triangles = indices.size() / 3;
     const V3 low = m.center - m.halfExtent;
     const V3 size{std::max(m.halfExtent.x * 2.f, 1e-6f), std::max(m.halfExtent.y * 2.f, 1e-6f),
@@ -106,7 +110,7 @@ bool Renderer::Impl::buildMeshlets(GpuMesh &m) {
     gl.CreateVertexArrays(1,&m.meshletVao);
     gl.CreateBuffers(1,&m.meshletIbo);
     gl.NamedBufferStorage(m.meshletIbo,GLsizeiptr(sorted.size()*sizeof(unsigned)),sorted.data(),0);
-    describeVertexArray(m.meshletVao,m.vbo,m.meshletIbo,m.vertexOffset());
+    describeVertexArray(m.meshletVao,m.vbo,m.meshletIbo,m.vertexOffset(),m.compactVertices);
     gl.CreateBuffers(1,&m.meshletBuffer);
     gl.NamedBufferStorage(m.meshletBuffer,GLsizeiptr(meshlets.size()*sizeof(MeshletGpu)),meshlets.data(),0);
     m.meshletCount = unsigned(meshlets.size());

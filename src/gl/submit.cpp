@@ -52,7 +52,7 @@ void Renderer::submitScene(const Draw &draw) {
         staged->second.drawFrame=i.streamingFrame;
         auto& mesh=staged->second;
         if (mesh.residency.cursor)
-            i.residentStreamedMeshes.use(mesh.residency,draw.mesh.value,i.streamingFrame,mesh.bytes());
+            i.residentStreamedMeshes.use(mesh.residency,draw.mesh.value,i.streamingFrame,mesh.residentBytes);
     }
     if (draw.material.albedoTexture.value && !i.textures.contains(draw.material.albedoTexture.value))
         throw std::invalid_argument("Unknown texture handle");

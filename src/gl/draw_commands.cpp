@@ -341,6 +341,8 @@ void Renderer::Impl::prepareCommands(const std::optional<PlanarView>& mirror) {
         return prepared[a].sortDepth > prepared[b].sortDepth;
     });
     for (auto index:opaqueOrder) if (prepared[index].cameraVisible) cameraOpaqueOrder.push_back(index);
+    if (compactScene && !gpuDrivenActive() && !customMaterialShader && !settings().wireframe)
+        detail::foregroundFirst(prepared,cameraOpaqueOrder,instanceOrder);
     stats.sceneDraws=unsigned(cameraOpaqueOrder.size()+transparentOrder.size());
     stats.culledDraws=unsigned(commands.size())-stats.sceneDraws;
     if (gpuDrivenActive())

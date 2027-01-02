@@ -10,9 +10,10 @@ namespace rf::gfx {
 
 using namespace vl;
 
-void Renderer::Impl::describeVertexArray(unsigned vao, unsigned vbo, unsigned ibo, std::size_t vertexOffset) {
+void Renderer::Impl::describeVertexArray(unsigned vao, unsigned vbo, unsigned ibo, std::size_t vertexOffset, bool compact) {
+    using Packed=detail::CompactVertex;
     constexpr GLuint vertexBinding=0, instanceBinding=1;
-    gl.VertexArrayVertexBuffer(vao,vertexBinding,vbo,GLintptr(vertexOffset),GLsizei(sizeof(Vertex)));
+    gl.VertexArrayVertexBuffer(vao,vertexBinding,vbo,GLintptr(vertexOffset),GLsizei(compact?sizeof(Packed):sizeof(Vertex)));
     gl.VertexArrayVertexBuffer(vao,instanceBinding,instanceBuffer,0,GLsizei(sizeof(GpuInstance)));
     gl.VertexArrayBindingDivisor(vao,instanceBinding,1);
     gl.VertexArrayElementBuffer(vao,ibo);
@@ -23,9 +24,20 @@ void Renderer::Impl::describeVertexArray(unsigned vao, unsigned vbo, unsigned ib
         gl.EnableVertexArrayAttrib(vao,index);
     };
     attribute(0,3,offsetof(Vertex,p),vertexBinding);
-    attribute(1,3,offsetof(Vertex,n),vertexBinding);
-    attribute(2,4,offsetof(Vertex,c),vertexBinding);
-    attribute(3,2,offsetof(Vertex,u),vertexBinding);
+    if (compact) {
+        constexpr GLenum signedShort=0x1402, unsignedShort=0x1403;
+        gl.VertexArrayAttribFormat(vao,1,3,signedShort,1,offsetof(Packed,nx));
+        gl.VertexArrayAttribFormat(vao,2,4,unsignedShort,1,offsetof(Packed,r));
+        for (GLuint i:{1u,2u}) {
+            gl.VertexArrayAttribBinding(vao,i,vertexBinding);
+            gl.EnableVertexArrayAttrib(vao,i);
+        }
+        attribute(3,2,offsetof(Packed,u),vertexBinding);
+    } else {
+        attribute(1,3,offsetof(Vertex,n),vertexBinding);
+        attribute(2,4,offsetof(Vertex,c),vertexBinding);
+        attribute(3,2,offsetof(Vertex,u),vertexBinding);
+    }
     constexpr std::size_t columnBytes=4u*sizeof(float);
     for (GLuint col=0;col<4;++col) {
         attribute(4u+col,4,offsetof(GpuInstance,model)+col*columnBytes,instanceBinding);
@@ -39,11 +51,14 @@ void Renderer::Impl::bindMesh(const GpuMesh &m) {
     auto& binding=meshBindings[m.vbo%meshBindings.size()];
     if (!binding.vao) {
         gl.CreateVertexArrays(1,&binding.vao);
-        describeVertexArray(binding.vao,m.vbo,m.ibo,m.vertexOffset());
+    }
+    if (!binding.vbo || binding.compact!=m.compactVertices) {
+        describeVertexArray(binding.vao,m.vbo,m.ibo,m.vertexOffset(),m.compactVertices);
+        binding.compact=m.compactVertices;
     } else if (binding.vbo!=m.vbo) {
         // A collision only replaces the two storage bindings. The common
         // vertex format and the shared instance binding remain intact.
-        gl.VertexArrayVertexBuffer(binding.vao,0,m.vbo,GLintptr(m.vertexOffset()),GLsizei(sizeof(Vertex)));
+        gl.VertexArrayVertexBuffer(binding.vao,0,m.vbo,GLintptr(m.vertexOffset()),GLsizei(m.vertexStride()));
         gl.VertexArrayElementBuffer(binding.vao,m.ibo);
     }
     binding.vbo=m.vbo;
@@ -59,6 +74,7 @@ void Renderer::Impl::releaseMeshBuffers(GpuMesh &m) {
     if (m.ibo && m.ibo!=m.vbo) gl.DeleteBuffers(1,&m.ibo);
     if (m.vbo) gl.DeleteBuffers(1,&m.vbo);
     m.vbo=m.ibo=0;
+    m.compactVertices=false;
 }
 IndexedTriangles packGlTriangles(std::span<const Vertex> v) {
     // Exact vertex identity keeps normal, colour and UV seams. A flat table
@@ -99,17 +115,31 @@ GpuMesh Renderer::Impl::upload(std::span<const Vertex> v, std::span<const unsign
     GpuMesh m;
     m.count=GLsizei(indices.empty()?v.size():indices.size());
     m.uniqueVertices=unsigned(v.size());
-    const auto bytes=v.size_bytes()+indices.size_bytes();
-    if (!indices.empty() && bytes<=(128u<<10)) {
-        // Bind the index prefix at zero for both direct and indirect draws.
-        // The vertex binding starts immediately after the final 32-bit index.
-        static_assert(sizeof(unsigned)%alignof(float)==0);
-        std::vector<std::byte> packed(bytes);
-        std::memcpy(packed.data(),indices.data(),indices.size_bytes());
-        std::memcpy(packed.data()+indices.size_bytes(),v.data(),v.size_bytes());
+    using Packed=detail::CompactVertex;
+    // Unbounded HDR data and custom formats stay in the original layout.
+    m.compactVertices=settings().textureQuality==TextureQuality::Lowest && !customMaterialShader &&
+        std::ranges::all_of(v,Packed::fits);
+    const auto bytes=v.size()*m.vertexStride()+indices.size_bytes();
+    if (m.compactVertices || (!indices.empty() && bytes<=(128u<<10))) {
+        // Both direct and indirect draws read uint32 indices at offset zero.
+        // One immutable store per batch avoids a second allocation on the
+        // streaming path. Reuse bounded staging memory across frames.
+        static_assert(alignof(Packed)<=alignof(unsigned));
+        std::vector<std::byte> large;
+        auto& packed=bytes<=(3u<<20)?meshUploadScratch:large;
+        packed.resize(bytes);
+        if (!indices.empty()) std::memcpy(packed.data(),indices.data(),indices.size_bytes());
+        auto* vertices=packed.data()+indices.size_bytes();
+        if (m.compactVertices) {
+            for (const auto& x:v) {
+                const auto data=Packed::pack(x);
+                std::memcpy(vertices,&data,sizeof(data));
+                vertices+=sizeof(data);
+            }
+        } else std::memcpy(vertices,v.data(),v.size_bytes());
         gl.CreateBuffers(1,&m.vbo);
         gl.NamedBufferStorage(m.vbo,GLsizeiptr(bytes),packed.data(),0);
-        m.ibo=m.vbo;
+        if (!indices.empty()) m.ibo=m.vbo;
     } else {
         gl.CreateBuffers(1,&m.vbo);
         gl.NamedBufferStorage(m.vbo,GLsizeiptr(v.size_bytes()),v.data(),0);
@@ -258,8 +288,8 @@ void Renderer::destroyMesh(MeshId id) {
     if (const auto staged=impl->stagedMeshes.find(id.value); staged!=impl->stagedMeshes.end()) {
         auto& mesh=staged->second;
         if (mesh.residency.cursor) {
-            impl->residentStreamedMeshes.remove(mesh.residency,mesh.bytes());
-            impl->streamedMeshBytes-=mesh.bytes();
+            impl->residentStreamedMeshes.remove(mesh.residency,mesh.residentBytes);
+            impl->streamedMeshBytes-=mesh.residentBytes;
         }
         impl->stagedMeshes.erase(staged);
     }

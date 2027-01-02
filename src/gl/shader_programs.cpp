@@ -1,4 +1,5 @@
 #include "../internal.hpp"
+#include "version.hpp"
 #ifdef JSD_GL_SPIRV
 #include "spirv.hpp"
 #endif
@@ -43,9 +44,13 @@ void Renderer::Impl::schedule(ShaderProgram& pass,bool active,std::string vertex
         (deferOptionalWarmup?deferredPrograms:startupPrograms).push_back(&pass);
 }
 void Renderer::Impl::scheduleCompute(ShaderProgram& pass,std::string source) {
+    const bool native46=gl_version::supports(caps.major,caps.minor,desktopOpenGLMinor);
+    if (!native46) gl_version::use450(source);
     pass.prepare(gl,[this,source=std::move(source)] {
 #ifdef JSD_GL_SPIRV
-        if (const auto p=detail::spirv::load(*this,{},source)) return p;
+        if (gl_version::supports(caps.major,caps.minor,desktopOpenGLMinor)) {
+            if (const auto p=detail::spirv::load(*this,{},source)) return p;
+        }
 #endif
         const auto program=programCache->getCompute(source,[&]{return linkCompute(source);});
         uniforms.erase(program);
@@ -87,6 +92,20 @@ unsigned Renderer::Impl::linkCompute(const std::string& source) {
 }
 unsigned Renderer::Impl::program(const std::string &vs, const std::string &fs, const char *tcs,
                                  const char *tes) {
+    // Adapt before cache lookup so the source key describes what was linked.
+    // The embedded SPIR-V catalogue is built for the 4.6 path only.
+    if (!gl_version::supports(caps.major,caps.minor,desktopOpenGLMinor)) {
+        std::string vertex=vs,fragment=fs,control=tcs?tcs:"",evaluation=tes?tes:"";
+        gl_version::use450(vertex);
+        gl_version::use450(fragment);
+        gl_version::use450(control);
+        gl_version::use450(evaluation);
+        const char* tc=tcs?control.c_str():nullptr;
+        const char* te=tes?evaluation.c_str():nullptr;
+        const auto id=programCache->get(vertex,fragment,tc,te,[&]{return linkProgram(vertex,fragment,tc,te);});
+        uniforms.erase(id);
+        return id;
+    }
 #ifdef JSD_GL_SPIRV
     if (const auto p=detail::spirv::load(*this,vs,fs,tcs,tes)) return p;
 #endif

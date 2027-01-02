@@ -1,4 +1,4 @@
-# JSD Game Engine 0.5.178
+# JSD Game Engine 0.5.180
 
 The glTF loader exposes active `KHR_lights_punctual` instances in `SceneAsset::lights`. Each instance references a scene node. `GpuScene::draw` samples the light transforms with the animation pose. Rigid models expose chassis-space lights through `GpuRigidModel::lights()`. Call `drawLights(root, idBase)` once per instance, or submit the individual sources yourself for switched circuits. Apex Relay handles its own vehicle circuits.
 
@@ -76,7 +76,12 @@ The Direct3D 11 compatibility renderer uses
 FXAA and HDR bloom. Graphics settings report the passes available on the
 active renderer.
 
-Linux desktop and offscreen rendering uses OpenGL 4.6 Core and GLSL 4.60.
+Linux desktop and offscreen rendering prefer OpenGL 4.6 Core. A failed
+context request retries 4.5 Core, with the same required function checks.
+The 4.5 path compiles the built-in shader catalogue as GLSL 4.50 before
+caching it and skips SPIR-V specialization. Anisotropic filtering on 4.5
+requires the ARB or EXT extension. The startup window uses GLSL 4.50
+on both versions. The game reports the actual driver version.
 Linux prefers the hardware driver and can retry through EGL on X11. Its HDR
 scene resolves temporal history before metering, bloom and tone mapping.
 `Platform::graphicsDriver()` reports the active renderer on either platform.

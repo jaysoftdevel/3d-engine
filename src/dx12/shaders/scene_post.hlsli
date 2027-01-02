@@ -438,7 +438,17 @@ float3 displayEdges(Texture2D<float4> image, float2 uv, float2 footprint, float 
             // Keep the sharpening lobe off high-contrast building silhouettes
             // and backlit lane markings. Reuse the four resolve samples.
             float contrast = dot(maximum - minimum, exposureLuma) * exposure;
-            sharpening *= 1.0 - 0.88 * smoothstep(0.12, 0.62, contrast / max(0.10, localBrightness));
+            float edge = smoothstep(0.12, 0.62, contrast / max(0.10, localBrightness));
+            if (displayModes.z != 0 && displayModes.y == 0 && temporalResources.w == 0) {
+                // Compact spatial resolve. Reuse all four neighbours. The
+                // half-span threshold protects thin, continuous straight lines.
+                float2 slope = abs(float2(dot(left - right, exposureLuma), dot(above - below, exposureLuma))) * exposure;
+                float diagonal = min(slope.x, slope.y) / (0.02 + max(slope.x, slope.y));
+                float impulse = smoothstep(0.50 * contrast, 0.94 * contrast + 0.001, abs(centerBrightness - localBrightness));
+                float coverage = edge * max(0.52 * min(1.0, 1.6 * diagonal), 0.48 * impulse);
+                color = edgeBlend(color, average, coverage, exposure);
+                sharpening *= 1.0 - edge;
+            } else sharpening *= 1.0 - 0.88 * edge;
             color = clamp(color + (color - average) * sharpening, minimum, maximum);
         }
         if (displayModes.y != 0) {

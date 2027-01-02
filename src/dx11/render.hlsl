@@ -688,6 +688,25 @@ float4 resolvePs(Screen input) : SV_Target {
         return float4(raw,1);
     }
     float3 center=resolveFocus(uv,radiance(uv));
+    // The compatibility path has no separate spatial upscaler. Cover
+    // discontinuous seams in this pass only when magnifying the scene.
+    float scale=abs(ddx(uv.x))*sourceSize.z;
+    [branch] if (style.z<.5 && scale<.999 && resolveLens.z<=0.0) {
+        float3 l=radiance(uv-float2(sourceSize.x,0)),r=radiance(uv+float2(sourceSize.x,0));
+        float3 t=radiance(uv-float2(0,sourceSize.y)),b=radiance(uv+float2(0,sourceSize.y));
+        float3 average=(l+r+t+b)*.25;
+        float lo=min(luma(center),min(min(luma(l),luma(r)),min(luma(b),luma(t))));
+        float hi=max(luma(center),max(max(luma(l),luma(r)),max(luma(b),luma(t))));
+        float span=(hi-lo)*tone.x;
+        float y=max(0.0,luma(center)*tone.x),a=max(0.0,luma(average)*tone.x);
+        float edge=smoothstep(.12,.62,span/max(.10,a));
+        float2 slope=abs(float2(luma(l-r),luma(t-b)))*tone.x;
+        float diagonal=min(slope.x,slope.y)/(.02+max(slope.x,slope.y));
+        float impulse=smoothstep(.50*span,.94*span+.001,abs(y-a));
+        float weight=edge*max(.52*min(1.,1.6*diagonal),.48*impulse);
+        // Bound energy transfer from HDR lamps before applying the tone curve.
+        center=lerp(center,average,weight*(1.+y)/(1.+lerp(a,y,weight)));
+    }
     float2 radial=uv-.5;
     float2 p=radial*float2(2.0,1.72);
     float edge=smoothstep(.06,1.06,dot(p,p));

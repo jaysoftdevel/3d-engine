@@ -95,7 +95,7 @@ bool Renderer::requestMesh(MeshId id,float distanceMetres) {
             source.requestedFrame=i.streamingFrame;
             source.distance=distanceMetres;
             if (!resident) i.meshRequests.push_back(id.value);
-            else i.residentStreamedMeshes.use(source.residency,id.value,i.streamingFrame,source.bytes());
+            else i.residentStreamedMeshes.use(source.residency,id.value,i.streamingFrame,source.residentBytes);
         } else source.distance=std::min(distanceMetres,source.distance);
     }
     return resident;
@@ -107,11 +107,8 @@ bool Renderer::meshResident(MeshId id) const {
 ResourceFootprint Renderer::meshFootprint(MeshId id) const {
     const auto& i=*impl;
     if (const auto found=i.meshes.find(id.value);found!=i.meshes.end()) {
-        const auto payload=[](const GpuMesh& mesh) {
-            return std::size_t(mesh.uniqueVertices)*sizeof(Vertex)+(mesh.ibo?std::size_t(mesh.count)*sizeof(unsigned):0u);
-        };
-        std::size_t bytes=payload(found->second);
-        for (const auto& lod:found->second.lods) bytes+=payload(lod);
+        std::size_t bytes=found->second.payloadBytes();
+        for (const auto& lod:found->second.lods) bytes+=lod.payloadBytes();
         return {bytes,bytes};
     }
     const auto source=i.stagedMeshes.find(id.value);
@@ -410,6 +407,9 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView,bool pa
     if (!stagedMeshes.empty()) {
         const auto meshStarted=Clock::now();
         const auto meshDeadline=meshStarted+std::chrono::microseconds(2500);
+        const bool limitAhead=driving && settings().textureQuality==TextureQuality::Lowest;
+        const auto aheadDeadline=meshStarted+std::chrono::microseconds(1000);
+        meshReadAhead.begin(limitAhead);
         unsigned uploadedMeshes=0;
         const auto meshLimit=geometryCacheLimit(settings().textureQuality);
         stats.streamMeshLimitBytes=meshLimit;
@@ -418,14 +418,17 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView,bool pa
         const auto retireMesh=[&](auto gpu,const StreamMesh& source) {
             destroy(gpu->second);
             meshes.erase(gpu);
-            streamedMeshBytes-=source.bytes();
+            streamedMeshBytes-=source.residentBytes;
         };
         // Keep prepared geometry until there is actual mesh cache pressure.
         // The victim selection below still protects meshes used this frame.
         stats.streamedMeshes=static_cast<unsigned>(residentStreamedMeshes.size());
         std::erase_if(meshRequests,[&](unsigned id){return !stagedMeshes.contains(id) || meshes.contains(id);});
         sortMeshRequests(meshRequests,meshRequestPriorities,[&](unsigned id) {
-            return stagedMeshes.at(id).distance;
+            const auto& source=stagedMeshes.at(id);
+            // Negative priorities precede read-ahead, still nearest first.
+            if (limitAhead && source.drawFrame==streamingFrame) return -1.f/(1.f+source.distance);
+            return source.distance;
         });
         stats.pendingStreamedMeshes=static_cast<unsigned>(meshRequests.size());
         if (!preloadMeshes) meshArchive.prime(meshRequests,[&](unsigned id)->const auto& {
@@ -443,28 +446,43 @@ void Renderer::Impl::streamResources(bool preloadMeshes,bool preloadView,bool pa
                 ((driving && uploadedMeshes>=96u) || Clock::now()>=meshDeadline)) break;
             auto& source=stagedMeshes.at(id);
             const auto bytes=source.bytes();
+            const bool optional=limitAhead && source.drawFrame!=streamingFrame;
+            if (optional) {
+                if (meshReadAhead.exhausted() || uploadedMeshes>=24u ||
+                    (uploadedMeshes && Clock::now()>=aheadDeadline)) break;
+            }
             // A large request can wait without blocking smaller uploads this frame.
             if (bytes>uploadBudget-stats.meshUploadBytes) continue;
             // Do not block on read-ahead, or evict resident detail in its
             // place, until decoded. A submitted draw may have no fallback.
             if (driving && source.drawFrame!=streamingFrame && !meshArchive.ready(source.backing)) continue;
             if (residentStreamedMeshes.pinned(streamingFrame)+bytes>meshLimit) continue;
+            // Only ready, eligible requests can use up this frame's slice.
+            if (optional && !meshReadAhead.fits(bytes)) break;
             while (streamedMeshBytes+bytes>meshLimit) {
                 if (driving && (evictions>=48u || (evictions>=4u && Clock::now()>=meshDeadline))) break;
                 const auto victim=residentStreamedMeshes.oldest(streamingFrame);
                 if (!victim) break;
                 auto& entry=stagedMeshes.at(*victim);
+                // Protect recently used buffers from speculative eviction
+                // while previous frames may still be using them on the GPU.
+                if (optional && streamingFrame-entry.residency.frame<3u) break;
                 retireMesh(meshes.find(*victim),entry);
-                residentStreamedMeshes.remove(entry.residency,entry.bytes());
+                residentStreamedMeshes.remove(entry.residency,entry.residentBytes);
+                entry.residentBytes=0;
                 ++evictions;
                 --stats.streamedMeshes;
             }
             if (streamedMeshBytes+bytes>meshLimit) break;
             const auto data=meshArchive.read(source.backing,source.vertices,source.indices);
-            meshes.emplace(id,upload(data.vertices,data.indices));
-            residentStreamedMeshes.use(source.residency,id,streamingFrame,bytes);
-            streamedMeshBytes+=bytes;
-            stats.meshUploadBytes+=bytes;
+            const auto gpu=meshes.emplace(id,upload(data.vertices,data.indices)).first;
+            // Admission above reserves the maximum size. Charge only the
+            // actual store, including the index prefix, once it is uploaded.
+            source.residentBytes=gpu->second.payloadBytes();
+            residentStreamedMeshes.use(source.residency,id,streamingFrame,source.residentBytes);
+            streamedMeshBytes+=source.residentBytes;
+            stats.meshUploadBytes+=source.residentBytes;
+            if (limitAhead) meshReadAhead.charge(bytes);
             ++stats.streamedMeshes;
             ++uploadedMeshes;
             --stats.pendingStreamedMeshes;

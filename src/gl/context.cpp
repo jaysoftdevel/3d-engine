@@ -1,4 +1,5 @@
 #include "../internal.hpp"
+#include "version.hpp"
 #include "../oit_shader.hpp"
 #include "../reflection_shader.hpp"
 #include "../shaders.hpp"
@@ -49,6 +50,7 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup)
     int extensions = 0;
     gl.GetIntegerv(0x821D, &extensions);
     bool bindlessExtension=false;
+    caps.anisotropicFiltering=gl_version::supports(caps.major,caps.minor,desktopOpenGLMinor);
     for (int i = 0; i < extensions; i++) {
         std::string e = reinterpret_cast<const char *>(gl.GetStringi(0x1F03, i));
         if (e=="GL_EXT_texture_compression_s3tc" || e=="GL_EXT_texture_compression_dxt1")
@@ -56,6 +58,8 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup)
         if (e=="GL_EXT_texture_sRGB" || e=="GL_EXT_texture_compression_s3tc_srgb")
             bc1Srgb=true;
         bindlessExtension |= e == "GL_ARB_bindless_texture";
+        caps.anisotropicFiltering |= e=="GL_EXT_texture_filter_anisotropic" ||
+                                     e=="GL_ARB_texture_filter_anisotropic";
         caps.meshShaderExtension |= e == "GL_NV_mesh_shader" || e == "GL_EXT_mesh_shader";
         caps.rayTracingExtension |= e == "GL_NV_ray_tracing" || e == "GL_EXT_ray_tracing";
     }
@@ -66,8 +70,8 @@ Renderer::Impl::Impl(Context c, GraphicsSettings s, RendererStartup startup)
                             gl.MakeTextureHandleNonResident && gl.UniformHandleui64;
     caps.perAttachmentBlend=true;
     caps.volumeTargets=true;
-    caps.anisotropicFiltering=true;
-    gl.GetFloatv(0x84FF,&caps.maxAnisotropy);
+    caps.maxAnisotropy=1.f;
+    if (caps.anisotropicFiltering) gl.GetFloatv(0x84FF,&caps.maxAnisotropy);
     caps.hardwareTessellation=true;
     caps.gpuVirtualTexturing=caps.maxTextureSize>=2048;
     caps.instanceStreaming=true;

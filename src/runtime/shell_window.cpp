@@ -224,9 +224,9 @@ struct Window::Impl final : Canvas {
         drawFunctions.enable=reinterpret_cast<IndexedCapability>(platform.resolve("glEnablei"));
         drawFunctions.disable=reinterpret_cast<IndexedCapability>(platform.resolve("glDisablei"));
         if (!drawFunctions.blendEquation || !drawFunctions.enable || !drawFunctions.disable)
-            throw std::runtime_error("Game shell requires OpenGL 4.6 Core Profile");
+            throw std::runtime_error("Game shell requires OpenGL blending and indexed draw functions");
 
-        const auto vs=compile(GL_VERTEX_SHADER,R"GLSL(#version 460 core
+        const auto vs=compile(GL_VERTEX_SHADER,R"GLSL(#version 450 core
 layout(location=0) in vec2 position;
 layout(location=1) in vec2 uv;
 layout(location=2) in vec4 tint;
@@ -240,7 +240,7 @@ void main(){
 })GLSL");
         unsigned fs=0;
         try {
-            fs=compile(GL_FRAGMENT_SHADER,R"GLSL(#version 460 core
+            fs=compile(GL_FRAGMENT_SHADER,R"GLSL(#version 450 core
 in vec2 vUV;
 in vec4 vTint;
 uniform sampler2D fontAtlas,startupImage;

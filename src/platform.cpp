@@ -1,6 +1,7 @@
 #include "jsd/filesystem.hpp"
 #include "frontier/platform.hpp"
 #include "gl.hpp"
+#include "gl/version.hpp"
 #include <dlfcn.h>
 #include <algorithm>
 #include <array>
@@ -21,13 +22,19 @@ void GL::load(const std::function<void *(const char *)> &resolve) {
     GetIntegerv(0x821B,&major);   // GL_MAJOR_VERSION
     GetIntegerv(0x821C,&minor);   // GL_MINOR_VERSION
     GetIntegerv(0x9126,&profile); // GL_CONTEXT_PROFILE_MASK
-    if ((profile&1)==0 || major<rf::desktopOpenGLMajor ||
-        (major==rf::desktopOpenGLMajor && minor<rf::desktopOpenGLMinor))
-        throw std::runtime_error("Desktop OpenGL 4.6 Core Profile required");
+    if ((profile&1)==0 || !rf::gl_version::supports(major,minor,rf::gl_version::minimumMinor))
+        throw std::runtime_error("Desktop OpenGL 4.5 Core or newer required. Context reports "+
+            std::to_string(major)+"."+std::to_string(minor)+" with profile mask "+std::to_string(profile));
+    // ImageMemoryBarrier is the engine field name. Only glMemoryBarrier
+    // exists in the GL API. Some GLX resolvers return stubs for unknown names.
+    const auto loadEntry=[&](const char* name) {
+        const char* symbol=std::string_view(name)=="glImageMemoryBarrier"?"glMemoryBarrier":name;
+        auto* entry=resolve(symbol);
+        if (!entry) throw std::runtime_error(std::string("Missing OpenGL function: ")+symbol);
+        return entry;
+    };
 #define RF_LOAD(result, name, args)                                                                          \
-    name = reinterpret_cast<decltype(name)>(resolve("gl" #name));                                            \
-    if (!name)                                                                                               \
-        throw std::runtime_error("Missing OpenGL function: gl" #name);
+    name = reinterpret_cast<decltype(name)>(loadEntry("gl" #name));
     VL_GL_FUNCTIONS(RF_LOAD)
     JSD_GL_FUNCTIONS(RF_LOAD)
     JSD_GL_CORE_FEATURES(RF_LOAD)
@@ -189,12 +196,18 @@ Platform::Platform(bool headless,int w,int h,bool fullscreen,const std::string& 
                 (headless?0u:fullscreen?vl::sdl::fullscreen:vl::sdl::resizable));
             if (!window)
                 throw std::runtime_error(std::string("Could not open an OpenGL window: ")+SDL_GetError());
-            sdlContext=SDL_GL_CreateContext(window);
-            if (!sdlContext)
-                throw std::runtime_error(std::string("OpenGL 4.6 Core Profile required: ")+SDL_GetError());
+            // GLX and EGL select the version at context creation. Keep the
+            // hidden window, pixel format and selected GPU for both attempts.
+            std::string failures;
+            for (const int minor:gl_version::minorVersions) {
+                if (SDL_GL_SetAttribute(18,minor)==0)
+                    sdlContext=SDL_GL_CreateContext(window);
+                if (sdlContext) break;
+                if (!failures.empty()) failures+="; ";
+                failures+="OpenGL 4."+std::to_string(minor)+" Core: "+SDL_GetError();
+            }
+            if (!sdlContext) throw std::runtime_error(failures);
             const auto driver=graphicsDriver();
-            if (!driver.supportsDesktopOpenGL46())
-                throw std::runtime_error("Desktop OpenGL 4.6 required. "+driver.renderer+" reports "+driver.version);
             if (required==DeviceRequired::Hardware && driver.isSoftware()) {
                 if ((api==WindowApi::System || api==WindowApi::Egl) && driver.isMesa())
                     sawSystemMesaSoftware=true;
@@ -248,7 +261,8 @@ Platform::Platform(bool headless,int w,int h,bool fullscreen,const std::string& 
             attempt("Mesa software EGL fallback",WindowApi::MesaSoftwareEgl,false,DeviceRequired::MesaSoftware)) return;
         if (sawSystemMesaSoftware &&
             attempt("System Mesa software fallback",WindowApi::System,false,DeviceRequired::MesaSoftware)) return;
-        throw std::runtime_error("Could not initialise a desktop OpenGL 4.6 renderer.\n"+graphicsAttempts_);
+        throw std::runtime_error("Could not initialise desktop OpenGL 4.6 or 4.5 Core.\n"+graphicsAttempts_+
+            "\nCheck the graphics driver and display in this session with glxinfo -B.");
     }
     graphicsPath_=GraphicsPath::OffscreenEgl;
     try {
@@ -272,14 +286,18 @@ Platform::Platform(bool headless,int w,int h,bool fullscreen,const std::string& 
             throw std::runtime_error("EGL config unavailable");
         const int pb[]={0x3057,w,0x3056,h,0x3038};
         surface=symbol<void *(*)(void *,void *,const int *)>(eglLib,"eglCreatePbufferSurface")(display,config,pb);
-        const int ca[]={0x3098,desktopOpenGLMajor,0x30FB,desktopOpenGLMinor,0x30FD,1,0x3038};
-        context=symbol<void *(*)(void *,void *,void *,const int *)>(eglLib,"eglCreateContext")(display,config,nullptr,ca);
-        if (!surface || !context ||
+        if (!surface) throw std::runtime_error("EGL pbuffer creation failed");
+        const auto create=symbol<void *(*)(void *,void *,void *,const int *)>(eglLib,"eglCreateContext");
+        for (const int minor:gl_version::minorVersions) {
+            const int ca[]={0x3098,desktopOpenGLMajor,0x30FB,minor,0x30FD,1,0x3038};
+            context=create(display,config,nullptr,ca);
+            if (context) break;
+        }
+        if (!context ||
             !symbol<unsigned (*)(void *,void *,void *,void *)>(eglLib,"eglMakeCurrent")(display,surface,surface,context))
-            throw std::runtime_error("Cannot create an OpenGL 4.6 Core Profile offscreen context");
-        const auto driver=graphicsDriver();
-        if (!driver.supportsDesktopOpenGL46())
-            throw std::runtime_error("Desktop OpenGL 4.6 required. "+driver.renderer+" reports "+driver.version);
+            throw std::runtime_error("Cannot activate an OpenGL 4.6 or 4.5 Core offscreen context");
+        vl::GL functions;
+        functions.load([this](const char* name) { return resolve(name); });
     } catch (...) {
         closeOffscreen();
         throw;

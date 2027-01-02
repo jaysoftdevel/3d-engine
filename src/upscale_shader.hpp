@@ -1,8 +1,7 @@
 #pragma once
 namespace rf::gfx::shader {
-// Five bilinear samples in one pass. A local gradient weights the two
-// axes so diagonal edges are gently smoothed along their tangent. Limit the
-// sharpened result to nearby colors to avoid ringing around bright lamps.
+// Five bilinear samples in one pass. Smooth diagonal steps and isolated
+// samples along panel gaps without sharpening the bright side of the edge.
 inline const char* compactUpscale = R"GLSL(#version 460 core
 in vec2 texcoord;out vec4 color;
 uniform sampler2D source;
@@ -17,12 +16,16 @@ void main(){
  const vec3 luma=vec3(.2126,.7152,.0722);
  vec2 slope=abs(vec2(dot(l-r,luma),dot(b-t,luma)));
  vec3 low=min(c,min(min(l,r),min(t,b))),high=max(c,max(max(l,r),max(t,b)));
- float edge=smoothstep(.08,.38,dot(high-low,luma));
+ float span=dot(high-low,luma);
+ float edge=smoothstep(.045,.26,span);
  float diagonal=min(slope.x,slope.y)/(.02+max(slope.x,slope.y));
  vec3 average=(l+r+t+b)*.25;
- float gain=sharpness*(1.8-1.63*edge);
- vec3 resolved=c+(c-average)*gain;
- color=vec4(clamp(mix(resolved,average,.34*edge*diagonal),low,high),1);
+ // A one-pixel straight seam differs from just two neighbours. Keep
+ // its contrast, attenuating outliers that disagree with three or four.
+ float impulse=smoothstep(.50*span,.94*span+.001,abs(dot(c-average,luma)));
+ float coverage=edge*max(.52*min(1.,1.6*diagonal),.48*impulse);
+ float detail=sharpness*(1.-edge);
+ color=vec4(clamp(c+(average-c)*(coverage-detail),low,high),1);
 })GLSL";
 // Edge-adaptive upsampling: a luma gradient orients an elliptical Lanczos-2 kernel along the local edge so
 // diagonal and curved contours stay straight. The approach follows the published idea behind AMD FidelityFX
